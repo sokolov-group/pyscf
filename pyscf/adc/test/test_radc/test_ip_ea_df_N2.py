@@ -115,6 +115,26 @@ class KnownValues(unittest.TestCase):
         self.assertAlmostEqual(e[0], 0.1502085675, 6)
         self.assertAlmostEqual(p[0], 1.8689960318, 6)
 
+    def test_dfhf_dfadc2x_ea(self):
+        myadc_ea = adc.ADC(mf).density_fit(auxbasis='cc-pvdz-ri')
+        myadc_ea.conv_tol = 1e-12
+        myadc_ea.tol_residual = 1e-6
+        myadc_ea.method = "adc(2)-x"
+        myadc_ea.method_type = "ea"
+
+        e, _, p, _ = myadc_ea.kernel(nroots=4)
+
+        # Reference values from the pre-optimization contractions.
+        self.assertAlmostEqual(e[0], 0.1365858557, 6)
+        self.assertAlmostEqual(e[1], 0.1365858557, 6)
+        self.assertAlmostEqual(e[2], 0.5106325945, 6)
+        self.assertAlmostEqual(e[3], 0.5448990692, 6)
+
+        self.assertAlmostEqual(p[0], 1.8493790305, 6)
+        self.assertAlmostEqual(p[1], 1.8493790305, 6)
+        self.assertAlmostEqual(p[2], 0.0029345405, 6)
+        self.assertAlmostEqual(p[3], 1.8548328078, 6)
+
     def test_hf_dfadc2_ea(self):
 
         mf = scf.RHF(mol).run()

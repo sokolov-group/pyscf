@@ -31,6 +31,7 @@ from pyscf.adc import uadc
 from pyscf.adc import uadc_ao2mo
 from pyscf.adc import radc_ao2mo
 from pyscf.adc import dfadc
+from pyscf.adc.radc_ea import _contract_df_vvvv
 from pyscf.adc.uadc_amplitudes import contract_ladder
 from pyscf.data.nist import HARTREE2EV
 
@@ -365,34 +366,14 @@ def get_imds(adc, eris=None):
                 M_ab_b  += temp
 
             elif eris.vvvv_p is None:
-
-                temp = np.zeros((nvir_a,nvir_a))
-                chnk_size = uadc_ao2mo.calculate_chunk_size(adc)
-                for a,b in lib.prange(0,nvir_a,chnk_size):
-                    vvvv = dfadc.get_vvvv_antisym_df(adc, eris.Lvv, a, chnk_size)
-
-                    eris_vvvv = np.zeros((vvvv.shape[0],nvir_a,nvir_a,nvir_a))
-                    eris_vvvv[:,:,ab_ind_a[0],ab_ind_a[1]] = vvvv
-                    eris_vvvv[:,:,ab_ind_a[1],ab_ind_a[0]] = -vvvv
-
-                    temp[a:b]  -= 0.5*lib.einsum('mldf,mled,aebf->ab',
-                                              t2_1_a, t2_1_a,  eris_vvvv, optimize=True)
-                    temp[a:b] += lib.einsum('mlfd,mled,aebf->ab',t2_1_ab,
-                                              t2_1_ab, eris_vvvv, optimize=True)
-                    del eris_vvvv
-                M_ab_a  += temp
-                del temp
-
-                temp = np.zeros((nvir_b,nvir_b))
-                for a,b in lib.prange(0,nvir_b,chnk_size):
-                    eris_VvVv = dfadc.get_vVvV_df(adc, eris.LVV, eris.Lvv, a, chnk_size)
-
-                    temp[a:b] -= 0.5*lib.einsum('mldf,mled,aebf->ab',
-                                                  t2_1_a, t2_1_a, eris_VvVv, optimize=True)
-                    temp[a:b] += lib.einsum('mlfd,mled,aebf->ab',t2_1_ab,
-                                              t2_1_ab, eris_VvVv, optimize=True)
-                M_ab_b  += temp
-                del temp
+                Lvv = eris.Lvv.reshape(-1, nvir_a*nvir_a)
+                LVV = eris.LVV.reshape(-1, nvir_b*nvir_b)
+                density_a = lib.einsum('mlfd,mled->ef', t2_1_ab, t2_1_ab, optimize=True)
+                density_a -= 0.5*lib.einsum('mldf,mled->ef', t2_1_a, t2_1_a, optimize=True)
+                jaux = lib.ddot(Lvv, density_a.reshape(-1,1))
+                M_ab_a += lib.ddot(Lvv.T, jaux).reshape(nvir_a,nvir_a)
+                M_ab_a -= _contract_df_vvvv(adc, density_a.T[None], eris.Lvv, transpose_right=True)[0]
+                M_ab_b += lib.ddot(LVV.T, jaux).reshape(nvir_b,nvir_b)
 
             t2_1_b = t2[0][2][:]
             if isinstance(eris.vVvV_p,np.ndarray):
@@ -472,35 +453,14 @@ def get_imds(adc, eris=None):
                 M_ab_a  += temp
 
             elif eris.vvvv_p is None:
-
-                temp = np.zeros((nvir_b,nvir_b))
-                chnk_size = uadc_ao2mo.calculate_chunk_size(adc)
-                for a,b in lib.prange(0,nvir_b,chnk_size):
-                    VVVV = dfadc.get_vvvv_antisym_df(adc, eris.LVV, a, chnk_size)
-
-                    eris_VVVV = np.zeros((VVVV.shape[0],nvir_b,nvir_b,nvir_b))
-                    eris_VVVV[:,:,ab_ind_b[0],ab_ind_b[1]] = VVVV
-                    eris_VVVV[:,:,ab_ind_b[1],ab_ind_b[0]] = -VVVV
-
-                    temp[a:b]  -= 0.5*lib.einsum('mldf,mled,aebf->ab',
-                                                   t2_1_b, t2_1_b,  eris_VVVV, optimize=True)
-                    temp[a:b]  += lib.einsum('mldf,mlde,aebf->ab',t2_1_ab,
-                                               t2_1_ab, eris_VVVV, optimize=True)
-                    del eris_VVVV
-                M_ab_b  += temp
-                del temp
-
-                temp = np.zeros((nvir_a,nvir_a))
-                chnk_size = uadc_ao2mo.calculate_chunk_size(adc)
-                for a,b in lib.prange(0,nvir_a,chnk_size):
-                    eris_vVvV = dfadc.get_vVvV_df(adc, eris.Lvv, eris.LVV, a, chnk_size)
-
-                    temp[a:b] -= 0.5*lib.einsum('mldf,mled,aebf->ab',
-                                                  t2_1_b, t2_1_b, eris_vVvV, optimize=True)
-                    temp[a:b] += lib.einsum('mldf,mlde,aebf->ab',t2_1_ab,
-                                              t2_1_ab, eris_vVvV, optimize=True)
-                M_ab_a  += temp
-                del temp
+                LVV = eris.LVV.reshape(-1, nvir_b*nvir_b)
+                Lvv = eris.Lvv.reshape(-1, nvir_a*nvir_a)
+                density_b = lib.einsum('mldf,mlde->ef', t2_1_ab, t2_1_ab, optimize=True)
+                density_b -= 0.5*lib.einsum('mldf,mled->ef', t2_1_b, t2_1_b, optimize=True)
+                jaux = lib.ddot(LVV, density_b.reshape(-1,1))
+                M_ab_b += lib.ddot(LVV.T, jaux).reshape(nvir_b,nvir_b)
+                M_ab_b -= _contract_df_vvvv(adc, density_b.T[None], eris.LVV, transpose_right=True)[0]
+                M_ab_a += lib.ddot(Lvv.T, jaux).reshape(nvir_a,nvir_a)
 
         else:
             t2_1_a = t2[0][0][:]
@@ -8355,6 +8315,12 @@ def contract_r_vvvv_antisym(myadc,r2,vvvv_d):
                 a += k
     elif getattr(myadc, 'with_df', None):
         if nv_pair > 0:
+            if 2*nocc <= nvir:
+                lvv = np.asarray(vvvv_d).reshape(vvvv_d.shape[0], nvir, nvir)
+                r_anti = np.zeros((nocc,nvir,nvir))
+                r_anti[:,tril_idx[0],tril_idx[1]] = r2
+                r_anti[:,tril_idx[1],tril_idx[0]] = -r2
+                return _contract_df_vvvv(myadc, r_anti, lvv)
             for a,b in lib.prange(0,nvir,chnk_size):
                 vvvv = dfadc.get_vvvv_antisym_df(myadc, vvvv_d, a, chnk_size)
                 vvvv = vvvv.reshape(-1,nv_pair)
@@ -8363,6 +8329,19 @@ def contract_r_vvvv_antisym(myadc,r2,vvvv_d):
     else:
         raise Exception("Unknown vvvv type")
     return r2_vvvv
+
+
+def _contract_r_vVvV(r2, Lvv, LVV):
+    '''out[i,p,f] = sum_{e,g} r2[i,e,g] * sum_P Lvv[P,p,e] LVV[P,f,g]'''
+    nocc, n1, n2 = r2.shape
+    naux = Lvv.shape[0]
+    l1 = np.ascontiguousarray(Lvv.reshape(naux*n1, n1))
+    l2 = np.ascontiguousarray(LVV.transpose(0, 2, 1).reshape(naux*n2, n2))
+    out = np.empty((nocc, n1, n2))
+    for i in range(nocc):
+        x = lib.ddot(l1, r2[i]).reshape(naux, n1, n2)
+        out[i] = lib.ddot(np.ascontiguousarray(x.transpose(1, 0, 2)).reshape(n1, naux*n2), l2)
+    return out
 
 
 def contract_r_vvvv(myadc,r2,vvvv_d):
@@ -8385,6 +8364,8 @@ def contract_r_vvvv(myadc,r2,vvvv_d):
     elif getattr(myadc, 'with_df', None):
         Lvv = vvvv_d[0]
         LVV = vvvv_d[1]
+        if 2*nocc_1 <= min(nvir_1, nvir_2):
+            return _contract_r_vVvV(r2.reshape(nocc_1, nvir_1, nvir_2), Lvv, LVV)
         for a,b in lib.prange(0,nvir_1,chnk_size):
             vvvv = dfadc.get_vVvV_df(myadc, Lvv, LVV, a, chnk_size)
             vvvv = vvvv.reshape(-1,nvir_1*nvir_2)

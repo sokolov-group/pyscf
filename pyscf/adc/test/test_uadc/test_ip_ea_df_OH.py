@@ -98,6 +98,34 @@ class KnownValues(unittest.TestCase):
         self.assertAlmostEqual(spin[3],0.20293818 , 5)
 
 
+    def test_ea_dfadc2x(self):
+
+        mf = scf.UHF(mol).density_fit(auxbasis='cc-pvdz-jkfit')
+        mf.kernel()
+        myadc.with_df = df.DF(mol, auxbasis='cc-pvdz-ri')
+        myadc.max_memory = 1
+        myadc.method = "adc(2)-x"
+        myadc.method_type = "ea"
+
+        e,v,p,x = myadc.kernel(nroots=4)
+        spin = spin_square_ea(myadc._adc_es)[0]
+
+        self.assertAlmostEqual(e[0], -0.0022638784, 6)
+        self.assertAlmostEqual(e[1], 0.1682552093, 6)
+        self.assertAlmostEqual(e[2], 0.1745168132, 6)
+        self.assertAlmostEqual(e[3], 0.2005851190, 6)
+
+        self.assertAlmostEqual(p[0], 0.915066540953055, 6)
+        self.assertAlmostEqual(p[1], 0.9834069090052419, 6)
+        self.assertAlmostEqual(p[2], 0.8196342000151021, 6)
+        self.assertAlmostEqual(p[3], 0.16354162642787945, 6)
+
+        self.assertAlmostEqual(spin[0],0.00119118 , 5)
+        self.assertAlmostEqual(spin[1],2.00075118 , 5)
+        self.assertAlmostEqual(spin[2],1.74217422 , 5)
+        self.assertAlmostEqual(spin[3],0.27098156 , 5)
+
+
     def test_ip_dfadc3_dif_aux_basis(self):
 
         mf = scf.UHF(mol).density_fit(auxbasis='cc-pvdz-jkfit')
