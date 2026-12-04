@@ -108,13 +108,10 @@ void MP2_contract_d(double *ed_out, double *ex_out, const int s2symm,
 
     const double **parr_iaL = _gen_ptr_arr(batch_iaL, nocci, nvx);
     const double **parr_jbL = _gen_ptr_arr(batch_jbL, noccj, nvx);
-    const double **parr_t2 = NULL;
-    if (t2_out) {
-        parr_t2 = _gen_ptr_arr(t2_out, nocc*nocc, nvv);
-    }
 
 #pragma omp parallel default(none) \
-        shared(njob, jobs, batch_iaL, batch_jbL, parr_iaL, parr_jbL, moeoo, moevv, naux, i0, j0, nocc, nvir, nvv, noccj, D0, D1, I1, TRANS_N, TRANS_Y, ed_out, ex_out, parr_t2, t2_ex)
+        shared(njob, jobs, parr_iaL, parr_jbL, moeoo, moevv, ed_out, ex_out, t2_out) \
+        firstprivate(naux, i0, j0, nocc, nvir, nvv, noccj, D0, D1, I1, TRANS_N, TRANS_Y, t2_ex)
 {
     double *cache = malloc(sizeof(double) * nvv*3);
     double *vab = cache;
@@ -151,7 +148,7 @@ void MP2_contract_d(double *ed_out, double *ex_out, const int s2symm,
         ex -= ddot_(&nvv, vabT, &I1, tab, &I1) * fac;
 
         // save t2
-        if (parr_t2) {
+        if (t2_out) {
             ii = i + i0;
             jj = j + j0;
             if (t2_ex) {
@@ -160,9 +157,9 @@ void MP2_contract_d(double *ed_out, double *ex_out, const int s2symm,
                     tab[a] -= vabT[a];
                 }
             }
-            NPdcopy(parr_t2[ii*nocc+jj], tab, nvv);
+            NPdcopy(t2_out + (ii*nocc+jj)*nvv, tab, nvv);
             if (ii != jj) {
-                NPdtranspose(nvir, nvir, tab, parr_t2[jj*nocc+ii]);
+                NPdtranspose(nvir, nvir, tab, t2_out + (jj*nocc+ii)*nvv);
             }
         }
     }
@@ -215,13 +212,10 @@ void MP2_OS_contract_d(double *ed_out,
 
     const double **parr_iaL = _gen_ptr_arr(batch_iaL, nocci, nvax);
     const double **parr_jbL = _gen_ptr_arr(batch_jbL, noccj, nvbx);
-    const double **parr_t2 = NULL;
-    if (t2_out) {
-        parr_t2 = _gen_ptr_arr(t2_out, nocca*noccb, nvv);
-    }
 
 #pragma omp parallel default(none) \
-        shared(njob, jobs, batch_iaL, batch_jbL, parr_iaL, parr_jbL, moeoo, moevv, naux, i0, j0, nocca, noccb, nvira, nvirb, nvv, noccj, D0, D1, I1, TRANS_N, TRANS_Y, ed_out, parr_t2)
+        shared(njob, jobs, parr_iaL, parr_jbL, moeoo, moevv, ed_out, t2_out) \
+        firstprivate(naux, i0, j0, noccb, nvira, nvirb, nvv, noccj, D0, D1, I1, TRANS_N, TRANS_Y)
 {
     double *cache = malloc(sizeof(double) * nvv*2);
     double *vab = cache;
@@ -253,10 +247,10 @@ void MP2_OS_contract_d(double *ed_out,
         // vab, tab -> ed
         ed += ddot_(&nvv, vab, &I1, tab, &I1) * fac;
 
-        if (parr_t2) {
+        if (t2_out) {
             ii = i + i0;
             jj = j + j0;
-            NPdcopy(parr_t2[ii*noccb+jj], tab, nvv);
+            NPdcopy(t2_out + (ii*noccb+jj)*nvv, tab, nvv);
         }
     }
     free(cache);
@@ -318,7 +312,8 @@ void MP2_contract_c(double *ed_out, double *ex_out, const int s2symm,
     const double **parr_jbLI = _gen_ptr_arr(batch_jbLI, noccj, nvx);
 
 #pragma omp parallel default(none) \
-        shared(njob, jobs, batch_iaLR, batch_iaLI, batch_jbLR, batch_jbLI, parr_iaLR, parr_iaLI, parr_jbLR, parr_jbLI, moeoo, moevv, naux, nvir, nvv, noccj, D0, D1, Dm1, I1, TRANS_N, TRANS_Y, ed_out, ex_out)
+        shared(njob, jobs, parr_iaLR, parr_iaLI, parr_jbLR, parr_jbLI, moeoo, moevv, ed_out, ex_out) \
+        firstprivate(naux, nvir, nvv, noccj, D0, D1, Dm1, I1, TRANS_N, TRANS_Y)
 {
     double *cache = malloc(sizeof(double) * nvv*6);
     double *vabR = cache;
@@ -424,7 +419,8 @@ void MP2_OS_contract_c(double *ed_out,
     const double **parr_jbLI = _gen_ptr_arr(batch_jbLI, noccj, nvbx);
 
 #pragma omp parallel default(none) \
-        shared(njob, jobs, batch_iaLR, batch_iaLI, batch_jbLR, batch_jbLI, parr_iaLR, parr_iaLI, parr_jbLR, parr_jbLI, moeoo, moevv, naux, nvira, nvirb, nvv, noccj, D0, D1, Dm1, I1, TRANS_N, TRANS_Y, ed_out)
+        shared(njob, jobs, parr_iaLR, parr_iaLI, parr_jbLR, parr_jbLI, moeoo, moevv, ed_out) \
+        firstprivate(naux, nvira, nvirb, nvv, noccj, D0, D1, Dm1, I1, TRANS_N, TRANS_Y)
 {
     double *cache = malloc(sizeof(double) * nvv*4);
     double *vabR = cache;
@@ -492,8 +488,7 @@ void trisolve_parallel_grp(double *low, double *b, const int n, const int nrhs, 
     int ngrp = grpfac*ntmax;
     int mgrp = floor((double) (nrhs + ngrp - 1) / ngrp);
     ngrp = (int) floor( (double) (nrhs + mgrp - 1) / mgrp);
-    const double **parr_b = _gen_ptr_arr(b, nrhs, n);
-#pragma omp parallel default(none) shared(low, b, n, nrhs, ngrp, mgrp, parr_b)
+#pragma omp parallel default(none) shared(low, b, ngrp, mgrp) firstprivate(n, nrhs)
 {
     const char SIDE = 'L';
     const char UPLO = 'L';
@@ -507,7 +502,7 @@ void trisolve_parallel_grp(double *low, double *b, const int n, const int nrhs, 
     for (igrp = 0; igrp < ngrp; ++igrp) {
         i0 = igrp * mgrp;
         di = (i0+mgrp<=nrhs) ? (mgrp) : (nrhs-i0);
-        dtrsm_(&SIDE, &UPLO, &TRANS, &DIAG, &n, &di, &D1, low, &n, parr_b[i0], &n);
+        dtrsm_(&SIDE, &UPLO, &TRANS, &DIAG, &n, &di, &D1, low, &n, b + (size_t)i0*n, &n);
     }
 } // parallel
 }
