@@ -347,6 +347,7 @@ class UADC2FNO(uadc.UADC):
                 B_a = Vh_sv.T
                 B_b = np.eye(orbvir_b.shape[1])
 
+            # remaining singular values are spin polarisation (sum of squares = Delta<S^2>).
             k_os = abs(nocc_a - nocc_b)
             logger.debug(self, "OSFNO overlap singular values: %s", s_sv)
             paired = s_sv[k_os:]
