@@ -347,14 +347,13 @@ class UADC2FNO(uadc.UADC):
                 B_a = Vh_sv.T
                 B_b = np.eye(orbvir_b.shape[1])
 
-            k_os = int(np.count_nonzero(s_sv > 0.8))
+            k_os = abs(nocc_a - nocc_b)
             logger.debug(self, "OSFNO overlap singular values: %s", s_sv)
-            logger.info(self, "OSFNO: %d open-shell partner virtuals detected "
-                        "(nocc_a - nocc_b = %d)", k_os, nocc_a - nocc_b)
-            if k_os != abs(nocc_a - nocc_b):
-                logger.warn(self, "OSFNO: number of near-unity overlap singular "
-                            "values (%d) differs from nocc_a - nocc_b (%d)",
-                            k_os, nocc_a - nocc_b)
+            paired = s_sv[k_os:]
+            max_paired = float(paired[0]) if len(paired) else 0.0
+            logger.info(self, "OSFNO: %d open-shell partner virtuals (|nocc_a - nocc_b|); "
+                        "max paired singular value = %.3f (s^2 = %.3f)",
+                        k_os, max_paired, max_paired ** 2)
 
             # singlet part of the state density in the AO basis
             rdm1_s_ao = 0.5 * (rdm1_ss_a + rdm1_ss_b)
