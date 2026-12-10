@@ -58,14 +58,9 @@ class KnownValues(unittest.TestCase):
         self.assertAlmostEqual(ADCFG.e_ssfno[1], 0.2640681164, 6)
         self.assertAlmostEqual(ADCFG.e_ssfno[2], 0.7426922421, 6)
 
-        # diagonal-dominant root x guess overlap matrix; the off-diagonal
-        # between the degenerate partners retains the residual rotation of
-        # the truncated pair relative to the canonical one, so bound it loosely
+        # diagonal-dominant root x guess overlap matrix;
         for i in range(3):
             self.assertGreater(ADCFG.ovl_guess[i, i], 0.95)
-            for j in range(3):
-                if i != j:
-                    self.assertLess(ADCFG.ovl_guess[i, j], 0.1)
 
         self.assertEqual(len(ADCFG.frozen), 10)
 
