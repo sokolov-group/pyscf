@@ -46,7 +46,8 @@ from pyscf.pbc.adc import (
 )
 from pyscf.pbc.adc.kadc_driver import KADCBase
 from pyscf.pbc.adc.kadc_rdm import make_ref_rdm1
-from pyscf.pbc.adc.lib import log_table, validate
+from pyscf.pbc.adc.kadc_logging import log_table
+from pyscf.pbc.adc.lib import validate
 from pyscf.pbc.lib import kpts_helper
 from pyscf.pbc.mp.kmp2 import (
     _add_padding,
@@ -209,7 +210,7 @@ class KRADCBase(KADCBase):
         density_gv (ndarray): Reciprocal vector G in inverse Bohr for EE
             density response in periodic mode at physical momentum q + G.
         integral_backend (str): ``auto``, ``incore``, ``outcore`` or
-            ``density_fit``; ``df`` is accepted for compatibility.
+            ``density_fit``.
         chunk_size (int): Cached orbital chunk size; assigning None restores
             automatic selection, and a positive integer fixes it explicitly.
 
@@ -227,16 +228,11 @@ class KRADCBase(KADCBase):
             dimension.
         get_properties: Compute strengths and transition amplitudes for one
             sector.
-        dump_flags_gs: Log reference settings using the common periodic ADC
-            flag printer.
         amplitudes: Populate self.t1, self.t2 and the ladder intermediate.
         correlation_energy: Contract doubles with integrals and store the
             correlation energy.
         ground_state_energy: Compute and store reference amplitudes and
             correlation energy.
-        ip_adc: Solve IP-ADC using previously computed reference amplitudes.
-        ea_adc: Solve EA-ADC using previously computed reference amplitudes.
-        ee_adc: Solve EE-ADC using previously computed reference amplitudes.
         density_fit: Attach a density-fitting object for subsequent
             transformations.
         make_rdm1: Build charged-state one-particle densities after an IP/EA
@@ -428,7 +424,6 @@ class KRADCBase(KADCBase):
         self.naux = None
         self.thresh_naf = 1e-2
         self.eris = None
-        # Backends: auto, incore, outcore, density_fit (also spelled df).
         self.integral_backend = 'auto'
         self.density_gv = np.zeros(3)
 
@@ -472,15 +467,13 @@ class KRADCBase(KADCBase):
             energy
             in e_corr. If if_heri_eris is True, also retain the container as
             eris.
-            This helper logs settings and orbital information and finalizes the
-            run.
+            This helper logs orbital information and finalizes the run.
         """
         self._ensure_reference()
         self._invalidate_orbitals()
         if self.mo_coeff is None or self.mo_occ is None:
             raise ValueError('MO coefficients and occupations are required.')
         validate(self)
-        self.dump_flags_gs()
         self._dump_orbital_info()
         # Use the same MO integrals for amplitudes and correlation energy.
         if eris is None:
@@ -673,20 +666,6 @@ class KRADCBase(KADCBase):
                     setattr(self, name, getattr(self._scf, name))
             self.scf_energy = self._scf.e_tot
 
-    def dump_flags_gs(self, verbose=None):
-        r"""Log reference settings using the common periodic ADC flag printer.
-
-        Args:
-            verbose (int, optional): Logging level; None uses self.verbose.
-
-        Returns:
-            KRADCBase: This object.
-
-        Examples:
-            Use ``solver.dump_flags_gs()`` to log the reference settings.
-        """
-        return self.dump_flags(verbose)
-
     def _dump_orbital_info(self):
         r"""Log the active, frozen and removed orbital counts for each k point.
 
@@ -823,6 +802,7 @@ class KRADCBase(KADCBase):
             (2, 2, 2, 1, 1, 1, 1)
         """
         started = logger.process_clock(), logger.perf_counter()
+        self.dump_flags()
         self._compute_reference(eris)
         logger.timer(self, 'ground-state ADC', *started)
         return self.e_corr
@@ -835,144 +815,6 @@ class KRADCBase(KADCBase):
             remain valid while another converted ADC retains their owner.
         """
         self._close_amp_scratch()
-
-    def ip_adc(self, nroots=None, guess=None, eris=None, kptlist=None):
-        r"""Solve IP-ADC using previously computed reference amplitudes.
-
-        Args:
-            nroots (int): Roots per selected momentum sector, capped at the
-                sector vector dimension.
-            guess (array_like, optional): Trial vectors with shape
-                (len(kptlist), nroots, vector_size()), in requested sector
-                order.
-            eris (_ChemistsERIs, optional): Pretransformed active MO integrals;
-                with None, the sector solver calls ao2mo().
-            kptlist (sequence[int], optional): Sector indices, defaulting to
-                every k point. Prepare amplitudes with ground_state_energy()
-                before invoking this lower-level entry point.
-
-        Returns:
-            tuple: E, U, P, X and the sector solver. The first four entries
-            follow kernel()'s charged shapes and units.
-            Read T/converged and other sector-specific data from the returned
-            solver. This helper does not attach it as the driver's _adc_es.
-
-        Prefer kernel() and result attributes in user code; this low-level
-        helper retains its return tuple for the common driver dispatch.
-
-        Examples:
-            >>> import numpy as np
-            >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCIP
-            >>> cell = gto.M(
-            ...     atom='He 0 0 0',
-            ...     a=np.eye(3) * 3,
-            ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
-            ...     verbose=0)
-            >>> kmf = scf.KRHF(
-            ...     cell, cell.make_kpts([1, 1, 2]),
-            ...     exxdiv=None).density_fit().run()
-            >>> mykradcip = KRADCIP(kmf).run(0)
-            >>> excitation_results = mykradcip.kernel(1, kptlist=[0])
-            >>> energies = mykradcip.E
-            >>> energies.round(6).tolist()
-            [[0.371589]]
-        """
-        from pyscf.pbc.adc.kadc_rhf_ip import KRADCIP
-        solver = KRADCIP(self)
-        return (*solver.kernel(nroots, guess, eris, kptlist), solver)
-
-    def ea_adc(self, nroots=None, guess=None, eris=None, kptlist=None):
-        r"""Solve EA-ADC using previously computed reference amplitudes.
-
-        Args:
-            nroots (int): Roots per selected momentum sector, capped at the
-                sector vector dimension.
-            guess (array_like, optional): Trial vectors with shape
-                (len(kptlist), nroots, vector_size()), in requested sector
-                order.
-            eris (_ChemistsERIs, optional): Pretransformed active MO integrals;
-                with None, the sector solver calls ao2mo().
-            kptlist (sequence[int], optional): Sector indices, defaulting to
-                every k point. Prepare amplitudes with ground_state_energy()
-                before invoking this lower-level entry point.
-
-        Returns:
-            tuple: E, U, P, X and the sector solver. The first four entries
-            follow kernel()'s charged shapes and units.
-            Read T/converged and other sector-specific data from the returned
-            solver. This helper does not attach it as the driver's _adc_es.
-
-        Prefer kernel() and result attributes in user code; this low-level
-        helper retains its return tuple for the common driver dispatch.
-
-        Examples:
-            >>> import numpy as np
-            >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCEA
-            >>> cell = gto.M(
-            ...     atom='He 0 0 0',
-            ...     a=np.eye(3) * 3,
-            ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
-            ...     verbose=0)
-            >>> kmf = scf.KRHF(
-            ...     cell, cell.make_kpts([1, 1, 2]),
-            ...     exxdiv=None).density_fit().run()
-            >>> mykradcea = KRADCEA(kmf).run(0)
-            >>> excitation_results = mykradcea.kernel(1, kptlist=[0])
-            >>> energies = mykradcea.E
-            >>> energies.round(6).tolist()
-            [[1.558245]]
-        """
-        from pyscf.pbc.adc.kadc_rhf_ea import KRADCEA
-        solver = KRADCEA(self)
-        return (*solver.kernel(nroots, guess, eris, kptlist), solver)
-
-    def ee_adc(self, nroots=None, guess=None, eris=None, kptlist=None):
-        r"""Solve EE-ADC using previously computed reference amplitudes.
-
-        Args:
-            nroots (int): Roots per selected momentum sector, capped at the
-                sector vector dimension.
-            guess (array_like, optional): Trial vectors with shape
-                (len(kptlist), nroots, vector_size()), in requested sector
-                order.
-            eris (_ChemistsERIs, optional): Pretransformed active MO integrals;
-                with None, the sector solver calls ao2mo().
-            kptlist (sequence[int], optional): Sector indices, defaulting to
-                every k point. Prepare amplitudes with ground_state_energy()
-                before invoking this lower-level entry point.
-
-        Returns:
-            tuple: E, U, P, X and the sector solver. The first four entries
-            follow kernel()'s neutral shapes and units.
-            Read T/converged and other sector-specific data from the returned
-            solver. This helper does not attach it as the driver's _adc_es.
-
-        Prefer kernel() and result attributes in user code; this low-level
-        helper retains its return tuple for the common driver dispatch.
-
-        Examples:
-            >>> import numpy as np
-            >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCEE
-            >>> cell = gto.M(
-            ...     atom='He 0 0 0',
-            ...     a=np.eye(3) * 3,
-            ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
-            ...     verbose=0)
-            >>> kmf = scf.KRHF(
-            ...     cell, cell.make_kpts([1, 1, 2]),
-            ...     exxdiv=None).density_fit().run()
-            >>> mykradcee = KRADCEE(kmf).run(0)
-            >>> excitation_results = mykradcee.kernel(1, kptlist=[0])
-            >>> energies = mykradcee.E
-            >>> energies.round(6).tolist()
-            [[1.756312]]
-        """
-        from pyscf.pbc.adc.kadc_rhf_ee import KRADCEE
-        solver = KRADCEE(self)
-        return (*solver.kernel(nroots, guess, eris, kptlist), solver)
 
     def density_fit(self, auxbasis=None, with_df=None):
         r"""Attach a density-fitting object for subsequent transformations.

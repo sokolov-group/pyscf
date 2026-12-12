@@ -194,6 +194,7 @@ class KADCBase(lib.StreamObject, ABC):
         # Rebuild reference data shared by all requested momentum sectors.
         self._reset_sector_cache()
         start = logger.process_clock(), logger.perf_counter()
+        self.dump_flags()
         eris = self._compute_reference(eris)
         logger.timer_debug1(self, 'ADC reference', *start)
         if nroots < 1:
@@ -202,7 +203,6 @@ class KADCBase(lib.StreamObject, ABC):
 
         started = logger.process_clock(), logger.perf_counter()
         log = logger.Logger(self.stdout, self.verbose)
-        self.dump_flags()
         nroots = min(nroots, self.vector_size())
         kptlist, guess = kadc_solver.validate_sectors(
             self.nkpts, kptlist, guess)
@@ -250,12 +250,11 @@ class KADCBase(lib.StreamObject, ABC):
         r"""Clear saved excited-state data after a reference-only calculation.
 
         Returns:
-            None: Set E, U, P, X, T, converged and _adc_es to None.
+            None: Set E, U, P, X, T and converged to None.
             Ground-state amplitudes, energy and orbitals remain available.
         """
         self.E = self.U = self.P = self.X = self.T = None
         self.converged = None
-        self._adc_es = None
         self._kptlist = None
 
     @property

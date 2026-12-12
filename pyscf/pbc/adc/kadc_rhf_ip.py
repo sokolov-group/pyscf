@@ -78,8 +78,6 @@ class KRADCIP(_KRADCCharged):
             constant.
         get_trans_moments_orbital: Build the effective ionization transition
             vector for one MO.
-        make_rdm1_eigenvectors_slow: Evaluate the retained explicit-loop
-            charged density expression.
         make_rdm1_eigenvectors: Contract left/right charged vectors into an
             active MO density.
 
@@ -1361,7 +1359,6 @@ class KRADCIP(_KRADCCharged):
         return self._transition_vector(kshift, T1, T2)
 
     make_rdm1_eigenvectors = kadc_ip_rdm.make_rdm1_eigenvectors
-    make_rdm1_eigenvectors_slow = kadc_ip_rdm.make_rdm1_eigenvectors_slow
 
     @property
     def singles_shape(self):

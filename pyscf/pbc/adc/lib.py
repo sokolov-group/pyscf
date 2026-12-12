@@ -17,11 +17,10 @@
 #         Alexander Sokolov <alexander.y.sokolov@gmail.com>
 #
 
-"""Tensor contractions, validation and logging shared by periodic ADC.
+"""Tensor contractions and validation shared by periodic ADC.
 
 ``einsum`` uses optimized contraction paths. ``MomentumContractions``
 keeps k-point conservation explicit without dense supercell tensors.
-``LINE_WIDTH`` controls the common summary and orbital-information tables.
 """
 from collections import Counter, OrderedDict
 from functools import lru_cache
@@ -31,11 +30,9 @@ import numpy as np
 
 from pyscf import lib as pyscf_lib
 from pyscf.lib import logger
-from pyscf.pbc.adc import kadc_logging
 from pyscf.pbc.adc.kadc_tensor import get_contract
 
 
-LINE_WIDTH = kadc_logging.DEFAULT_WIDTH
 IMPLEMENTED_METHODS = ('adc(2)', 'adc(2)-x', 'adc(3)')
 
 
@@ -125,18 +122,6 @@ def validate(adc):
     adc.method = check_implemented(adc.method)
     if adc.verbose >= logger.WARN:
         adc.check_sanity()
-
-
-def table_lines(data, title=None, width=None, *, table_format='aligned'):
-    """Format an ADC table using the historical module width setting."""
-    return kadc_logging.table_lines(
-        data, title, LINE_WIDTH if width is None else width,
-        table_format=table_format)
-
-
-def log_table(adc, data, title=None):
-    """Log a table using the driver's table_format and PySCF verbosity."""
-    kadc_logging.log_table(adc, data, title, width=LINE_WIDTH)
 
 
 _SIGNATURES = {
@@ -303,14 +288,7 @@ class MomentumContractions:
         self.add = self.kconserv[:, 0, :]
         self.neg = self.kconserv[0, :, 0]
         # Use the same padded orbital axes for energies and amplitudes.
-        if hasattr(adc, 'padded_coeff'):
-            coefficients, eo, ev = adc.padded_coeff, adc.e_occ, adc.e_vir
-        else:
-            from pyscf.pbc.mp.kmp2 import _add_padding
-            coefficients, energy = _add_padding(
-                adc, adc.mo_coeff, adc.mo_energy)
-            eo = np.asarray(energy)[:, :adc.nocc]
-            ev = np.asarray(energy)[:, adc.nocc:]
+        eo, ev = adc.e_occ, adc.e_vir
         t1 = adc.t1 if t1 is None else t1
         t2 = adc.t2 if t2 is None else t2
         self.data = {'eo': eo, 'ev': ev, 't2_1': t2[0],
@@ -342,7 +320,7 @@ class MomentumContractions:
         """
         value = 0
         for index, coefficient in terms:
-            for term_index in range(abs(coefficient)):
+            for _ in range(abs(coefficient)):
                 value = self.add[value, index if coefficient > 0
                                  else self.neg[index]]
         return value
@@ -419,7 +397,7 @@ class MomentumContractions:
             missing = labels - known.keys()
             if missing:
                 label = max(sorted(missing), key=lambda x: sum(
-                    x in coefficients for coefficients, operands in equations))
+                    x in coefficients for coefficients, _ in equations))
                 for kpt in range(self.nkpts):
                     solve(dict(known, **{label: kpt}))
             else:
@@ -433,8 +411,7 @@ class MomentumContractions:
         limit = self._cache_limit // 4
         if cost <= limit:
             while self._plans and self._plans_bytes + cost > limit:
-                equation_key, (path, old_cost) = self._plans.popitem(
-                    last=False)
+                _, (_, old_cost) = self._plans.popitem(last=False)
                 self._plans_bytes -= old_cost
             self._plans[key] = plans, cost
             self._plans_bytes += cost
@@ -467,7 +444,7 @@ class MomentumContractions:
         # Release older blocks until the new tensor fits the memory budget.
         while (self._cache and
                self._cache_bytes + value.nbytes > self._cache_limit):
-            cache_key, old = self._cache.popitem(last=False)
+            _, old = self._cache.popitem(last=False)
             self._cache_bytes -= old.nbytes
         self._cache[key] = value
         self._cache_bytes += value.nbytes

@@ -43,7 +43,7 @@ def table_lines(data, title=None, width=None, *, table_format='aligned'):
     Examples:
         Format and print every line of a fixed-width two-column table:
 
-        >>> from pyscf.pbc.adc.lib import table_lines
+        >>> from pyscf.pbc.adc.kadc_logging import table_lines
         >>> lines = table_lines(
         ...     {'k': [0, 1], 'Energy': ['1.0', '2.0']}, title='ADC', width=24)
         >>> for line in lines:  # doctest: +NORMALIZE_WHITESPACE
@@ -63,7 +63,7 @@ def table_lines(data, title=None, width=None, *, table_format='aligned'):
         A missing cell is left empty; width is a minimum and grows when
         the headings or formatted values need more space:
 
-        >>> from pyscf.pbc.adc.lib import table_lines
+        >>> from pyscf.pbc.adc.kadc_logging import table_lines
         >>> rows = table_lines({'k': [0, 1], 'E': ['1.0']}, width=5)
         >>> [cell.strip() for cell in rows[-1].split(',')]
         ['1', '']
@@ -132,7 +132,7 @@ def log_table(adc, data, title=None, *, width=None):
     Examples:
         >>> import io
         >>> from pyscf.lib import logger
-        >>> from pyscf.pbc.adc.lib import log_table
+        >>> from pyscf.pbc.adc.kadc_logging import log_table
         >>> from types import SimpleNamespace
         >>> output = io.StringIO()
         >>> model = SimpleNamespace(stdout=output, verbose=logger.INFO)

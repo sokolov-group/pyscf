@@ -5,6 +5,21 @@ The public restricted drivers are `KRADCBase`, `KRADCIP`, `KRADCEA` and
 the calculation for any reference family. Periodic unrestricted ADC is
 still to be implemented.
 
+Choose the sector when constructing the solver. For example, given a
+converged periodic KRHF reference `kmf`, solve for three ionization roots
+at the first k point with
+
+```python
+from pyscf.pbc.adc import KRADCIP
+
+model = KRADCIP(kmf)
+energies, vectors, strengths, amplitudes = model.kernel(nroots=3, kptlist=[0])
+```
+
+Use `KRADCEA` for attachment or `KRADCEE` for neutral excitations. For EE,
+`kptlist` selects momentum transfers and the last two results are oscillator
+strengths and transition densities.
+
 ## Follow one Davidson iteration
 
 1. `KADCBase.kernel` prepares the reference once. It validates the list of
@@ -102,12 +117,8 @@ model.set(verbose=4, table_format='csv')
 
 This changes only table records. Other PySCF messages still use the
 driver's output stream. To obtain just a table as a list of strings, use
-`pyscf.pbc.adc.lib.table_lines(data, table_format='csv')`. Short columns
-are padded with empty fields.
-
-The legacy modules `kadc_ip`, `kadc_ea` and `kadc_ee` forward imports to
-their restricted implementations. New code should import the public
-classes from `pyscf.pbc.adc`.
+`pyscf.pbc.adc.kadc_logging.table_lines(data, table_format='csv')`.
+Short columns are padded with empty fields.
 
 ## Add a reference family
 

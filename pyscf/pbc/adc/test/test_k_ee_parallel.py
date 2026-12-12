@@ -24,7 +24,7 @@ import numpy as np
 
 from pyscf import lib
 from pyscf.pbc import adc, gto, scf
-from pyscf.pbc.adc import kadc_ee, kadc_parallel, kadc_solver
+from pyscf.pbc.adc import kadc_parallel, kadc_rhf_ee, kadc_solver
 
 
 @contextmanager
@@ -62,7 +62,7 @@ class SectorTests(unittest.TestCase):
                 np.testing.assert_allclose(action(-x), -sigma, atol=1e-13)
                 diagonal.assert_called_once()
             model.max_memory = 0
-            self.assertFalse(kadc_ee._fits_couplings(model))
+            self.assertFalse(kadc_rhf_ee._fits_couplings(model))
             reference, ref_diag = model.gen_matvec(1, eris=eris)
             np.testing.assert_allclose(sigma, reference(x), rtol=0, atol=1e-12)
             np.testing.assert_allclose(diag, ref_diag, rtol=0, atol=1e-12)

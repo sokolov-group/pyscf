@@ -94,5 +94,4 @@ class KnownValues(unittest.TestCase):
 
 
 if __name__ == '__main__':
-    print('kadc_ip_basic tests')
     unittest.main()

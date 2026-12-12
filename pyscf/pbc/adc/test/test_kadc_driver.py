@@ -96,21 +96,17 @@ class DriverTests(unittest.TestCase):
             self.assertIs(cls.kernel, adc.KADCBase.kernel)
 
     def test_restricted_imports(self):
-        """Legacy modules and public imports must select the same classes."""
-        from pyscf.pbc.adc import kadc_ip, kadc_ea, kadc_ee
+        """Public drivers come from their restricted sector modules."""
         from pyscf.pbc.adc import kadc_rhf_ip, kadc_rhf_ea, kadc_rhf_ee
-        for old, new, cls in (
-                (kadc_ip, kadc_rhf_ip, adc.KRADCIP),
-                (kadc_ea, kadc_rhf_ea, adc.KRADCEA),
-                (kadc_ee, kadc_rhf_ee, adc.KRADCEE)):
-            self.assertIs(getattr(old, cls.__name__), cls)
-            self.assertIs(getattr(new, cls.__name__), cls)
-            self.assertEqual(cls.__module__, new.__name__)
+
+        self.assertIs(adc.KRADCIP, kadc_rhf_ip.KRADCIP)
+        self.assertIs(adc.KRADCEA, kadc_rhf_ea.KRADCEA)
+        self.assertIs(adc.KRADCEE, kadc_rhf_ee.KRADCEE)
 
     def test_csv_tables(self):
         """Escape CSV fields, respect verbosity and omit disabled columns."""
         from pyscf.lib import logger
-        from pyscf.pbc.adc.lib import log_table
+        from pyscf.pbc.adc.kadc_logging import log_table
 
         model = _TwoBlockModel().set(table_format='csv')
         model.stdout = io.StringIO()

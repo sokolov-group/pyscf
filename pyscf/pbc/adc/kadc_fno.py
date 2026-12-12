@@ -211,15 +211,13 @@ class _KRADCFNO(kadc_rhf.KRADCBase):
         space.
 
         Returns:
-            None: Drop t1, t2, _adc_es and the virtual-ladder intermediate;
-            clear
+            None: Drop t1, t2 and the virtual-ladder intermediate. Clear
             cached orbital padding and any automatic chunk estimate. Canonical
             energies, FNO densities and correction results remain available.
             The next amplitude calculation replaces the previous scratch owner.
         """
         self.t1 = None
         self.t2 = None
-        self._adc_es = None
         self._invalidate_orbitals()
         if hasattr(self.imds, 't2_1_vvvv'):
             self.imds.t2_1_vvvv = None
@@ -311,7 +309,7 @@ class _KRADCFNO(kadc_rhf.KRADCBase):
             v = _pick(nvir_act, i)
 
             self.make_fno(
-                self.rdm1_ss, self._scf, log, thresh=t, pct_occ=p, nvir_act=v)
+                self.rdm1_ss, log, thresh=t, pct_occ=p, nvir_act=v)
 
             # Retain this orbital layout across the correction calculation.
             fno_mo_coeff = list(self.mo_coeff)
@@ -343,7 +341,7 @@ class _KRADCFNO(kadc_rhf.KRADCBase):
             self.mo_energy = all_mo_energy
             self.frozen = all_frozen
             self.mo_occ = [[np.copy(oc) for oc in _can_mo_occ]
-                           for threshold_index in range(n_thresh)]
+                           for _ in range(n_thresh)]
             self.delta_e_corr = all_delta_e_corr
             self.e_corr_fno = all_e_corr_fno
 
@@ -478,7 +476,7 @@ class _KRADCFNO(kadc_rhf.KRADCBase):
             v = _pick(nvir_act, i)
 
             self.make_fno(
-                self.rdm1_ss, self._scf, log, thresh=t, pct_occ=p, nvir_act=v)
+                self.rdm1_ss, log, thresh=t, pct_occ=p, nvir_act=v)
 
             fno_mo_coeff = list(self.mo_coeff)
             fno_mo_energy = list(self.mo_energy)
@@ -517,7 +515,7 @@ class _KRADCFNO(kadc_rhf.KRADCBase):
             self.mo_energy = all_mo_energy
             self.frozen = all_frozen
             self.mo_occ = [[np.copy(oc) for oc in _can_mo_occ]
-                           for threshold_index in range(n_thresh)]
+                           for _ in range(n_thresh)]
             self.delta_e_corr = all_delta_e_corr
             self.e_corr_fno = all_e_corr_fno
             self.delta_e = all_delta_e
@@ -561,9 +559,9 @@ class _KRADCFNO(kadc_rhf.KRADCBase):
         if if_gs:
             kadc_rhf.KRADCBase.ground_state_energy(self)
         else:
-            (self.e_ssfno, self.v_ssfno, self.p_ssfno,
-             transition_amplitudes) = kadc_rhf.KRADCBase.kernel(
-                 self, nroots, guess=guess, kptlist=kptlist)
+            self.e_ssfno, self.v_ssfno, self.p_ssfno, _ = (
+                kadc_rhf.KRADCBase.kernel(
+                    self, nroots, guess=guess, kptlist=kptlist))
             self.delta_e = self.e_can - self.e_ssfno
             # Match quasiparticle energies by rank within each sector.
             if self.if_ref_qp:
@@ -709,9 +707,9 @@ class _KRADCFNO(kadc_rhf.KRADCBase):
         if if_gs:
             kadc_rhf.KRADCBase.ground_state_energy(self)
         else:
-            (self.e_can, self.v_can, self.p_can,
-             transition_amplitudes) = kadc_rhf.KRADCBase.kernel(
-                 self, nroots, guess=guess, kptlist=kptlist)
+            self.e_can, self.v_can, self.p_can, _ = (
+                kadc_rhf.KRADCBase.kernel(
+                    self, nroots, guess=guess, kptlist=kptlist))
         log.info(f'Current memory use: {lib.current_memory()[0]:.0f} MB')
         self.e_corr_can = self.e_corr
         # Resolve ranked or explicitly listed roots to sector and root indices.
@@ -734,8 +732,7 @@ class _KRADCFNO(kadc_rhf.KRADCBase):
                         'elements in the second list of ref_state should be'
                         ' int type'))
                 if isinstance(self.ref_state[0][0], (int, np.integer)):
-                    sidx = ([self.ref_state[0] for sector_index in range(
-                        len(self.ref_state[1]))])
+                    sidx = [self.ref_state[0] for _ in self.ref_state[1]]
                 else:
                     if len(self.ref_state[0]) != len(self.ref_state[1]):
                         raise ValueError((
@@ -773,11 +770,10 @@ class _KRADCFNO(kadc_rhf.KRADCBase):
         # Discard amplitudes and intermediates tied to the canonical space.
         self.t1 = None
         self.t2 = None
-        self._adc_es = None
         self.imds.t2_1_vvvv = None
 
-    def make_fno(self, rdm1_ss, mf, log, thresh=None, pct_occ=None,
-        nvir_act=None):
+    def make_fno(self, rdm1_ss, log, thresh=None, pct_occ=None,
+                 nvir_act=None):
         r"""Rotate virtual MOs to retained semicanonical natural-orbital
         subspaces.
 
@@ -792,8 +788,6 @@ class _KRADCFNO(kadc_rhf.KRADCBase):
             rdm1_ss (ndarray): Density with frozen MOs restored, shape
                 (nkpts, nmo_full, nmo_full), matching the current canonical
                 orbitals.
-            mf (KRHF): Retained for interface compatibility; the transformation
-                reads orbital coefficients/energies from this FNO driver.
             log (logger.Logger): Logger for automatic one-orbital retention
                 messages.
             thresh (float, optional): Keep natural occupations strictly above
@@ -838,7 +832,7 @@ class _KRADCFNO(kadc_rhf.KRADCBase):
             >>> log = logger.Logger(mykradc_fno.stdout, 0)
             >>> started = logger.process_clock(), logger.perf_counter()
             >>> mykradc_fno.make_ss_rdm1(log, started, if_gs=True)
-            >>> mykradc_fno.make_fno(mykradc_fno.rdm1_ss, kmf, log, nvir_act=1)
+            >>> mykradc_fno.make_fno(mykradc_fno.rdm1_ss, log, nvir_act=1)
             >>> len(mykradc_fno.mo_coeff), mykradc_fno.mo_coeff[0].shape
             (2, (2, 2))
         """

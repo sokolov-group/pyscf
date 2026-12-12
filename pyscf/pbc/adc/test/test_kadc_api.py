@@ -12,7 +12,7 @@ import weakref
 import numpy as np
 
 from pyscf.pbc import adc, gto, scf
-from pyscf.pbc.adc import kadc_ao2mo, kadc_rhf, lib as adc_lib
+from pyscf.pbc.adc import kadc_ao2mo, kadc_logging, kadc_rhf
 from pyscf.pbc.scf.hf import INVALID_ORBITAL_ENERGY
 
 
@@ -491,7 +491,7 @@ class DriverAPI(unittest.TestCase):
                     actual = mykradc.kernel(0, kptlist=[])
                 self.assertAlmostEqual(actual, expected, 12)
                 self.assertEqual(mykradc.nroots, 2)
-                for field in ('E', 'U', 'P', 'X', 'T', 'converged', '_adc_es'):
+                for field in ('E', 'U', 'P', 'X', 'T', 'converged'):
                     self.assertIsNone(getattr(mykradc, field))
                 self.assertIsNotNone(mykradc.t2[0])
                 self.assertAlmostEqual(mykradc.kernel(-2), expected, 12)
@@ -500,8 +500,7 @@ class DriverAPI(unittest.TestCase):
         r"""Check the FNO zero-root scalar-energy path.
 
         Request ground-density FNOs with nroots=0, compare the returned energy
-        with e_corr_fno, and verify that no excited-state solver remains
-        attached.
+        with e_corr_fno, and check that no excitation results remain.
 
         Returns:
             None: unittest reports an assertion failure if the stated contract
@@ -512,7 +511,8 @@ class DriverAPI(unittest.TestCase):
         self.assertIsInstance(energy, float)
         self.assertEqual(energy, mykradc_fno.e_corr_fno)
         self.assertIsNone(mykradc_fno.E)
-        self.assertIsNone(mykradc_fno._adc_es)
+        self.assertIsNone(mykradc_fno.U)
+        self.assertIsNone(mykradc_fno.converged)
 
     def test_direct_neutral_reference_only(self):
         r"""Check a direct KRADCEE reference-only run without constructing an
@@ -886,16 +886,20 @@ class LoggingAPI(unittest.TestCase):
             None: unittest reports an assertion failure if the stated contract
             fails.
         """
-        with mock.patch.object(adc_lib, 'LINE_WIDTH', 50):
-            lines = adc_lib.table_lines({'k': [0, 1], 'E': ['1.0']}, 'ADC')
+        with mock.patch.object(kadc_logging, 'DEFAULT_WIDTH', 50):
+            lines = kadc_logging.table_lines(
+                {'k': [0, 1], 'E': ['1.0']}, 'ADC')
         self.assertTrue(all((len(line) == 50 for line in lines)))
         self.assertIn('End of ADC', lines[-1])
         self.assertIn(',', lines[1])
         mykradc = adc.KRADCIP(mf)
         mykradc.stdout, mykradc.verbose = io.StringIO(), 4
         mykradc.ground_state_energy()
+        settings = '******** KRADCIP /'
+        self.assertEqual(mykradc.stdout.getvalue().count(settings), 1)
         mykradc.kernel(1, kptlist=[0])
         output = mykradc.stdout.getvalue()
+        self.assertEqual(output.count(settings), 2)
         self.assertIn('End of ADC orbital information', output)
         self.assertIn('End of ADC calculation summary', output)
 

@@ -363,10 +363,6 @@ class _ChemistsERIs:
         """
         return _IntegralBlocks(self, 'vvvv', self._get_vvvv)
 
-    # Compatibility with existing scripts using the original accessor names.
-    ovvv_blocks = ovvv_kpoint_normalized
-    vvvv_blocks = vvvv_kpoint_normalized
-
     def _get_ovvv(self, kp, kq, kr):
         r"""Read one normalized ovvv block from storage or DF factors.
 
@@ -472,8 +468,8 @@ class AO2MO:
             k-point helper, memory settings and an SCF DF transformation
             object.
         backend (str, optional): 'auto', 'incore', 'outcore' or 'density_fit'.
-            None uses adc.integral_backend; 'df' aliases 'density_fit'. Auto
-            selects GDF factor transformation when available, otherwise uses
+            None uses adc.integral_backend. Automatic selection
+            uses GDF factors when available. Other references use
             an integral-memory estimate to choose incore or outcore storage.
 
     Attributes:
@@ -567,8 +563,6 @@ class AO2MO:
                     available = adc.max_memory - lib.current_memory()[0]
                     backend = ('incore' if adc.incore_complete
                                or required < available else 'outcore')
-            case 'df':
-                backend = 'density_fit'
             case 'incore' | 'outcore' | 'density_fit':
                 pass
             case _:

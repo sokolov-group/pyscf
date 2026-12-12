@@ -416,15 +416,10 @@ class KRADCEE(KRADCBase):
             (2, 2, 1, 1, 1, 1)
         """
         e_occ, e_vir = self.e_occ, self.e_vir
-        ia, ai, doubles = self._momentum_maps(kshift)
+        ia, _, _ = self._momentum_maps(kshift)
         M_ph = np.zeros(self._singles_ham_shape, dtype=self.padded_coeff.dtype)
         for ki in range(self.nkpts):
             kd = ia[ki]
-            # Prototype:
-            # M[ki, ki] += einsum('A,AD,IL->IDLA', e_vir[kd],
-            #                     np.eye(self.nvir), np.eye(self.nocc))
-            # M[ki, ki] -= einsum('L,AD,IL->IDLA', e_occ[ki],
-            #                     np.eye(self.nvir), np.eye(self.nocc))
             # A repeated-index view updates only the i-a diagonal, without
             # constructing identities or full four-index energy tensors.
             diagonal = np.einsum('idid->id', M_ph[ki, ki])
