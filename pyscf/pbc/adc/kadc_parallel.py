@@ -62,7 +62,20 @@ def _driver(adc):
 
 
 def worker_count(adc, shifts, nroots, guess, arrays=None):
-    """Bound concurrency by PySCF threads, CPU affinity and working sets."""
+    """Bound concurrency by PySCF threads, CPU affinity and working sets.
+
+    Args:
+        adc: Driver with a prepared reference and solver settings.
+        shifts: Pending momentum sectors, excluding restored results.
+        nroots (int): Requested roots per sector.
+        guess: Initial vectors included in the shared storage estimate.
+        arrays (dict or None): Preselected worker data, if available.
+
+    Returns:
+        int: Number of concurrent sectors. One selects the serial path.
+        The estimate reserves shared arrays once and Davidson vectors
+        per worker. Limited scratch space also forces serial execution.
+    """
     limit = adc.nworkers
     if limit is not None and (
             not isinstance(limit, (int, np.integer)) or limit < 1):
@@ -155,18 +168,18 @@ def _pack_virtuals(adc, arrays):
     """Share small DF ovvv tensors across EE workers, once per solve."""
     if not adc._neutral or 'ovvv' in arrays or 'Lov' not in arrays:
         return
-    o, v, n = adc.nocc, adc.nvir, adc.nkpts
-    shape = (n, n, n, o, v, v, v)
+    nocc, nvir, nkpts = adc.nocc, adc.nvir, adc.nkpts
+    shape = (nkpts, nkpts, nkpts, nocc, nvir, nvir, nvir)
     dtype = arrays['Lov'].dtype
     size = np.prod(shape) * dtype.itemsize
     if size > min(128e6, (adc.max_memory - lib.current_memory()[0]) * 0.05e6,
                   shutil.disk_usage(lib.param.TMPDIR).free * 0.1):
         return
     blocks = np.empty(shape, dtype=dtype)
-    for i, a, b in np.ndindex(shape[:3]):
-        c = adc.khelper.kconserv[i, a, b]
-        blocks[i, a, b] = _ChemistsERIs.ovvv_df(
-            arrays['Lov'][i, a], arrays['Lvv'][b, c]) / n
+    for ki, ka, kb in np.ndindex(shape[:3]):
+        kc = adc.khelper.kconserv[ki, ka, kb]
+        blocks[ki, ka, kb] = _ChemistsERIs.ovvv_df(
+            arrays['Lov'][ki, ka], arrays['Lvv'][kb, kc]) / nkpts
     arrays['ovvv'] = blocks
     del arrays['Lov']
     if adc.method == 'adc(2)':
@@ -188,6 +201,15 @@ def _export(folder, arrays):
 
 
 def settings(adc):
+    """Collect driver settings needed to reconstruct the sector action.
+
+    Args:
+        adc: Parent driver whose reference arrays are exported separately.
+
+    Returns:
+        dict: Solver and contraction options, plus neutral property
+        settings for EE. Automatic chunk sizes are recomputed locally.
+    """
     keys = ('method', 'exxdiv', 'conv_tol', 'tol_residual', 'max_space',
             'max_cycle', 'compute_properties', 'approx_trans_moments',
             'momentum_chunk_size', 'tensor_backend')
@@ -201,7 +223,20 @@ def settings(adc):
 
 
 def solve(adc, arrays, jobs, nroots, workers, results):
-    """Use atomic file removal to assign pending sectors to idle workers."""
+    """Use atomic file removal to assign pending sectors to idle workers.
+
+    Args:
+        adc: Parent driver providing the cell and resource limits.
+        arrays (dict): Named tensors exported to read-only memory maps.
+            Packing small DF blocks can change this mapping in place.
+        jobs: Triples of output position, mesh index and checkpoint path.
+        nroots (int): Number of roots per sector.
+        workers (int): Processes to launch with one numerical thread each.
+        results (tuple): Parent arrays filled in request order.
+
+    Raises:
+        RuntimeError: A child process exited unsuccessfully.
+    """
     env = os.environ.copy()
     env.update(dict.fromkeys(_THREADS, '1'))
     env['PYTHONPATH'] = os.pathsep.join(map(str, sys.path))

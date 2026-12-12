@@ -123,7 +123,16 @@ class KRADCEE(KRADCBase):
     oscillator_strength_mode = 'supercell'
 
     def _shared_imds(self, eris):
-        """Reuse the transfer-independent occupied and virtual terms."""
+        """Reuse the transfer-independent occupied and virtual terms.
+
+        Args:
+            eris: MO integrals containing the occupied-virtual blocks.
+
+        Returns:
+            tuple or None: Occupied and virtual corrections shared across
+            transfers when they fit in memory. Otherwise each sector builds
+            its singles block without this cache.
+        """
         t2 = self.t2[0]
         if _fits_singles(self, t2):
             return _diagonal_corrections(np.asarray(t2), np.asarray(eris.ovov),
@@ -667,7 +676,19 @@ class KRADCEE(KRADCBase):
         return diagonal
 
     def gen_matvec(self, kshift, imds=None, eris=None):
-        """Build the singles block and doubles diagonal once per transfer."""
+        """Build the singles block and doubles diagonal once per transfer.
+
+        Args:
+            kshift (int): Momentum transfer index for the neutral excitation.
+            imds: Singles matrix for this transfer, a pair of occupied and
+                virtual corrections from _shared_imds(), or None to build
+                the matrix from the reference.
+            eris: MO integral owner. Defaults to the result of ao2mo().
+
+        Returns:
+            tuple: A callable that maps a flat trial vector to its sigma
+            vector and the diagonal used by the Davidson preconditioner.
+        """
         if eris is None:
             eris = self.ao2mo()
         if isinstance(imds, tuple):

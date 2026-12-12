@@ -16,7 +16,30 @@
 #         Alexander Sokolov <alexander.y.sokolov@gmail.com>
 #
 
-"""Public imports for the restricted periodic ADC drivers."""
+"""Public imports for restricted periodic ADC.
+
+KRADCBase prepares the reference. KRADCIP and KRADCEA solve the charged
+problems, while KRADCEE handles neutral singlets. The concrete classes
+live in their own modules. Importing them here preserves the original API.
+
+Notation:
+    In Banerjee and Sokolov (2022), doi:10.1021/acs.jctc.2c00565,
+    Eqs. (4)-(8), M is the charged effective Hamiltonian, Y its eigenvectors,
+    T the transition moments, X the spectroscopic amplitudes and P the
+    pole strengths. The driver stores energies in E (Hartree) and Y in U.
+    U has axes (sector, root, configuration). For one sector, U[k].T
+    gives the column convention of the paper. The IP driver reports
+    ionization energies after reversing the removal-pole sign.
+
+    In EE calculations X stores transition densities, T is their flattened
+    view and P contains oscillator strengths. The same attribute names
+    therefore carry different physical quantities in the neutral sector.
+
+Examples:
+    >>> from pyscf.pbc.adc import kadc_rhf
+    >>> issubclass(kadc_rhf.KRADCIP, kadc_rhf.KRADCBase)
+    True
+"""
 from pyscf.pbc.adc.kadc_base import (
     KRADCBase, make_ref_rdm1, mo_splitter, orbital_number_lists,
 )

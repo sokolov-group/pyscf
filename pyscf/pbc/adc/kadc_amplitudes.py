@@ -34,7 +34,23 @@ from pyscf.pbc.lib import kpts_helper
 
 
 def second_order_doubles(adc, eris, t2, ladder, out, occ, vir):
-    """Use batched momentum sums for small blocks on an unpadded mesh."""
+    """Build second-order ground-state doubles in the supplied buffers.
+
+    Args:
+        adc: Restricted driver defining the mesh and memory limit.
+        eris: MO integrals or density-fitting factors.
+        t2: First-order doubles with axes (ki, kj, ka, i, j, a, b).
+            Momentum conservation fixes kb.
+        ladder: Output buffer for the particle-particle ladder.
+        out: Output buffer for the second-order doubles amplitudes.
+        occ: Active occupied positions in each padded k-point block.
+        vir: Active virtual positions in each padded k-point block.
+
+    Notes:
+        The batched path requires uniform unpadded orbital spaces and
+        normalized virtual integrals. The streaming path also supports
+        padded orbitals and disk-backed buffers.
+    """
     n, o, v = adc.nkpts, adc.nocc, adc.nvir
     # Includes stored blocks, two gathered operands, maps and intermediates.
     budget = n**3 * (t2.dtype.itemsize * (8*o**2*v**2 + 3*(o**4 + v**4)) + 128)

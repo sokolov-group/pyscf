@@ -32,7 +32,17 @@ from pyscf.lib import logger
 
 
 def validate_sectors(nkpts, kptlist, guess):
-    """Materialize the sector order once and preserve repeated transfers."""
+    """Materialize the sector order once and preserve repeated transfers.
+
+    Args:
+        nkpts (int): Size of the full mesh.
+        kptlist (iterable or None): Requested indices in output order.
+        guess (array_like or None): One set of vectors per list entry.
+
+    Returns:
+        tuple: List of mesh indices and an array of guesses or None.
+        A repeated index may have a distinct guess at each position.
+    """
     kptlist = list(range(nkpts) if kptlist is None else kptlist)
     if not kptlist or not all(isinstance(k, (int, np.integer)) and
                               0 <= k < nkpts for k in kptlist):
@@ -48,7 +58,21 @@ def validate_sectors(nkpts, kptlist, guess):
 
 def solve_sector(action, diag, initial, *, tol, tol_residual, max_space,
                  max_cycle, max_memory, verbose):
-    """Solve a prepared linear problem without accessing ADC or its ERIs."""
+    """Solve a prepared linear problem without accessing ADC or its ERIs.
+
+    Args:
+        action (callable): Map one flat trial vector to its sigma vector.
+        diag (ndarray): Approximate diagonal in the same packed basis.
+        initial (sequence): One starting vector per requested root.
+        tol, tol_residual (float): Energy and residual convergence criteria.
+        max_space, max_cycle (int): Subspace and iteration limits.
+        max_memory (float): Davidson memory allowance in MB.
+        verbose: PySCF logger or verbosity level.
+
+    Returns:
+        tuple: Convergence flags, eigenvalues in Hartree and root vectors.
+        The sector driver applies the appropriate normalization afterwards.
+    """
     return lib.linalg_helper.davidson_nosym1(
         lambda xs: [action(x) for x in xs], initial, diag,
         nroots=len(initial), tol=tol, tol_residual=tol_residual,
@@ -57,7 +81,14 @@ def solve_sector(action, diag, initial, *, tol, tol_residual, max_space,
 
 
 def allocate_results(adc, nsectors, nroots):
-    """Allocate ordered results with zeroed optional properties."""
+    """Allocate ordered results with zeroed optional properties.
+
+    Returns:
+        tuple: Energies, vectors, strengths, transition quantities and flags.
+        The first two axes of the energies are sector position and root.
+        Charged transitions use (sector, orbital, root), whereas EE densities
+        use (sector, root, k, orbital, orbital).
+    """
     shape = nsectors, nroots
     dtype = np.result_type(adc.t2[0])
     energies = np.empty(shape)
@@ -70,7 +101,21 @@ def allocate_results(adc, nsectors, nroots):
 
 
 def solve_one(adc, eris, shared, shift, nroots, guess):
-    """Prepare one matrix action and calculate its roots and properties."""
+    """Prepare one matrix action and calculate its roots and properties.
+
+    Args:
+        adc: Sector driver with a prepared ground state.
+        eris: Active integral container.
+        shared: Charged singles matrix for all momenta, a pair of EE
+            one-body corrections or None.
+        shift (int): Physical mesh index, independent of result position.
+        nroots (int): Number of eigenpairs.
+        guess (ndarray or None): Initial vectors for this sector only.
+
+    Returns:
+        tuple: One row of the arrays described by allocate_results().
+        The Hamiltonian action is prepared once and reused by Davidson.
+    """
     log = logger.new_logger(adc)
     start = logger.process_clock(), logger.perf_counter()
     action, diag = adc.gen_matvec(shift, shared, eris)
@@ -96,7 +141,13 @@ def solve_one(adc, eris, shared, shift, nroots, guess):
 
 
 def _checkpoint_folder(adc, arrays, nroots):
-    """Fingerprint the active reference, settings and integral contents."""
+    """Fingerprint the active reference, settings and integral contents.
+
+    Returns:
+        Path: Directory keyed by the cell, orbitals, amplitudes, integrals,
+        guesses and numerical options. Hashing by leading slice bounds the
+        extra memory required for disk-backed data.
+    """
     from pyscf.pbc.adc.kadc_parallel import settings
     cell = adc.cell
     metadata = [1, type(adc).__name__, settings(adc), nroots, adc.frozen,
@@ -116,7 +167,11 @@ def _checkpoint_folder(adc, arrays, nroots):
 
 
 def save_result(path, row):
-    """Publish complete, converged rows atomically, including properties."""
+    """Publish complete, converged rows atomically, including properties.
+
+    An unset path disables checkpointing. All roots must converge before
+    a temporary file replaces the destination in the same directory.
+    """
     if path is None or not row[-1].all():
         return
     with tempfile.NamedTemporaryFile(dir=Path(path).parent,
@@ -130,7 +185,13 @@ def save_result(path, row):
 
 
 def read_result(path, results, i):
-    """Load an unpickled row with the expected shapes and dtypes."""
+    """Load an unpickled row with the expected shapes and dtypes.
+
+    Args:
+        path: NumPy archive produced by the worker or checkpoint writer.
+        results (tuple): Preallocated output arrays, modified in place.
+        i (int): Position in the requested list, not the physical k index.
+    """
     with np.load(path, allow_pickle=False) as archive:
         for j, dest in enumerate(results):
             array = archive[f'arr_{j}']
@@ -140,6 +201,12 @@ def read_result(path, results, i):
 
 
 def _pending(adc, arrays, shifts, nroots, results):
+    """Restore compatible rows and list the sectors still requiring work.
+
+    Returns:
+        list: Tuples of output position, mesh index and optional path.
+        Incomplete or incompatible archives are recomputed.
+    """
     if adc.checkpoint_dir is None:
         return [(i, k, None) for i, k in enumerate(shifts)]
     folder = _checkpoint_folder(adc, arrays, nroots)
@@ -158,7 +225,20 @@ def _pending(adc, arrays, shifts, nroots, results):
 
 
 def solve_sectors(adc, eris, kptlist, nroots, guess):
-    """Share reference intermediates across serial or concurrent jobs."""
+    """Share reference intermediates across serial or concurrent jobs.
+
+    Args:
+        adc: Driver with amplitudes already evaluated.
+        eris: Integral owner for the active orbital space.
+        kptlist (list): Validated mesh indices, including repeats.
+        nroots (int): Roots per sector.
+        guess (ndarray or None): Initial vectors in request order.
+
+    Returns:
+        tuple: Arrays from allocate_results() in request order. Restored
+        sectors bypass both Hamiltonian preparation and diagonalization.
+        Only pending sectors enter the worker-count estimate.
+    """
     from pyscf.pbc.adc import kadc_parallel
     results = allocate_results(adc, len(kptlist), nroots)
     arrays = kadc_parallel.reference_arrays(adc, eris, guess)

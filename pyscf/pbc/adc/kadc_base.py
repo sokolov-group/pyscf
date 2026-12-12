@@ -387,7 +387,17 @@ class KRADCBase(lib.StreamObject):
             self._nocc = self._nmo = self._nvir = None
 
     def _init_from_scf(self, mf, frozen, mo_coeff, mo_occ, mo_energy, kpts):
-        """Bind a cell or KRHF reference without running SCF."""
+        """Bind a cell or KRHF reference without running SCF.
+
+        Args:
+            mf: Periodic cell or k-point SCF object. Other KSCF references
+                are converted with to_rhf() before binding the orbitals.
+            frozen: Orbitals excluded from correlation.
+            mo_coeff: Optional restricted orbital coefficients by k point.
+            mo_occ: Optional occupations in the same orbital order.
+            mo_energy: Optional orbital energies in Hartree.
+            kpts: Mesh coordinates for a cell. An SCF object owns its mesh.
+        """
         # Cell inputs create a KRHF reference; SCF remains deferred.
         if isinstance(mf, gto.Cell):
             mesh = np.zeros((1, 3)) if kpts is None else np.asarray(kpts)
@@ -1707,8 +1717,13 @@ class KRADCBase(lib.StreamObject):
 class _KRADCCharged(KRADCBase):
     """Shared kernel conventions for electron attachment and removal.
 
-    Methods:
-        Inherits kernel and get_properties from KRADCBase.
+    Both sectors project normalized roots onto one-electron transition
+    moments. IP exchanges two holes in the normalization metric and EA
+    exchanges two particles. Each concrete driver supplies its own
+    normalization, transition moments and Hamiltonian blocks.
+
+    The batched matrix actions live in kadc_charged. This class handles
+    the shared data layout and property evaluation around those actions.
     """
 
     _strength_label = 'Spec factor'
@@ -1716,14 +1731,37 @@ class _KRADCCharged(KRADCBase):
     def _root_properties(self, kshift, U, nroots, energies):
         """Project normalized charged roots onto transition orbitals.
 
-        Return spin-summed pole strengths and orbital-by-root amplitudes.
+        Args:
+            kshift (int): Momentum of the removed or attached electron.
+            U (ndarray): Writable root columns, normalized here in place.
+            nroots (int): Number of columns in U.
+            energies: Accepted for compatibility with the neutral driver.
+                Charged pole strengths do not require excitation energies.
+
+        Returns:
+            tuple: Spin-summed pole strengths P of shape (nroots,) and
+            spectroscopic amplitudes X of shape (nmo, nroots). The factor
+            of two counts equivalent spin channels of the restricted
+            reference.
+
+        References:
+            Banerjee and Sokolov (2022), doi:10.1021/acs.jctc.2c00565,
+            Eqs. (4)-(8). U holds the columns called Y in the paper.
         """
         T = self.get_trans_moments(kshift)
         X = T @ self.renormalize_eigenvectors(kshift, U, nroots)
         return 2.0 * einsum('pi,pi->i', X.conj(), X).real, X
 
     def _shared_imds(self, eris):
-        """Build the singles intermediate shared by all charged k sectors."""
+        """Build the singles intermediate shared by all charged k sectors.
+
+        Args:
+            eris: MO integrals for the active restricted reference.
+
+        Returns:
+            ndarray: All 1h-1h (IP) or 1p-1p (EA) blocks indexed by external
+            momentum. Each sector selects its own block before iteration.
+        """
         return self.get_imds(eris)
 
     def _transition_shape(self, nroots):
@@ -1731,6 +1769,15 @@ class _KRADCCharged(KRADCBase):
         return (self.nmo, nroots)
 
     def _prepare_root_vectors(self, kshift, roots):
-        """Copy root columns for in-place property normalization."""
+        """Copy root columns for in-place property normalization.
+
+        Args:
+            kshift (int): Sector index supplied by the common solver.
+            roots (ndarray): Davidson vectors with one root per row.
+
+        Returns:
+            ndarray or None: Independent columns for charged transition
+            moments, or None when properties are disabled.
+        """
         # Charged properties normalize in place. Preserve the Davidson roots.
         return roots.T.copy() if self.compute_properties else None

@@ -26,12 +26,25 @@ import numpy as np
 
 
 def _numpy(equation, *arrays):
+    """Contract host arrays, planning the path for three or more operands.
+    """
     return np.einsum(equation, *arrays, optimize=len(arrays) > 2)
 
 
 @lru_cache(maxsize=2)
 def get_contract(name):
-    """Resolve the selected backend without importing optional dependencies."""
+    """Select a contraction callable and cache it by backend name.
+
+    Args:
+        name (str): 'numpy' or 'opt_einsum'. The latter is imported on use.
+
+    Returns:
+        callable: Accepts an einsum equation followed by host arrays.
+
+    Raises:
+        ValueError: The backend name is unknown.
+        ImportError: The selected optional package is unavailable.
+    """
     if name == 'numpy':
         return _numpy
     if name == 'opt_einsum':
