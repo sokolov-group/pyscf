@@ -463,7 +463,7 @@ def amplitudes(self, eris=None):
 
         >>> import numpy as np
         >>> from pyscf.pbc import gto, scf
-        >>> from pyscf.pbc.adc.kadc_rhf import KRADCBase
+        >>> from pyscf.pbc.adc import KRADCBase
         >>> cell = gto.M(
         ...     atom='He 0 0 0',
         ...     a=np.eye(3) * 3,
@@ -606,7 +606,7 @@ def correlation_energy(self, eris=None):
 
         >>> import numpy as np
         >>> from pyscf.pbc import gto, scf
-        >>> from pyscf.pbc.adc.kadc_rhf import KRADCBase
+        >>> from pyscf.pbc.adc import KRADCBase
         >>> cell = gto.M(
         ...     atom='He 0 0 0',
         ...     a=np.eye(3) * 3,

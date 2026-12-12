@@ -119,8 +119,7 @@ def solve_one(adc, eris, shared, shift, nroots, guess):
     log = logger.new_logger(adc)
     start = logger.process_clock(), logger.perf_counter()
     action, diag = adc.gen_matvec(shift, shared, eris)
-    options = {} if guess is None else dict(type_='read', ini=guess)
-    initial = adc._init_guess(nroots, diag, kshift=shift, **options)
+    initial = adc._init_guess(nroots, diag, kshift=shift, guess=guess)
     start = log.timer_debug1(f'prepare sector {shift}', *start)
     conv, values, vectors = solve_sector(
         action, diag, initial, tol=adc.conv_tol, tol_residual=adc.tol_residual,

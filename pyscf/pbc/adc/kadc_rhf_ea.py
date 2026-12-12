@@ -90,8 +90,7 @@ class KRADCEA(_KRADCCharged):
 
         >>> import numpy as np
         >>> from pyscf.pbc import gto, scf
-        >>> from pyscf.pbc.adc import kadc_rhf
-        >>> from pyscf.pbc.adc.kadc_rhf import KRADCEA
+        >>> from pyscf.pbc.adc import KRADCEA
         >>> cell = gto.M(
         ...     atom='He 0 0 0',
         ...     a=np.eye(3) * 3,
@@ -100,7 +99,7 @@ class KRADCEA(_KRADCCharged):
         >>> kmf = scf.KRHF(
         ...     cell, cell.make_kpts([1, 1, 2]),
         ...     exxdiv=None).density_fit().run()
-        >>> mykradcea = kadc_rhf.KRADCEA(kmf).run(0)
+        >>> mykradcea = KRADCEA(kmf).run(0)
         >>> excitation_results = mykradcea.kernel(nroots=1, kptlist=[0])
         >>> energies = mykradcea.E
         >>> vectors = mykradcea.U
@@ -634,7 +633,7 @@ class KRADCEA(_KRADCCharged):
 
             >>> import numpy as np
             >>> from types import SimpleNamespace
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCEA
+            >>> from pyscf.pbc.adc import KRADCEA
             >>> kconserv = np.fromfunction(
             ...     lambda p, q, r: (p - q + r) % 2, (2, 2, 2), dtype=int)
             >>> model = SimpleNamespace(
@@ -806,8 +805,7 @@ class KRADCEA(_KRADCCharged):
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import kadc_rhf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCEA
+            >>> from pyscf.pbc.adc import KRADCEA
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -816,7 +814,7 @@ class KRADCEA(_KRADCCharged):
             >>> kmf = scf.KRHF(
             ...     cell, cell.make_kpts([1, 1, 2]),
             ...     exxdiv=None).density_fit().run()
-            >>> mykradcea = kadc_rhf.KRADCEA(kmf).run(0)
+            >>> mykradcea = KRADCEA(kmf).run(0)
             >>> with mykradcea.ao2mo() as eris:
             ...     action = mykradcea.matvec(
             ...         0, mykradcea.get_imds(eris), eris)
@@ -1469,8 +1467,7 @@ class KRADCEA(_KRADCCharged):
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import kadc_rhf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCEA
+            >>> from pyscf.pbc.adc import KRADCEA
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -1479,7 +1476,7 @@ class KRADCEA(_KRADCCharged):
             >>> kmf = scf.KRHF(
             ...     cell, cell.make_kpts([1, 1, 2]),
             ...     exxdiv=None).density_fit().run()
-            >>> mykradcea = kadc_rhf.KRADCEA(kmf).run(0)
+            >>> mykradcea = KRADCEA(kmf).run(0)
             >>> mykradcea.get_trans_moments_orbital(0, 0).shape
             (5,)
         """

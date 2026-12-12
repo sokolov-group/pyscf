@@ -12,7 +12,7 @@ import weakref
 import numpy as np
 
 from pyscf.pbc import adc, gto, scf
-from pyscf.pbc.adc import kadc_ao2mo, kadc_logging, kadc_rhf
+from pyscf.pbc.adc import kadc_ao2mo, kadc_base, kadc_logging
 from pyscf.pbc.scf.hf import INVALID_ORBITAL_ENERGY
 
 
@@ -52,6 +52,8 @@ class DriverAPI(unittest.TestCase):
             KRHF references with StreamObject chaining.
         test_typed_fno_construction: Select the FNO sector by concrete class,
             including converted inputs.
+        test_fno_state_selection: Validate explicit sector and root lists.
+        test_fno_single_nonzero_sector: Match corrections by saved row.
         test_charged_hamiltonian_order_helpers: Check correction-only and
             accumulation contracts for IP/EA helpers.
         test_charged_density_root_selection_and_ao: Restore frozen orbitals for
@@ -88,7 +90,7 @@ class DriverAPI(unittest.TestCase):
                                 (adc.KRADCEA, 'KRADCEA'),
                                 (adc.KRADCEE, 'KRADCEE')):
             self.assertEqual(canonical.__name__, name)
-            self.assertIsInstance(canonical(mykradc), kadc_rhf.KRADCBase)
+            self.assertIsInstance(canonical(mykradc), adc.KRADCBase)
             self.assertIs(type(canonical(mykradc)), canonical)
             self.assertFalse(hasattr(canonical(mykradc), 'type_'))
 
@@ -217,18 +219,48 @@ class DriverAPI(unittest.TestCase):
                                       (adc.KRADCEA, adc.KRADCEAFNO),
                                       (adc.KRADCEE, adc.KRADCEEFNO)):
             source = solver_type(mf).set(method='adc(3)')
-            fno = adc.KRADC2FNO(source)
+            fno = fno_type(source)
             self.assertIs(type(fno), fno_type)
             self.assertIsInstance(fno, solver_type)
             self.assertEqual(fno.method, 'adc(3)')
             fno.ref_state = [[0], [0]]
             fno.e_can = np.ones((1, 1))
-            converted = adc.KRADC2FNO(fno)
+            converted = fno_type(fno)
             self.assertIs(type(converted), fno_type)
             self.assertIsNone(converted.ref_state)
             self.assertIsNone(converted.e_can)
         with self.assertRaisesRegex(NotImplementedError, 'ref_state=None'):
-            adc.KRADCEEFNO(mf).set(ref_state=1).kernel(1)
+            adc.KRADCEEFNO(mf).set(ref_state=[[0], [0]]).kernel(1)
+
+    def test_fno_state_selection(self):
+        """Reject ambiguous inputs and use the requested k-point order."""
+        model = adc.KRADCIPFNO(mf)
+        with mock.patch.object(adc.KRADCBase, 'kernel') as solve:
+            for state in (1, [[], [0]], [[0], []], [[-1], [0]],
+                          [[0], [1]], [[[0], [1]], [0]]):
+                with self.subTest(state=state), self.assertRaises(ValueError):
+                    model.set(ref_state=state).kernel(1, kptlist=[0])
+            with self.assertRaises(TypeError):
+                model.kernel(1, eris=object())
+            with self.assertRaises(TypeError):
+                model.ground_state_energy(eris=object())
+            solve.assert_not_called()
+
+        model.ref_state = ([[0]], [0])
+        model.kernel(1, kptlist=[1, 0], nvir_act=1)
+        self.assertEqual(model._kptlist, [1, 0])
+        self.assertEqual(model.ref_state, ([[0]], [0]))
+        # The helium example retains its only virtual orbital.
+        densities = model.make_rdm1(root=[[0], [0]], if_ss=True)
+        np.testing.assert_allclose(model.rdm1_ss, densities[1][0], atol=1e-10)
+
+    def test_fno_single_nonzero_sector(self):
+        """A physical sector ID need not equal its result row."""
+        model = adc.KRADCIPFNO(mf).set(ref_state=([0], [1]))
+        model.kernel(1, kptlist=[1], nvir_act=1)
+        self.assertEqual(model._kptlist, [1])
+        self.assertEqual(len(model.delta_e_qp), 1)
+        np.testing.assert_allclose(model.delta_e_qp[0], model.delta_e[0])
 
     def test_charged_hamiltonian_order_helpers(self):
         r"""Check correction-only and accumulation contracts for IP/EA helpers.
@@ -416,7 +448,7 @@ class DriverAPI(unittest.TestCase):
         occupations = [values.copy() for values in model.mo_occ]
         expected = ([[0], [1, 2], [3, 4], [5]], [[0], [1], [2], [3]])
         for kpt in range(model.nkpts):
-            masks = kadc_rhf.mo_splitter(model, np.int64(kpt))
+            masks = kadc_base.mo_splitter(model, np.int64(kpt))
             self.assertEqual(len(masks), 4)
             for mask in masks:
                 self.assertEqual(mask.ndim, 1)
@@ -428,15 +460,15 @@ class DriverAPI(unittest.TestCase):
                 expected[kpt])
             np.testing.assert_array_equal(model.mo_occ[kpt], occupations[kpt])
         self.assertEqual(
-            [x.tolist() for x in kadc_rhf.orbital_number_lists(model)],
+            [x.tolist() for x in kadc_base.orbital_number_lists(model)],
             [[1, 1], [2, 1], [2, 1], [0, 0], [1, 1]])
         np.testing.assert_array_equal(
-            kadc_rhf.mo_splitter(model), kadc_rhf.mo_splitter(model, 0))
+            kadc_base.mo_splitter(model), kadc_base.mo_splitter(model, 0))
         for invalid in (-1, model.nkpts):
             with self.assertRaises(IndexError):
-                kadc_rhf.mo_splitter(model, invalid)
+                kadc_base.mo_splitter(model, invalid)
         with self.assertRaises(TypeError):
-            kadc_rhf.mo_splitter(model, 0.5)
+            kadc_base.mo_splitter(model, 0.5)
 
     def test_ground_state_and_amplitudes(self):
         r"""Check scalar reference energies, stored amplitudes and correlation
@@ -506,7 +538,7 @@ class DriverAPI(unittest.TestCase):
             None: unittest reports an assertion failure if the stated contract
             fails.
         """
-        mykradc_fno = adc.KRADC2FNO(mf)
+        mykradc_fno = adc.KRADCIPFNO(mf)
         energy = mykradc_fno.kernel(0, pct_occ=0.9)
         self.assertIsInstance(energy, float)
         self.assertEqual(energy, mykradc_fno.e_corr_fno)
@@ -608,7 +640,9 @@ class DriverAPI(unittest.TestCase):
                     2, guess=vectors, kptlist=[0])
                 np.testing.assert_allclose(from_input, energies, atol=1e-08)
                 self.assertEqual(guesses.call_count, 2)
-                self.assertEqual(guesses.call_args.kwargs['type_'], 'read')
+                self.assertIsNone(guesses.call_args_list[0].kwargs['guess'])
+                np.testing.assert_array_equal(
+                    guesses.call_args.kwargs['guess'], vectors[0])
 
     def test_sector_intermediates_and_transitions(self):
         """Check intermediate reuse and root layout across two transfers."""
@@ -705,7 +739,7 @@ class Documentation(unittest.TestCase):
         output = io.StringIO()
         runner = doctest.DocTestRunner()
         parser = doctest.DocTestParser()
-        directory = Path(kadc_rhf.__file__).parent
+        directory = Path(adc.__file__).parent
         paths = sorted(
             [*directory.glob('*.py'), *(directory / 'test').glob('*.py')])
         documented_nodes = (ast.Module, ast.ClassDef, ast.FunctionDef,

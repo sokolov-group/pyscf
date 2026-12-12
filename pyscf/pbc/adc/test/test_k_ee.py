@@ -8,7 +8,7 @@ import numpy as np
 
 from pyscf.adc import radc_ee
 from pyscf.pbc import adc, gto, scf
-from pyscf.pbc.adc.kadc_rhf import KRADCEE
+from pyscf.pbc.adc import KRADCEE
 
 
 def setUpModule():
@@ -276,10 +276,10 @@ class KnownValues(unittest.TestCase):
         guesses = np.asarray(mykradcee._init_guess(2, kshift=1))
         self.assertEqual(guesses.shape, (2, mykradcee.vector_size()))
         np.testing.assert_array_equal(
-            mykradcee._init_guess(2, type_='read', ini=guesses),
+            mykradcee._init_guess(2, guess=guesses),
             guesses)
         with self.assertRaises(ValueError):
-            mykradcee._init_guess(2, type_='read', ini=guesses * 0)
+            mykradcee._init_guess(2, guess=guesses * 0)
         weights, densities = mykradcee.get_properties(
             0, guesses.T, 2, energies=[1., 2.])
         self.assertEqual(

@@ -242,8 +242,7 @@ class _KRADCCharged(KRADCBase):
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import kadc_rhf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCIP
+            >>> from pyscf.pbc.adc import KRADCIP
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -252,7 +251,7 @@ class _KRADCCharged(KRADCBase):
             >>> kmf = scf.KRHF(
             ...     cell, cell.make_kpts([1, 1, 2]),
             ...     exxdiv=None).density_fit().run()
-            >>> mykradcip = kadc_rhf.KRADCIP(kmf).run(0)
+            >>> mykradcip = KRADCIP(kmf).run(0)
             >>> with mykradcip.ao2mo() as eris:
             ...     intermediate = mykradcip.get_imds(eris)
             >>> intermediate.shape
@@ -336,8 +335,7 @@ class _KRADCCharged(KRADCBase):
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import kadc_rhf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCIP
+            >>> from pyscf.pbc.adc import KRADCIP
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -346,7 +344,7 @@ class _KRADCCharged(KRADCBase):
             >>> kmf = scf.KRHF(
             ...     cell, cell.make_kpts([1, 1, 2]),
             ...     exxdiv=None).density_fit().run()
-            >>> mykradcip = kadc_rhf.KRADCIP(kmf).run(0)
+            >>> mykradcip = KRADCIP(kmf).run(0)
             >>> mykradcip.get_trans_moments(0).shape
             (2, 5)
         """
@@ -417,8 +415,7 @@ class _KRADCCharged(KRADCBase):
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import kadc_rhf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCIP
+            >>> from pyscf.pbc.adc import KRADCIP
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -427,7 +424,7 @@ class _KRADCCharged(KRADCBase):
             >>> kmf = scf.KRHF(
             ...     cell, cell.make_kpts([1, 1, 2]),
             ...     exxdiv=None).density_fit().run()
-            >>> mykradcip = kadc_rhf.KRADCIP(kmf).run(0)
+            >>> mykradcip = KRADCIP(kmf).run(0)
             >>> vectors = np.zeros((mykradcip.vector_size(), 1), dtype=complex)
             >>> vectors[0, 0] = 2
             >>> normalized = mykradcip.renormalize_eigenvectors(0, vectors, 1)

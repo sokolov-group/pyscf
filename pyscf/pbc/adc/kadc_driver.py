@@ -168,7 +168,7 @@ class KADCBase(lib.StreamObject, ABC):
 
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCEE
+            >>> from pyscf.pbc.adc import KRADCEE
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -269,7 +269,7 @@ class KADCBase(lib.StreamObject, ABC):
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCBase
+            >>> from pyscf.pbc.adc import KRADCBase
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -285,7 +285,7 @@ class KADCBase(lib.StreamObject, ABC):
         return len(self.kpts)
 
     def _init_guess(self, nroots=None, diag=None, ascending=True,
-                    type_=None, ini=None, kshift=None):
+                    *, guess=None, kshift=0):
         r"""Build sector unit guesses or validate supplied root vectors.
 
         Args:
@@ -294,9 +294,8 @@ class KADCBase(lib.StreamObject, ABC):
                 With None, obtain it from get_diag(kshift).
             ascending (bool): Choose the lowest diagonal entries first;
                 False chooses the highest. Ignored for supplied vectors.
-            type_ (str, optional): None selects unit guesses; 'read' selects
-                ini. Other values are unsupported.
-            ini (array_like, optional): Input of shape (nroots, vector_size()).
+            guess (array_like, optional): Trial vectors with shape
+                (nroots, vector_size()). None selects unit vectors.
                 A copy is made and frozen/padded components are zeroed.
             kshift (int, optional): Momentum sector, defaulting to zero.
 
@@ -307,7 +306,7 @@ class KADCBase(lib.StreamObject, ABC):
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCIP
+            >>> from pyscf.pbc.adc import KRADCIP
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -323,24 +322,21 @@ class KADCBase(lib.StreamObject, ABC):
         """
         if nroots is None:
             nroots = self.nroots
-        if type_ not in (None, 'read'):
-            raise NotImplementedError(f'Unknown initial-guess type: {type_!r}')
         dim = self.vector_size()
         if not 1 <= nroots <= dim:
             raise ValueError('nroots must be between 1 and vector_size().')
         # Project supplied trial vectors onto the active orbital space.
-        if type_ == 'read':
-            g = np.asarray(ini).T.copy()
+        if guess is not None:
+            g = np.asarray(guess).T.copy()
             if g.shape != (dim, nroots):
                 raise ValueError(
                     f'Expected trial vectors of shape ({nroots}, {dim}).')
-            shift = 0 if kshift is None else kshift
             for root in range(nroots):
-                self._project_guess(g[:, root], shift)
+                self._project_guess(g[:, root], kshift)
         else:
             # Seed Davidson with unit vectors at the selected diagonal entries.
             if diag is None:
-                diag = self.get_diag(0 if kshift is None else kshift)
+                diag = self.get_diag(kshift)
             order = np.argsort(diag)
             if not ascending:
                 order = order[::-1]

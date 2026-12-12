@@ -45,8 +45,7 @@ def make_rdm1_eigenvectors(self, L, R, kshift, if_ss):
     Examples:
         >>> import numpy as np
         >>> from pyscf.pbc import gto, scf
-        >>> from pyscf.pbc.adc import kadc_rhf
-        >>> from pyscf.pbc.adc.kadc_rhf import KRADCIP
+        >>> from pyscf.pbc.adc import KRADCIP
         >>> cell = gto.M(
         ...     atom='He 0 0 0',
         ...     a=np.eye(3) * 3,
@@ -55,7 +54,7 @@ def make_rdm1_eigenvectors(self, L, R, kshift, if_ss):
         >>> kmf = scf.KRHF(
         ...     cell, cell.make_kpts([1, 1, 2]),
         ...     exxdiv=None).density_fit().run()
-        >>> mykradcip = kadc_rhf.KRADCIP(kmf).run(0)
+        >>> mykradcip = KRADCIP(kmf).run(0)
         >>> excitation_results = mykradcip.kernel(1, kptlist=[0])
         >>> ket = mykradcip.renormalize_eigenvectors(
         ...     0, mykradcip.U[0].T.copy(), 1)

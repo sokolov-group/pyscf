@@ -64,7 +64,7 @@ class _IntegralBlocks:
     Examples:
         >>> import numpy as np
         >>> from pyscf.pbc import gto, scf
-        >>> from pyscf.pbc.adc import kadc_rhf
+        >>> from pyscf.pbc.adc import KRADCBase
         >>> cell = gto.M(
         ...     atom='He 0 0 0',
         ...     a=np.eye(3) * 3,
@@ -73,7 +73,7 @@ class _IntegralBlocks:
         >>> kmf = scf.KRHF(
         ...     cell, cell.make_kpts([1, 1, 2]),
         ...     exxdiv=None).density_fit().run()
-        >>> mykradcbase = kadc_rhf.KRADCBase(kmf)
+        >>> mykradcbase = KRADCBase(kmf)
         >>> with mykradcbase.ao2mo() as eris:
         ...     print(tuple(map(int, eris.ovvv_kpoint_normalized.shape)))
         ...     print(eris.ovvv_kpoint_normalized[0, 0, 0].shape)
@@ -179,7 +179,7 @@ class _ChemistsERIs:
     Examples:
         >>> import numpy as np
         >>> from pyscf.pbc import gto, scf
-        >>> from pyscf.pbc.adc import kadc_rhf
+        >>> from pyscf.pbc.adc import KRADCBase
         >>> cell = gto.M(
         ...     atom='He 0 0 0',
         ...     a=np.eye(3) * 3,
@@ -188,7 +188,7 @@ class _ChemistsERIs:
         >>> kmf = scf.KRHF(
         ...     cell, cell.make_kpts([1, 1, 2]),
         ...     exxdiv=None).density_fit().run()
-        >>> mykradcbase = kadc_rhf.KRADCBase(kmf)
+        >>> mykradcbase = KRADCBase(kmf)
         >>> with mykradcbase.ao2mo('density_fit') as eris:
         ...     print(eris.ovov.shape, eris.ovvv is None)
         ...     print(eris.ovvv_kpoint_normalized[0, 0, 0].shape)
@@ -238,7 +238,7 @@ class _ChemistsERIs:
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import kadc_rhf
+            >>> from pyscf.pbc.adc import KRADCBase
             >>> from pyscf.pbc.adc.kadc_ao2mo import _ChemistsERIs
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
@@ -248,7 +248,7 @@ class _ChemistsERIs:
             >>> kmf = scf.KRHF(
             ...     cell, cell.make_kpts([1, 1, 2]),
             ...     exxdiv=None).density_fit().run()
-            >>> mykradcbase = kadc_rhf.KRADCBase(kmf)
+            >>> mykradcbase = KRADCBase(kmf)
             >>> with _ChemistsERIs(mykradcbase) as eris:
             ...     allocated_integrals = eris.allocate(
             ...         ('ovov',), outcore=True)
@@ -450,14 +450,14 @@ def _needs_vvvv(adc):
         or full-transition-moment cases requiring virtual ladders. DF storage
         can supply these ladders from factors instead of an explicit tensor.
     """
-    from pyscf.pbc.adc.kadc_rhf import KRADCEA, KRADCEE
+    from pyscf.pbc.adc.kadc_rhf_ea import KRADCEA
 
     return (adc.method == 'adc(3)'
             or adc.if_heri_eris
             or (adc.method == 'adc(2)-x'
-                and (isinstance(adc, (KRADCEA, KRADCEE))
+                and (isinstance(adc, KRADCEA) or adc._neutral
                      or not adc.approx_trans_moments))
-            or (isinstance(adc, KRADCEE) and not adc.approx_trans_moments))
+            or (adc._neutral and not adc.approx_trans_moments))
 
 
 class AO2MO:
@@ -501,7 +501,7 @@ class AO2MO:
     Examples:
         >>> import numpy as np
         >>> from pyscf.pbc import gto, scf
-        >>> from pyscf.pbc.adc import kadc_rhf
+        >>> from pyscf.pbc.adc import KRADCBase
         >>> from pyscf.pbc.adc.kadc_ao2mo import AO2MO
         >>> cell = gto.M(
         ...     atom='He 0 0 0',
@@ -511,7 +511,7 @@ class AO2MO:
         >>> kmf = scf.KRHF(
         ...     cell, cell.make_kpts([1, 1, 2]),
         ...     exxdiv=None).density_fit().run()
-        >>> mykradcbase = kadc_rhf.KRADCBase(kmf)
+        >>> mykradcbase = KRADCBase(kmf)
         >>> context = AO2MO(mykradcbase, backend='density_fit')
         >>> context.backend, context.mo_coeff.shape
         ('density_fit', (2, 2, 2))
@@ -641,7 +641,7 @@ class AO2MO:
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import kadc_rhf
+            >>> from pyscf.pbc.adc import KRADCBase
             >>> from pyscf.pbc.adc.kadc_ao2mo import AO2MO
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
@@ -651,7 +651,7 @@ class AO2MO:
             >>> kmf = scf.KRHF(
             ...     cell, cell.make_kpts([1, 1, 2]),
             ...     exxdiv=None).density_fit().run()
-            >>> mykradcbase = kadc_rhf.KRADCBase(kmf)
+            >>> mykradcbase = KRADCBase(kmf)
             >>> context = AO2MO(mykradcbase, 'incore')
             >>> with context.incore() as eris:
             ...     print(isinstance(eris.ovov, np.ndarray), eris.feri is None)
@@ -698,7 +698,7 @@ class AO2MO:
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import kadc_rhf
+            >>> from pyscf.pbc.adc import KRADCBase
             >>> from pyscf.pbc.adc.kadc_ao2mo import AO2MO
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
@@ -708,7 +708,7 @@ class AO2MO:
             >>> kmf = scf.KRHF(
             ...     cell, cell.make_kpts([1, 1, 2]),
             ...     exxdiv=None).density_fit().run()
-            >>> mykradcbase = kadc_rhf.KRADCBase(kmf)
+            >>> mykradcbase = KRADCBase(kmf)
             >>> context = AO2MO(mykradcbase, 'outcore')
             >>> with context.outcore() as eris:
             ...     print(eris.ovov.shape, eris.feri is not None)
@@ -790,7 +790,7 @@ class AO2MO:
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import kadc_rhf
+            >>> from pyscf.pbc.adc import KRADCBase
             >>> from pyscf.pbc.adc.kadc_ao2mo import AO2MO
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
@@ -800,7 +800,7 @@ class AO2MO:
             >>> kmf = scf.KRHF(
             ...     cell, cell.make_kpts([1, 1, 2]),
             ...     exxdiv=None).density_fit().run()
-            >>> mykradcbase = kadc_rhf.KRADCBase(kmf)
+            >>> mykradcbase = KRADCBase(kmf)
             >>> context = AO2MO(mykradcbase, 'density_fit')
             >>> with context.density_fit() as eris:
             ...     print(eris.ovvv is None, eris.vvvv is None)
@@ -949,7 +949,7 @@ def ao2mo(adc, backend=None):
     Examples:
         >>> import numpy as np
         >>> from pyscf.pbc import gto, scf
-        >>> from pyscf.pbc.adc import kadc_rhf
+        >>> from pyscf.pbc.adc import KRADCBase
         >>> from pyscf.pbc.adc.kadc_ao2mo import ao2mo
         >>> cell = gto.M(
         ...     atom='He 0 0 0',
@@ -959,7 +959,7 @@ def ao2mo(adc, backend=None):
         >>> kmf = scf.KRHF(
         ...     cell, cell.make_kpts([1, 1, 2]),
         ...     exxdiv=None).density_fit().run()
-        >>> mykradcbase = kadc_rhf.KRADCBase(kmf)
+        >>> mykradcbase = KRADCBase(kmf)
         >>> with ao2mo(mykradcbase, 'density_fit') as eris:
         ...     print(eris.ovvo.shape)
         (2, 2, 2, 1, 1, 1, 1)

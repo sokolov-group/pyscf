@@ -53,7 +53,7 @@ def make_ref_rdm1(adc, with_frozen=True, ao_repr=False):
 
         >>> import numpy as np
         >>> from pyscf.pbc import gto, scf
-        >>> from pyscf.pbc.adc.kadc_rhf import KRADCBase
+        >>> from pyscf.pbc.adc import KRADCBase
         >>> cell = gto.M(
         ...     atom='He 0 0 0',
         ...     a=np.eye(3) * 3,
@@ -225,8 +225,7 @@ def _make_rdm1(self, root=None, kptlist=None, K_idx=None, if_ss=False):
     Examples:
         >>> import numpy as np
         >>> from pyscf.pbc import gto, scf
-        >>> from pyscf.pbc.adc import kadc_rhf
-        >>> from pyscf.pbc.adc.kadc_rhf import KRADCIP
+        >>> from pyscf.pbc.adc import KRADCIP
         >>> cell = gto.M(
         ...     atom='He 0 0 0',
         ...     a=np.eye(3) * 3,
@@ -235,7 +234,7 @@ def _make_rdm1(self, root=None, kptlist=None, K_idx=None, if_ss=False):
         >>> kmf = scf.KRHF(
         ...     cell, cell.make_kpts([1, 1, 2]),
         ...     exxdiv=None).density_fit().run()
-        >>> mykradcip = kadc_rhf.KRADCIP(kmf).run(0)
+        >>> mykradcip = KRADCIP(kmf).run(0)
         >>> excitation_results = mykradcip.kernel(1, kptlist=[0])
         >>> densities = mykradcip._make_rdm1([[0]], [0], [0])
         >>> np.shape(densities)
@@ -298,7 +297,7 @@ def make_rdm1(self, kptlist=None, root=None, K_idx=None,
     Examples:
         >>> import numpy as np
         >>> from pyscf.pbc import gto, scf
-        >>> from pyscf.pbc.adc.kadc_rhf import KRADCIP
+        >>> from pyscf.pbc.adc import KRADCIP
         >>> cell = gto.M(
         ...     atom='He 0 0 0',
         ...     a=np.eye(3) * 3,

@@ -8,7 +8,7 @@ import numpy as np
 from pyscf import adc as molecular_adc
 from pyscf.adc import radc_ee, radc_amplitudes
 from pyscf.pbc import adc, gto, scf
-from pyscf.pbc.adc.kadc_rhf import KRADCEE
+from pyscf.pbc.adc import KRADCEE
 from pyscf.pbc.df import ft_ao
 from pyscf.pbc.tools.pbc import super_cell
 

@@ -96,8 +96,7 @@ class KRADCEE(KRADCBase):
     Examples:
         >>> import numpy as np
         >>> from pyscf.pbc import gto, scf
-        >>> from pyscf.pbc.adc import kadc_rhf
-        >>> from pyscf.pbc.adc.kadc_rhf import KRADCEE
+        >>> from pyscf.pbc.adc import KRADCEE
         >>> cell = gto.M(
         ...     atom='He 0 0 0',
         ...     a=np.eye(3) * 3,
@@ -106,7 +105,7 @@ class KRADCEE(KRADCBase):
         >>> kmf = scf.KRHF(
         ...     cell, cell.make_kpts([1, 1, 2]),
         ...     exxdiv=None).density_fit().run()
-        >>> mykradcee = kadc_rhf.KRADCEE(kmf).run(0)
+        >>> mykradcee = KRADCEE(kmf).run(0)
         >>> excitation_results = mykradcee.kernel(2, kptlist=[0])
         >>> energies = mykradcee.E
         >>> vectors = mykradcee.U
@@ -180,8 +179,7 @@ class KRADCEE(KRADCBase):
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import kadc_rhf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCEE
+            >>> from pyscf.pbc.adc import KRADCEE
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -190,7 +188,7 @@ class KRADCEE(KRADCBase):
             >>> kmf = scf.KRHF(
             ...     cell, cell.make_kpts([1, 1, 2]),
             ...     exxdiv=None).density_fit().run()
-            >>> mykradcee = kadc_rhf.KRADCEE(kmf).run(0)
+            >>> mykradcee = KRADCEE(kmf).run(0)
             >>> with mykradcee.ao2mo() as eris:
             ...     M = mykradcee.get_imds(eris, kshift=1)
             >>> M.shape
@@ -244,7 +242,7 @@ class KRADCEE(KRADCBase):
 
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCEE
+            >>> from pyscf.pbc.adc import KRADCEE
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -399,8 +397,7 @@ class KRADCEE(KRADCBase):
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import kadc_rhf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCEE
+            >>> from pyscf.pbc.adc import KRADCEE
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -409,7 +406,7 @@ class KRADCEE(KRADCBase):
             >>> kmf = scf.KRHF(
             ...     cell, cell.make_kpts([1, 1, 2]),
             ...     exxdiv=None).density_fit().run()
-            >>> mykradcee = kadc_rhf.KRADCEE(kmf).run(0)
+            >>> mykradcee = KRADCEE(kmf).run(0)
             >>> with mykradcee.ao2mo() as eris:
             ...     M_ph = mykradcee._get_adc1_ham(eris, kshift=1)
             >>> M_ph.shape
@@ -453,8 +450,7 @@ class KRADCEE(KRADCBase):
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import kadc_rhf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCEE
+            >>> from pyscf.pbc.adc import KRADCEE
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -463,7 +459,7 @@ class KRADCEE(KRADCBase):
             >>> kmf = scf.KRHF(
             ...     cell, cell.make_kpts([1, 1, 2]),
             ...     exxdiv=None).density_fit().run()
-            >>> mykradcee = kadc_rhf.KRADCEE(kmf).run(0)
+            >>> mykradcee = KRADCEE(kmf).run(0)
             >>> with mykradcee.ao2mo() as eris:
             ...     M_ph = mykradcee._get_adc1_ham(eris, kshift=1)
             ...     updated = mykradcee._get_adc2_ham(eris, 1, M=M_ph)
@@ -548,8 +544,7 @@ class KRADCEE(KRADCBase):
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import kadc_rhf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCEE
+            >>> from pyscf.pbc.adc import KRADCEE
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -558,7 +553,7 @@ class KRADCEE(KRADCBase):
             >>> kmf = scf.KRHF(
             ...     cell, cell.make_kpts([1, 1, 2]),
             ...     exxdiv=None).density_fit().run()
-            >>> mykradcee = kadc_rhf.KRADCEE(kmf)
+            >>> mykradcee = KRADCEE(kmf)
             >>> mykradcee.method = 'adc(3)'
             >>> mykradcee = mykradcee.run(0)
             >>> with mykradcee.ao2mo() as eris:
@@ -633,8 +628,7 @@ class KRADCEE(KRADCBase):
 
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import kadc_rhf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCEE
+            >>> from pyscf.pbc.adc import KRADCEE
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -643,7 +637,7 @@ class KRADCEE(KRADCBase):
             >>> kmf = scf.KRHF(
             ...     cell, cell.make_kpts([1, 1, 2]),
             ...     exxdiv=None).density_fit().run()
-            >>> mykradcee = kadc_rhf.KRADCEE(kmf).run(0)
+            >>> mykradcee = KRADCEE(kmf).run(0)
             >>> with mykradcee.ao2mo() as eris:
             ...     M = mykradcee.get_imds(eris, kshift=1)
             ...     diagonal = mykradcee.get_diag(1, M, eris)
@@ -713,8 +707,7 @@ class KRADCEE(KRADCBase):
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import kadc_rhf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCEE
+            >>> from pyscf.pbc.adc import KRADCEE
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -723,7 +716,7 @@ class KRADCEE(KRADCBase):
             >>> kmf = scf.KRHF(
             ...     cell, cell.make_kpts([1, 1, 2]),
             ...     exxdiv=None).density_fit().run()
-            >>> mykradcee = kadc_rhf.KRADCEE(kmf).run(0)
+            >>> mykradcee = KRADCEE(kmf).run(0)
             >>> with mykradcee.ao2mo() as eris:
             ...     action = mykradcee.matvec(0, eris=eris)
             ...     sigma = action(np.ones(mykradcee.vector_size()))
@@ -825,8 +818,7 @@ class KRADCEE(KRADCBase):
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import kadc_rhf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCEE
+            >>> from pyscf.pbc.adc import KRADCEE
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -835,7 +827,7 @@ class KRADCEE(KRADCBase):
             >>> kmf = scf.KRHF(
             ...     cell, cell.make_kpts([1, 1, 2]),
             ...     exxdiv=None).density_fit().run()
-            >>> mykradcee = kadc_rhf.KRADCEE(kmf).run(0)
+            >>> mykradcee = KRADCEE(kmf).run(0)
             >>> excitation_results = mykradcee.kernel(2, kptlist=[0])
             >>> mykradcee.get_trans_moments(0).shape
             (2, 8)
@@ -896,8 +888,7 @@ class KRADCEE(KRADCBase):
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import kadc_rhf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCEE
+            >>> from pyscf.pbc.adc import KRADCEE
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -906,7 +897,7 @@ class KRADCEE(KRADCBase):
             >>> kmf = scf.KRHF(
             ...     cell, cell.make_kpts([1, 1, 2]),
             ...     exxdiv=None).density_fit().run()
-            >>> mykradcee = kadc_rhf.KRADCEE(kmf)
+            >>> mykradcee = KRADCEE(kmf)
             >>> mykradcee.get_density_operator(0).shape
             (2, 2, 2)
         """

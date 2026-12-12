@@ -87,8 +87,7 @@ class KRADCIP(_KRADCCharged):
 
         >>> import numpy as np
         >>> from pyscf.pbc import gto, scf
-        >>> from pyscf.pbc.adc import kadc_rhf
-        >>> from pyscf.pbc.adc.kadc_rhf import KRADCIP
+        >>> from pyscf.pbc.adc import KRADCIP
         >>> cell = gto.M(
         ...     atom='He 0 0 0',
         ...     a=np.eye(3) * 3,
@@ -97,7 +96,7 @@ class KRADCIP(_KRADCCharged):
         >>> kmf = scf.KRHF(
         ...     cell, cell.make_kpts([1, 1, 2]),
         ...     exxdiv=None).density_fit().run()
-        >>> mykradcip = kadc_rhf.KRADCIP(kmf).run(0)
+        >>> mykradcip = KRADCIP(kmf).run(0)
         >>> excitation_results = mykradcip.kernel(nroots=1, kptlist=[0])
         >>> energies = mykradcip.E
         >>> vectors = mykradcip.U
@@ -546,7 +545,7 @@ class KRADCIP(_KRADCCharged):
 
             >>> import numpy as np
             >>> from types import SimpleNamespace
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCIP
+            >>> from pyscf.pbc.adc import KRADCIP
             >>> kconserv = np.fromfunction(
             ...     lambda p, q, r: (p - q + r) % 2, (2, 2, 2), dtype=int)
             >>> model = SimpleNamespace(
@@ -724,8 +723,7 @@ class KRADCIP(_KRADCCharged):
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import kadc_rhf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCIP
+            >>> from pyscf.pbc.adc import KRADCIP
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -734,7 +732,7 @@ class KRADCIP(_KRADCCharged):
             >>> kmf = scf.KRHF(
             ...     cell, cell.make_kpts([1, 1, 2]),
             ...     exxdiv=None).density_fit().run()
-            >>> mykradcip = kadc_rhf.KRADCIP(kmf).run(0)
+            >>> mykradcip = KRADCIP(kmf).run(0)
             >>> with mykradcip.ao2mo() as eris:
             ...     action = mykradcip.matvec(
             ...         0, mykradcip.get_imds(eris), eris)
@@ -1198,8 +1196,7 @@ class KRADCIP(_KRADCCharged):
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import kadc_rhf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCIP
+            >>> from pyscf.pbc.adc import KRADCIP
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -1208,7 +1205,7 @@ class KRADCIP(_KRADCCharged):
             >>> kmf = scf.KRHF(
             ...     cell, cell.make_kpts([1, 1, 2]),
             ...     exxdiv=None).density_fit().run()
-            >>> mykradcip = kadc_rhf.KRADCIP(kmf).run(0)
+            >>> mykradcip = KRADCIP(kmf).run(0)
             >>> mykradcip.get_trans_moments_orbital(0, 0).shape
             (5,)
         """

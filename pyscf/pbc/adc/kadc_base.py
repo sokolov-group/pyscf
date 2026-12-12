@@ -87,7 +87,7 @@ def mo_splitter(myadc, kpt=0):
         six-orbital model, and display the four masks:
 
         >>> import numpy as np
-        >>> from pyscf.pbc.adc.kadc_rhf import mo_splitter
+        >>> from pyscf.pbc.adc.kadc_base import mo_splitter
         >>> from types import SimpleNamespace
         >>> model = SimpleNamespace(
         ...     nkpts=1,
@@ -131,7 +131,7 @@ def orbital_number_lists(myadc):
         One occupied MO, one active virtual MO and one removed virtual MO:
 
         >>> import numpy as np
-        >>> from pyscf.pbc.adc.kadc_rhf import orbital_number_lists
+        >>> from pyscf.pbc.adc.kadc_base import orbital_number_lists
         >>> from pyscf.pbc.scf.hf import INVALID_ORBITAL_ENERGY
         >>> from types import SimpleNamespace
         >>> model = SimpleNamespace(
@@ -246,7 +246,7 @@ class KRADCBase(KADCBase):
 
         >>> import numpy as np
         >>> from pyscf.pbc import gto, scf
-        >>> from pyscf.pbc.adc.kadc_rhf import KRADCBase, KRADCEE, KRADCEA
+        >>> from pyscf.pbc.adc import KRADCBase, KRADCEE, KRADCEA
         >>> cell = gto.M(
         ...     atom='He 0 0 0',
         ...     a=np.eye(3) * 3,
@@ -327,7 +327,7 @@ class KRADCBase(KADCBase):
 
             >>> import numpy as np
             >>> from pyscf.pbc import gto
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCEE, KRADCEA
+            >>> from pyscf.pbc.adc import KRADCEE, KRADCEA
             >>> cell = gto.M(atom='He 0 0 0', a=np.eye(3) * 3,
             ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]], verbose=0)
             >>> mykradcee = KRADCEE(cell)
@@ -541,7 +541,7 @@ class KRADCBase(KADCBase):
 
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCBase
+            >>> from pyscf.pbc.adc import KRADCBase
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -624,8 +624,7 @@ class KRADCBase(KADCBase):
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import kadc_rhf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCIP
+            >>> from pyscf.pbc.adc import KRADCIP
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -634,7 +633,7 @@ class KRADCBase(KADCBase):
             >>> kmf = scf.KRHF(
             ...     cell, cell.make_kpts([1, 1, 2]),
             ...     exxdiv=None).density_fit().run()
-            >>> mykradcip = kadc_rhf.KRADCIP(kmf).run(0)
+            >>> mykradcip = KRADCIP(kmf).run(0)
             >>> excitation_results = mykradcip.kernel(1, kptlist=[0])
             >>> strengths, amplitudes = mykradcip.get_properties(
             ...     0, mykradcip.U[0].T.copy(), 1)
@@ -786,7 +785,7 @@ class KRADCBase(KADCBase):
 
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCBase
+            >>> from pyscf.pbc.adc import KRADCBase
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -832,7 +831,7 @@ class KRADCBase(KADCBase):
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCBase
+            >>> from pyscf.pbc.adc import KRADCBase
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -879,7 +878,7 @@ class KRADCBase(KADCBase):
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCBase
+            >>> from pyscf.pbc.adc import KRADCBase
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -938,7 +937,7 @@ class KRADCBase(KADCBase):
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCBase
+            >>> from pyscf.pbc.adc import KRADCBase
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -968,7 +967,7 @@ class KRADCBase(KADCBase):
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCBase
+            >>> from pyscf.pbc.adc import KRADCBase
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -997,7 +996,7 @@ class KRADCBase(KADCBase):
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCBase
+            >>> from pyscf.pbc.adc import KRADCBase
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -1083,7 +1082,7 @@ class KRADCBase(KADCBase):
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCBase
+            >>> from pyscf.pbc.adc import KRADCBase
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -1111,7 +1110,7 @@ class KRADCBase(KADCBase):
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCBase
+            >>> from pyscf.pbc.adc import KRADCBase
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -1140,7 +1139,7 @@ class KRADCBase(KADCBase):
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCBase
+            >>> from pyscf.pbc.adc import KRADCBase
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,

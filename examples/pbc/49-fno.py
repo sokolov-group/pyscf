@@ -111,7 +111,7 @@ eomcc_e_corrected = ADCFG.correct(eomcc_e)
 print("SS-FNO K-EA-EOM-CCSD roots (eV):", eomcc_e_corrected*27.2114)
 
 # case3 FNO-MP3
-MPFG = adc.KRADC2FNO(kmf)
+MPFG = adc.KRADCIPFNO(kmf)
 MPFG.approx_trans_moments = True
 MPFG.verbose = 5
 MPFG.ground_state_energy(pct_occ=0.1)
@@ -132,7 +132,7 @@ print("FNO KMP3 correlation energy (eV):", e_corr_correct*27.2114)
 # delta_e_corr, e_corr_fno) become lists indexed by threshold.
 # The resulting energies at two thresholds can be combined by two-point linear
 # extrapolation (see below) to reduce the residual FNO truncation error.
-MPMFG = adc.KRADC2FNO(kmf)
+MPMFG = adc.KRADCIPFNO(kmf)
 MPMFG.approx_trans_moments = True
 MPMFG.verbose = 5
 MPMFG.ground_state_energy(pct_occ=[0.5, 0.8, 0.9])
@@ -194,7 +194,7 @@ for i in range(len(ADCMFG.frozen)):
 # keeps the same number of active virtuals.  mode='per_kpt' instead truncates
 # each k-point independently, so the frozen count can differ across k-points.
 # Here thresh=0.05 keeps 3/2/2/1 active virtuals, illustrating the difference.
-PKFG = adc.KRADC2FNO(kmf)
+PKFG = adc.KRADCIPFNO(kmf)
 PKFG.mode = 'per_kpt'
 PKFG.approx_trans_moments = True
 PKFG.verbose = 5

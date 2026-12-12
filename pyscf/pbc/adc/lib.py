@@ -238,7 +238,7 @@ class MomentumContractions:
     Examples:
         >>> import numpy as np
         >>> from pyscf.pbc import gto, scf
-        >>> from pyscf.pbc.adc import kadc_rhf
+        >>> from pyscf.pbc.adc import KRADCBase
         >>> from pyscf.pbc.adc.lib import MomentumContractions
         >>> cell = gto.M(
         ...     atom='He 0 0 0',
@@ -248,7 +248,7 @@ class MomentumContractions:
         >>> kmf = scf.KRHF(
         ...     cell, cell.make_kpts([1, 1, 2]),
         ...     exxdiv=None).density_fit().run()
-        >>> mykradcbase = kadc_rhf.KRADCBase(kmf).run(0)
+        >>> mykradcbase = KRADCBase(kmf).run(0)
         >>> context = MomentumContractions(mykradcbase)
         >>> term = (1., 'I->I', ('eo',))
         >>> value = context.contract(term, {'I': 0}, (0,))
@@ -536,7 +536,7 @@ class MomentumContractions:
         Examples:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import kadc_rhf
+            >>> from pyscf.pbc.adc import KRADCBase
             >>> from pyscf.pbc.adc.lib import MomentumContractions
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
@@ -546,7 +546,7 @@ class MomentumContractions:
             >>> kmf = scf.KRHF(
             ...     cell, cell.make_kpts([1, 1, 2]),
             ...     exxdiv=None).density_fit().run()
-            >>> mykradcbase = kadc_rhf.KRADCBase(kmf).run(0)
+            >>> mykradcbase = KRADCBase(kmf).run(0)
             >>> context = MomentumContractions(mykradcbase)
             >>> context.contract((2.0, 'I->I', ('eo',)), {'I': 0}, (0,)).shape
             (1,)

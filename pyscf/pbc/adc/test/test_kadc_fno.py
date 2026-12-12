@@ -77,7 +77,7 @@ def _fno(pct_occ=None, thresh=None, nvir_act=None, mode=None):
         information and additive correlation corrections. ADC(3) is evaluated
         separately by _gs_corr(), rather than by this helper.
     """
-    mykradc_fno = adc.KRADC2FNO(kmf)
+    mykradc_fno = adc.KRADCIPFNO(kmf)
     mykradc_fno.approx_trans_moments = True
     mykradc_fno.verbose = 0
     if mode is not None:
@@ -91,15 +91,15 @@ def _fno_es(solver_type, ref_state, pct_occ):
     r"""Generate charged state-specific/state-averaged ADC(2) FNO data.
 
     Args:
-        solver_type (type): KRADCIP or KRADCEA.
+        solver_type (type): KRADCIPFNO or KRADCEAFNO.
         ref_state: Explicit selected root/sector lists for the FNO density.
         pct_occ (float): Cumulative virtual occupation criterion.
 
     Returns:
-        KRADCIPFNO: Driver with sector-zero canonical/FNO roots, their vectors
-        and additive ADC(2) corrections, using module-level nroots.
+        KRADCIPFNO or KRADCEAFNO: Sector-zero canonical and FNO roots,
+        their vectors and additive ADC(2) corrections.
     """
-    mykradc_fno = adc.KRADC2FNO(solver_type(kmf))
+    mykradc_fno = solver_type(kmf)
     mykradc_fno.approx_trans_moments = True
     mykradc_fno.verbose = 0
     mykradc_fno.ref_state = ref_state
@@ -137,7 +137,7 @@ def _es_corr(fg, solver_type, i=None):
     r"""Compute the first corrected ADC(3) charged excitation in an FNO space.
 
     Args:
-        solver_type (type): KRADCIP or KRADCEA.
+        solver_type (type): KRADCIPFNO or KRADCEAFNO.
         fg (KRADCIPFNO): Generator with FNO orbitals, initial root vectors and
             additive ADC(2) excitation corrections.
 
@@ -293,7 +293,7 @@ class KnownValues(unittest.TestCase):
             None: unittest reports an assertion failure if the stated contract
             fails.
         """
-        fg = _fno_es(adc.KRADCEA, [[0], [0]], 0.9)
+        fg = _fno_es(adc.KRADCEAFNO, [[0], [0]], 0.9)
         self.assertAlmostEqual(_es_corr(fg, adc.KRADCEA), 1.0069869404, 4)
 
     def test_sa_fno_ea(self):
@@ -306,7 +306,7 @@ class KnownValues(unittest.TestCase):
             None: unittest reports an assertion failure if the stated contract
             fails.
         """
-        fg = _fno_es(adc.KRADCEA, [[0, 1], [0]], 0.9)
+        fg = _fno_es(adc.KRADCEAFNO, [[0, 1], [0]], 0.9)
         self.assertAlmostEqual(_es_corr(fg, adc.KRADCEA), 0.9951643793, 4)
 
     def test_ss_fno_ip(self):
@@ -320,7 +320,7 @@ class KnownValues(unittest.TestCase):
             None: unittest reports an assertion failure if the stated contract
             fails.
         """
-        fg = _fno_es(adc.KRADCIP, [[0], [0]], 0.9)
+        fg = _fno_es(adc.KRADCIPFNO, [[0], [0]], 0.9)
         self.assertAlmostEqual(_es_corr(fg, adc.KRADCIP), -0.7491959409, 4)
 
 
