@@ -140,13 +140,13 @@ class RADC2FNO(radc.RADC):
             def proj(vec):
                 v2 = vec[nvir:].reshape(nocc, nvir, nvir)
                 out = [S.T.dot(vec[:nvir]),
-                       np.einsum('iab,ap,bq->ipq', v2, S, S).reshape(-1)]
+                       (S.T@v2@S).reshape(-1)]
                 return np.concatenate(out)
         elif self.method_type == 'ee':
             def proj(vec):
                 v2 = vec[nocc*nvir:].reshape(nocc, nocc, nvir, nvir)
                 out = [vec[:nocc*nvir].reshape(nocc, -1).dot(S).reshape(-1),
-                       np.einsum('ijab,ap,bq->ijpq', v2, S, S).reshape(-1)]
+                       (S.T@v2@S).reshape(-1)]
                 return np.concatenate(out)
         else:
             raise NotImplementedError('project_guess for method_type = %s'

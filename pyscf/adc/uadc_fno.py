@@ -148,14 +148,10 @@ class UADC2FNO(uadc.UADC):
                 return np.concatenate([
                     Sa.T.dot(vec[:s_b]),
                     Sb.T.dot(vec[s_b:f_b]),
-                    pack(np.einsum('iab,ap,bq->ipq', v2, Sa, Sa)).reshape(-1),
-                    np.einsum('iab,ap,bq->ipq',
-                              vec[s_bab:f_bab].reshape(nocc_b, nvir_a, nvir_b),
-                              Sa, Sb).reshape(-1),
-                    np.einsum('iab,ap,bq->ipq',
-                              vec[s_aba:f_aba].reshape(nocc_a, nvir_b, nvir_a),
-                              Sb, Sa).reshape(-1),
-                    pack(np.einsum('iab,ap,bq->ipq', v3, Sb, Sb)).reshape(-1)])
+                    pack(Sa.T@v2@Sa).reshape(-1),
+                    (Sa.T@vec[s_bab:f_bab].reshape(nocc_b, nvir_a, nvir_b)@Sb).reshape(-1),
+                    (Sb.T@vec[s_aba:f_aba].reshape(nocc_a, nvir_b, nvir_a)@Sa).reshape(-1),
+                    pack(Sb.T@v3@Sb).reshape(-1)])
 
         elif self.method_type == 'ee':
             npa = nocc_a*(nocc_a-1)//2
@@ -175,11 +171,9 @@ class UADC2FNO(uadc.UADC):
                 return np.concatenate([
                     vec[:s_b].reshape(nocc_a, -1).dot(Sa).reshape(-1),
                     vec[s_b:f_b].reshape(nocc_b, -1).dot(Sb).reshape(-1),
-                    pack(np.einsum('kab,ap,bq->kpq', v2, Sa, Sa)).reshape(-1),
-                    np.einsum('ijab,ap,bq->ijpq',
-                              vec[s_ab:f_ab].reshape(nocc_a, nocc_b, nvir_a, nvir_b),
-                              Sa, Sb).reshape(-1),
-                    pack(np.einsum('kab,ap,bq->kpq', v3, Sb, Sb)).reshape(-1)])
+                    pack(Sa.T@v2@Sa).reshape(-1),
+                    (Sa.T@vec[s_ab:f_ab].reshape(nocc_a, nocc_b, nvir_a, nvir_b)@Sb).reshape(-1),
+                    pack(Sb.T@v3@Sb).reshape(-1)])
 
         else:
             raise NotImplementedError('project_guess for method_type = %s'
