@@ -31,6 +31,7 @@ import numpy as np
 
 from pyscf import __config__, lib as pyscf_lib
 from pyscf.lib import logger
+from pyscf.pbc.adc.kadc_tensor import get_contract
 
 
 LINE_WIDTH = getattr(__config__, 'pbc_adc_line_width', 79)
@@ -242,6 +243,23 @@ _SIGNATURES = {
 }
 
 
+@lru_cache(maxsize=1024)
+def _constraints(equation, names, shift):
+    """Collect signed momentum coefficients and sector offsets."""
+    # Combine repeated orbital labels into one mesh equation per operand.
+    inputs = equation.split('->')[0].split(',')
+    equations = []
+    for indices, name in zip(inputs, names):
+        coefficients = Counter()
+        for label, sign in zip(indices, _SIGNATURES[name]):
+            coefficients[label] += sign
+        coefficients = {x: n for x, n in coefficients.items() if n}
+        if coefficients:
+            rhs = shift if name.startswith('r') else 0
+            equations.append((coefficients, rhs))
+    return equations
+
+
 @lru_cache(maxsize=None)
 def _conjugations(equation, names, output_signs):
     r"""Choose operand conjugations consistent with the desired external
@@ -367,6 +385,8 @@ class MomentumContractions:
             owned.
         """
         self.adc = adc
+        backend = getattr(adc, 'tensor_backend', 'numpy')
+        self.contract_batch = get_contract(backend)
         self.eris = eris
         self.kshift = kshift
         self.nkpts = adc.nkpts
@@ -444,17 +464,8 @@ class MomentumContractions:
             plans, cost = self._plans.pop(key)
             self._plans[key] = plans, cost
             return plans
-        # Combine repeated orbital labels into one mesh equation per operand.
         inputs = equation.split('->')[0].split(',')
-        equations = []
-        for indices, name in zip(inputs, names):
-            coefficients = Counter()
-            for label, sign in zip(indices, _SIGNATURES[name]):
-                coefficients[label] += sign
-            coefficients = {x: n for x, n in coefficients.items() if n}
-            if coefficients:
-                rhs = self.kshift if name.startswith('r') else 0
-                equations.append((coefficients, rhs))
+        equations = _constraints(equation, names, self.kshift)
         labels = set(''.join(inputs))
         plans = []
 

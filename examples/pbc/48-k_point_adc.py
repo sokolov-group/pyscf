@@ -4,7 +4,7 @@
 #
 
 '''
-This example shows the use of periodic EA/IP-ADC with k-point sampling.
+This example shows the use of periodic EA/IP/EE-ADC with k-point sampling.
 Also shown are molecular EA/IP-ADC Gamma-point calculations using a supercell.
 '''
 
@@ -63,6 +63,11 @@ myeaadc.kernel()
 
 # EE-KRADC
 myeeadc = KRADCEE(myipadc)
+# EE-ADC(2) distributes independent momentum transfers across processes.
+# None uses PySCF's thread budget and keeps small meshes like this one serial.
+# Use 1 to disable sector parallelism or a positive integer to set a cap.
+# Each process uses one BLAS/OpenMP thread. max_memory is in MB for the job.
+myeeadc.nworkers = None
 # Include the higher-order amplitudes in the EE transition moments on both
 # sides of the comparison. Periodic ADC normally approximates these.
 myeeadc.approx_trans_moments = False

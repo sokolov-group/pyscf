@@ -16,12 +16,13 @@
 #         Alexander Sokolov <alexander.y.sokolov@gmail.com>
 #
 
-"""Independent EE-ADC(2) sectors with read-only, memory-mapped reference data.
+"""Process workers for independent periodic ADC sectors.
 
-Each worker starts a fresh interpreter for this module. It never imports the
-user's main script, inherits an open HDF5 handle, or changes the thread settings
-of the parent. Only the parent owns the reference calculation and final results.
+Fresh interpreters avoid importing an unguarded input script or inheriting
+HDF5 handles. Workers open the same immutable arrays and claim one job at
+a time. Only child processes change their native thread settings.
 """
+
 from concurrent.futures import ThreadPoolExecutor
 import json
 import os
@@ -30,7 +31,6 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from types import SimpleNamespace
 
 import numpy as np
 
@@ -38,26 +38,40 @@ from pyscf import lib
 from pyscf.lib import logger
 from pyscf.pbc import gto
 from pyscf.pbc.adc import kadc_solver
-from pyscf.pbc.adc.kadc_ee import KRADCEE, _coupling_bytes, _materialize_ovvv
-from pyscf.pbc.adc.lib import MomentumContractions
+from pyscf.pbc.adc.kadc_ao2mo import _ChemistsERIs
+from pyscf.pbc.adc.kadc_ea import KRADCEA
+from pyscf.pbc.adc.kadc_ee import KRADCEE, _coupling_bytes
+from pyscf.pbc.adc.kadc_ip import KRADCIP
 
-
-_BLOCKS = ('ovoo', 'oovv', 'ovov', 'ovvo', 'ovvv')
-_ORBITALS = ('mo_coeff', 'mo_energy', 'mo_occ', 'kpts')
+_BLOCKS = ('oooo', 'ovoo', 'oovv', 'ovov', 'ovvo', 'ovvv', 'vvvv',
+           'Lov', 'Lvv')
+_ORBITALS = ('mo_coeff', 'mo_energy', 'mo_occ')
 _THREADS = ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS',
-            'BLIS_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS', 'NUMEXPR_NUM_THREADS')
+            'BLIS_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS',
+            'NUMEXPR_NUM_THREADS')
+_DRIVERS = {cls.__name__: cls for cls in (KRADCIP, KRADCEA, KRADCEE)}
 
 
-def worker_count(adc, shifts, nroots, guess):
-    """Bound concurrency by PySCF threads, available cores and working sets."""
+def _driver(adc):
+    """FNO uses the same sector actions with a reduced orbital space."""
+    from pyscf.pbc.adc.kadc_fno import KRADCEAFNO, KRADCEEFNO, KRADCIPFNO
+    drivers = {cls: cls for cls in _DRIVERS.values()}
+    drivers.update({KRADCIPFNO: KRADCIP, KRADCEAFNO: KRADCEA,
+                    KRADCEEFNO: KRADCEE})
+    return drivers.get(type(adc))
+
+
+def worker_count(adc, shifts, nroots, guess, arrays=None):
+    """Bound concurrency by PySCF threads, CPU affinity and working sets."""
     limit = adc.nworkers
-    if limit is not None and (not isinstance(limit, (int, np.integer)) or limit < 1):
+    if limit is not None and (
+            not isinstance(limit, (int, np.integer)) or limit < 1):
         raise ValueError('nworkers must be a positive integer or None.')
-    # Reconstruct only the standard EE driver, never a customized subclass.
-    if (type(adc) is not KRADCEE or adc.method != 'adc(2)' or
-            adc.frozen is not None or len(shifts) < 2 or limit == 1 or
-            any(callable(getattr(KRADCEE, key, None)) for key in vars(adc)) or
-            (limit is None and adc.nkpts < 8)):
+    # Interpreter startup outweighs the work on small low-order meshes.
+    small = adc.nkpts < 8 and adc.vector_size() < 10000
+    if (len(shifts) < 2 or limit == 1 or _driver(adc) is None or
+            any(callable(getattr(type(adc), k, None)) for k in vars(adc)) or
+            (limit is None and small and adc.method != 'adc(3)')):
         return 1
     threads = lib.num_threads()
     if hasattr(os, 'sched_getaffinity'):
@@ -66,113 +80,194 @@ def worker_count(adc, shifts, nroots, guess):
     if count <= 1:
         return 1
 
-    # Budget both Davidson bases, trial vectors, the singles Hamiltonian,
-    # the batched coupling buffers and the Python/SciPy runtime per worker.
-    item = np.dtype(adc.t2[0].dtype).itemsize
+    item = adc.t2[0].dtype.itemsize
     vector = item * adc.vector_size()
     space = adc.max_space + 6 * (nroots - 1)
-    private = (192_000_000 + _coupling_bytes(adc) + 3 * item * adc.n_singles**2
-               + (2*space + 8*nroots + 4) * vector)
-    o, v = adc.nocc, adc.nvir
-    shared = item * adc.nkpts**3 * (o*v*(o**2 + v**2) + 5*o**2*v**2)
-    shared += sum(np.asarray(getattr(adc, key)).nbytes for key in _ORBITALS)
-    output = len(shifts) * nroots * (vector + item*adc.nkpts*adc.nmo**2)
-    scratch = shared + output + (0 if guess is None else guess.nbytes)
+    private = 192_000_000 + (2 * space + 8 * nroots + 4) * vector
+    if adc._neutral:
+        private += 3 * item * adc.n_singles**2
+        private += min(_coupling_bytes(adc), 256_000_000)
+        private += 128_000_000  # Momentum plans and contraction cache
+    else:
+        private += item * adc.nkpts**2 * adc.nmo**4
+    if arrays is None:
+        data = reference_arrays(adc, getattr(adc, 'eris', None), guess)
+        arrays = worker_arrays(adc, data, None)
+    shared = sum(x.nbytes for x in arrays.values())
+    output = len(shifts) * (nroots * vector +
+                            item * np.prod(adc._transition_shape(nroots)))
     available = (adc.max_memory - lib.current_memory()[0]) * 1e6
-    count = min(count, int((available - shared - 2*output) // private))
-    if count < 2 or 2*scratch > shutil.disk_usage(lib.param.TMPDIR).free:
-        logger.info(adc, 'Insufficient memory or scratch for concurrent sectors')
+    count = min(count, int((available - shared - 2 * output) // private))
+    scratch = shared + output
+    if count < 2 or 2 * scratch > shutil.disk_usage(lib.param.TMPDIR).free:
+        logger.info(adc, 'Insufficient memory or scratch for parallel sectors')
         return 1
-    logger.debug(adc, 'EE scratch estimate %.1f MB, private memory %.1f MB '
-                 'per worker', scratch / 1e6, private / 1e6)
+    logger.debug(adc, 'ADC scratch %.1f MB, private estimate %.1f MB/worker',
+                 scratch / 1e6, private / 1e6)
     return int(count)
 
 
-def _export(folder, adc, eris, guess):
-    """Copy only the arrays needed by EE-ADC(2), once per kernel."""
-    def save(name, array):
-        np.save(folder / name, np.asarray(array), allow_pickle=False)
-
-    for key in _ORBITALS:
-        save(key, getattr(adc, key))
+def reference_arrays(adc, eris, guess):
+    """Name reference arrays without materializing disk-backed datasets."""
+    data = dict(kpts=adc.kpts, guess=guess, t1_2=adc.t1[0], t1_3=adc.t1[1],
+                t2_1=adc.t2[0], t2_2=adc.t2[1])
+    for name in _ORBITALS:
+        orbitals = getattr(adc, name)
+        try:
+            data[name] = np.asarray(orbitals)
+        except ValueError:  # Unequal orbital counts across k-points
+            for k, array in enumerate(orbitals):
+                data[f'{name}-{k}'] = np.asarray(array)
     for key in _BLOCKS:
-        block = getattr(eris, key)
-        if key == 'ovvv' and block is None:
-            block = _materialize_ovvv(eris, MomentumContractions(adc, eris))
-        save(key, block)
-    save('t2_1', adc.t2[0])
-    if adc.compute_properties and not adc.approx_trans_moments:
-        save('t1_2', adc.t1[0])
-        save('t2_2', adc.t2[1])
-    if guess is not None:
-        save('guess', guess)
+        data[key] = getattr(eris, key, None)
+    return {key: x for key, x in data.items() if x is not None}
 
 
-def solve(adc, eris, shifts, nroots, guess, workers):
-    """Distribute interleaved groups by position, preserving duplicate shifts."""
+def worker_arrays(adc, reference, shared):
+    """Skip integral blocks that only the parent needs to build IMDS."""
+    blocks = {'ovoo', 'ovvv', 'Lov', 'Lvv', 'ovvo', 'oovv'}
+    if adc._neutral:
+        blocks.add('ovov')
+        if adc.method != 'adc(2)':
+            blocks.update(('oooo', 'vvvv'))
+    elif isinstance(adc, KRADCIP):
+        blocks = {'ovoo'}
+        if adc.method != 'adc(2)':
+            blocks.update(('oooo', 'oovv', 'ovvo'))
+        if adc.method == 'adc(3)':
+            blocks.update(('ovvv', 'Lov', 'Lvv'))
+    elif isinstance(adc, KRADCEA):
+        if adc.method == 'adc(2)':
+            blocks = {'ovvv', 'Lov', 'Lvv'}
+        else:
+            blocks.add('vvvv')
+
+    arrays = {key: value for key, value in reference.items()
+              if key not in _BLOCKS or key in blocks}
+    if isinstance(shared, tuple):
+        arrays['occ'], arrays['vir'] = shared
+    elif shared is not None:
+        arrays['imds'] = shared
+    return arrays
+
+
+def _pack_virtuals(adc, arrays):
+    """Share small DF ovvv tensors across EE workers, once per solve."""
+    if not adc._neutral or 'ovvv' in arrays or 'Lov' not in arrays:
+        return
+    o, v, n = adc.nocc, adc.nvir, adc.nkpts
+    shape = (n, n, n, o, v, v, v)
+    dtype = arrays['Lov'].dtype
+    size = np.prod(shape) * dtype.itemsize
+    if size > min(128e6, (adc.max_memory - lib.current_memory()[0]) * 0.05e6,
+                  shutil.disk_usage(lib.param.TMPDIR).free * 0.1):
+        return
+    blocks = np.empty(shape, dtype=dtype)
+    for i, a, b in np.ndindex(shape[:3]):
+        c = adc.khelper.kconserv[i, a, b]
+        blocks[i, a, b] = _ChemistsERIs.ovvv_df(
+            arrays['Lov'][i, a], arrays['Lvv'][b, c]) / n
+    arrays['ovvv'] = blocks
+    del arrays['Lov']
+    if adc.method == 'adc(2)':
+        del arrays['Lvv']
+
+
+def _export(folder, arrays):
+    """Stream HDF5 arrays by leading index to limit parent memory usage."""
+    for key, array in arrays.items():
+        path = folder / (key + '.npy')
+        if isinstance(array, np.ndarray):
+            np.save(path, array, allow_pickle=False)
+        else:
+            dest = np.lib.format.open_memmap(
+                path, 'w+', dtype=array.dtype, shape=array.shape)
+            for i in range(len(array)):
+                dest[i] = array[i]
+            del dest
+
+
+def settings(adc):
+    keys = ('method', 'exxdiv', 'conv_tol', 'tol_residual', 'max_space',
+            'max_cycle', 'compute_properties', 'approx_trans_moments',
+            'momentum_chunk_size', 'tensor_backend')
+    options = {key: getattr(adc, key) for key in keys}
+    if adc._neutral:
+        options.update(density_gv=adc.density_gv,
+                       oscillator_strength_mode=adc.oscillator_strength_mode)
+    if adc._chunk_size_manual:
+        options['chunk_size'] = adc.chunk_size
+    return options
+
+
+def solve(adc, arrays, jobs, nroots, workers, results):
+    """Use atomic file removal to assign pending sectors to idle workers."""
     env = os.environ.copy()
     env.update(dict.fromkeys(_THREADS, '1'))
-    # Support a source checkout added to sys.path by the calling program.
     env['PYTHONPATH'] = os.pathsep.join(map(str, sys.path))
-    settings = dict(max_memory=float(adc.max_memory) / workers,
-                    conv_tol=float(adc.conv_tol),
-                    tol_residual=(None if adc.tol_residual is None
-                                  else float(adc.tol_residual)),
-                    max_space=int(adc.max_space), max_cycle=int(adc.max_cycle),
-                    compute_properties=bool(adc.compute_properties),
-                    approx_trans_moments=bool(adc.approx_trans_moments),
-                    density_gv=np.asarray(adc.density_gv).tolist(),
-                    oscillator_strength_mode=adc.oscillator_strength_mode,
-                    verbose=int(adc.verbose))
-    results = kadc_solver.allocate_results(adc, len(shifts), nroots)
+    options = settings(adc)
+    options.update(max_memory=adc.max_memory / workers, verbose=adc.verbose)
     with tempfile.TemporaryDirectory(dir=lib.param.TMPDIR) as tmp:
         folder = Path(tmp)
-        _export(folder, adc, eris, guess)
-        cell = adc.cell.dumps()
+        _pack_virtuals(adc, arrays)
+        _export(folder, arrays)
+        for i, _, _ in jobs:
+            (folder / f'job-{i}').touch()
+        request = json.dumps(
+            [tmp, adc.cell.dumps(), _driver(adc).__name__, adc.frozen,
+             options, jobs, nroots], default=lambda x: x.tolist())
 
-        def run_group(rank):
-            indices = list(range(rank, len(shifts), workers))
-            jobs = [(i, int(shifts[i])) for i in indices]
-            request = json.dumps([tmp, cell, settings, jobs, int(nroots)])
+        def run(rank):
             proc = subprocess.run(
                 [sys.executable, '-m', 'pyscf.pbc.adc.kadc_parallel'],
                 input=request, env=env, text=True, capture_output=True)
             if proc.returncode:
-                raise RuntimeError(f'EE worker {rank} failed ({proc.returncode})\n'
-                                   + proc.stdout + proc.stderr)
-            return indices, proc.stdout + proc.stderr
+                raise RuntimeError(
+                    f'ADC worker {rank} failed ({proc.returncode})\n'
+                    + proc.stdout + proc.stderr)
+            return proc.stdout + proc.stderr
 
-        # The threads only supervise child processes. No HDF5 is touched here.
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            for indices, output in pool.map(run_group, range(workers)):
+            for output in pool.map(run, range(workers)):
                 if output:
                     adc.stdout.write(output)
-                for i in indices:
-                    with np.load(folder / f'root-{i}.npz') as data:
-                        for j, dest in enumerate(results):
-                            dest[i] = data[f'arr_{j}']
-    return results
+        for i, _, _ in jobs:
+            kadc_solver.read_result(folder / f'root-{i}.npz', results, i)
 
 
-def _worker(folder, cell, settings, jobs, nroots):
-    """Open shared arrays in this process and use the ordinary serial solver."""
-    def load(key):
-        return np.asarray(np.load(folder / (key + '.npy'), mmap_mode='r'))
-
+def _worker(folder, cell, driver, frozen, options, jobs, nroots):
+    """Reopen shared data locally and use the serial single-sector path."""
     lib.num_threads(1)
-    adc = KRADCEE(gto.Cell.loads(cell), **{k: load(k) for k in _ORBITALS})
-    adc.set(**settings)
+    data = {}
+    for p in folder.glob('*.npy'):
+        data[p.stem] = np.asarray(np.load(p, mmap_mode='r'))
+    kpts = data['kpts']
+    orbitals = {}
+    for key in _ORBITALS:
+        orbitals[key] = (data[key] if key in data else
+                         [data[f'{key}-{k}'] for k in range(len(kpts))])
+    adc = _DRIVERS[driver](gto.Cell.loads(cell), kpts=kpts, frozen=frozen,
+                           **orbitals)
+    adc.set(**options)
     adc.density_gv = np.asarray(adc.density_gv)
-    full = adc.compute_properties and not adc.approx_trans_moments
-    adc.t1 = (load('t1_2') if full else None, None)
-    adc.t2 = (load('t2_1'), load('t2_2') if full else None)
-    eris = SimpleNamespace(**{k: load(k) for k in _BLOCKS})
-    guess = load('guess') if (folder / 'guess.npy').exists() else None
-    for i, shift in jobs:
-        initial = None if guess is None else guess[i:i+1]
-        values = kadc_solver.solve_sectors(adc, eris, [shift], nroots, initial)
-        np.savez(folder / f'root-{i}.npz', *(a[0] for a in values))
-        del values
+    adc.t1 = data.get('t1_2'), data.get('t1_3')
+    adc.t2 = data['t2_1'], data.get('t2_2')
+    eris = _ChemistsERIs(adc)
+    for key in _BLOCKS:
+        setattr(eris, key, data.get(key))
+    shared = data.get('imds')
+    if 'occ' in data:
+        shared = data['occ'], data['vir']
+    for i, shift, checkpoint in jobs:
+        try:
+            (folder / f'job-{i}').unlink()
+        except FileNotFoundError:
+            continue
+        guess = data['guess'][i] if 'guess' in data else None
+        row = kadc_solver.solve_one(adc, eris, shared, shift, nroots, guess)
+        np.savez(folder / f'root-{i}.npz', *row)
+        kadc_solver.save_result(checkpoint, row)
+        del row
         adc._transition_cache.clear()
         adc._ee_momentum.clear()
 

@@ -25,7 +25,7 @@ import numpy as np
 from pyscf import lib
 from pyscf.lib import logger
 from pyscf.lib.parameters import LOOSE_ZERO_TOL
-from pyscf.pbc.adc import kadc_ee_terms
+from pyscf.pbc.adc import kadc_batch, kadc_ee_terms
 from pyscf.pbc.adc.kadc_base import KRADCBase
 from pyscf.pbc.adc.lib import MomentumContractions, check_implemented, einsum
 from pyscf.pbc.lib import kpts_helper
@@ -49,11 +49,10 @@ class KRADCEE(KRADCBase):
 
     Attributes:
         method (str): 'adc(2)', 'adc(2)-x' or 'adc(3)'.
-        nworkers (int or None): Maximum independent EE-ADC(2) processes.
+        nworkers (int or None): Maximum independent EE processes.
             None selects automatically using lib.num_threads(), CPU affinity,
             available memory and scratch space. Set 1 for serial sectors.
-            Small automatic jobs, other methods, customized solvers and
-            frozen spaces keep serial sector scheduling.
+            Small automatic jobs and customized solvers run serially.
         E (ndarray): Excitation energies in Hartree, shape (nsectors, nroots).
         U (ndarray): Singlet-metric eigenvectors, shape (nsectors, nroots,
             vector_size()).
@@ -123,19 +122,12 @@ class KRADCEE(KRADCBase):
     _neutral = True
     oscillator_strength_mode = 'supercell'
 
-    def _solve_sectors(self, eris, kptlist, nroots, guess):
-        """Use independent processes only for supported, affordable EE jobs."""
-        from pyscf.pbc.adc import kadc_parallel
-        workers = kadc_parallel.worker_count(self, kptlist, nroots, guess)
-        logger.info(self, 'EE sector workers = %d', workers)
-        if workers > 1:
-            return kadc_parallel.solve(self, eris, kptlist, nroots, guess, workers)
-        return super()._solve_sectors(eris, kptlist, nroots, guess)
-
     def _shared_imds(self, eris):
-        """Defer the EE singles intermediate until its transfer is known."""
-        # gen_matvec builds the EE singles Hamiltonian for each transfer.
-        return None
+        """Reuse the transfer-independent occupied and virtual terms."""
+        t2 = self.t2[0]
+        if _fits_singles(self, t2):
+            return _diagonal_corrections(np.asarray(t2), np.asarray(eris.ovov),
+                                         self.khelper.kconserv)
 
     def _transition_shape(self, nroots):
         """Return the root, momentum and MO axes of the EE density."""
@@ -156,7 +148,7 @@ class KRADCEE(KRADCBase):
         self.T = (X.reshape(*self.E.shape, -1)
                   if self.compute_properties else None)
 
-    def get_imds(self, eris=None, kshift=0):
+    def get_imds(self, eris=None, kshift=0, *, corrections=None):
         r"""Assemble the singles effective Hamiltonian through the ADC order.
 
         .. math::
@@ -167,6 +159,8 @@ class KRADCEE(KRADCBase):
             eris (_ChemistsERIs, optional): Pretransformed MO integrals.
                 With None, call ao2mo().
             kshift (int): Hole-minus-particle momentum sector.
+            corrections (tuple, optional): Occupied and virtual one-body
+                corrections produced by _shared_imds for this reference.
 
         Returns:
             ndarray: A matrix of shape (n_singles, n_singles), using the
@@ -198,7 +192,7 @@ class KRADCEE(KRADCBase):
             eris = self.ao2mo()
         # Accumulate each requested order in the same particle-hole tensor.
         M_ph = self._get_adc1_ham(eris, kshift)
-        self._get_adc2_ham(eris, kshift, M=M_ph)
+        self._get_adc2_ham(eris, kshift, M=M_ph, corrections=corrections)
         if self.method == 'adc(3)':
             self._get_adc3_ham(eris, kshift, M=M_ph)
         H = M_ph.transpose(0, 2, 3, 1, 4, 5).reshape(
@@ -440,7 +434,7 @@ class KRADCEE(KRADCBase):
             M_ph[ki, kl] -= eris.oovv[ki, kl, ka].conj().transpose(0, 3, 1, 2)
         return M_ph
 
-    def _get_adc2_ham(self, eris, kshift=0, M=None):
+    def _get_adc2_ham(self, eris, kshift=0, M=None, corrections=None):
         r"""Accumulate the second-order correction to the singles M matrix.
 
         M denotes the ADC effective Hamiltonian (terminology as in
@@ -489,9 +483,9 @@ class KRADCEE(KRADCBase):
             M_ph = np.zeros(self._singles_ham_shape, dtype=t2.dtype)
 
         # Keep the original streaming contractions for out-of-core systems.
-        if self.method == 'adc(2)' and _fits_singles(self, t2):
+        if _fits_singles(self, t2):
             return _add_singles(M_ph, np.asarray(t2), np.asarray(ovov),
-                                kconserv, ia)
+                                kconserv, ia, corrections)
 
         for kI, kD in enumerate(ia):
             M_IL = np.zeros((nocc, nocc), dtype=M_ph.dtype)
@@ -581,7 +575,13 @@ class KRADCEE(KRADCBase):
         if M_ph is None:
             M_ph = np.zeros(self._singles_ham_shape, dtype=self.t2[0].dtype)
         context = MomentumContractions(self, eris, kshift)
-        ia, ai, doubles = self._momentum_maps(kshift)
+        # Keep the scalar planner for out-of-core and large orbital blocks.
+        workspace = (self.max_memory - lib.current_memory()[0]) * 1e6
+        if 1600 * max(self.nocc, self.nvir)**4 < workspace:
+            kadc_batch.singles_matrix(
+                context, kadc_ee_terms.SINGLES_3['ss'], M_ph)
+            return M_ph
+        ia, _, _ = self._momentum_maps(kshift)
         # Fix the external particle-hole momenta before summing internal lines.
         for ki, kl in product(range(self.nkpts), repeat=2):
             momenta = dict(I=ki, D=ia[ki], L=kl, A=ia[kl])
@@ -670,7 +670,9 @@ class KRADCEE(KRADCBase):
         """Build the singles block and doubles diagonal once per transfer."""
         if eris is None:
             eris = self.ao2mo()
-        if imds is None:
+        if isinstance(imds, tuple):
+            imds = self.get_imds(eris=eris, kshift=kshift, corrections=imds)
+        elif imds is None:
             imds = self.get_imds(eris=eris, kshift=kshift)
         diag = self.get_diag(kshift, imds, eris)
         return self.matvec(kshift, imds, eris, diagonal=diag), diag
@@ -729,7 +731,8 @@ class KRADCEE(KRADCBase):
         if diagonal is None:
             doubles_diagonal = self._doubles_diagonal(kshift)
         else:
-            doubles_diagonal = diagonal[n_singles:].real.reshape(self.doubles_shape)
+            doubles_diagonal = diagonal[n_singles:].real.reshape(
+                self.doubles_shape)
 
         if M_ab is None:
             M_ab = self.get_imds(eris, kshift)
@@ -737,8 +740,8 @@ class KRADCEE(KRADCBase):
         context = MomentumContractions(self, eris, kshift)
 
         maps = self._momentum_maps(kshift)
-        if self.method == 'adc(2)' and _fits_couplings(self):
-            add_couplings = _batched_couplings(eris, context, maps)
+        if _fits_couplings(self):
+            add_couplings = _batched_couplings(context, maps)
         else:
             add_couplings = _block_couplings(eris, context, maps)
 
@@ -781,6 +784,7 @@ class KRADCEE(KRADCBase):
             log.timer_debug1('completed sigma vector calculation', *cput0)
 
             return sigma
+
         return sigma_
 
     def get_trans_moments(self, kshift, U=None):
@@ -848,7 +852,6 @@ class KRADCEE(KRADCBase):
         densities = np.zeros(
             (U.shape[1], self.nkpts, self.nmo, self.nmo),
             dtype=np.result_type(U, self.t2[0]))
-        ia, ai, doubles = self._momentum_maps(kshift)
         occupied, virtual = slice(None, self.nocc), slice(self.nocc, None)
         # Insert one root into the contraction context and fill its MO density.
         for root in range(U.shape[1]):
@@ -858,16 +861,11 @@ class KRADCEE(KRADCBase):
             for table in tables:
                 for target, terms in table.items():
                     # Targets retain the molecular reference's block names.
-                    rows = (virtual if target.startswith(
-                        'TY[nocc:') else occupied)
+                    is_virtual = target.startswith('TY[nocc:')
+                    rows = virtual if is_virtual else occupied
                     cols = virtual if target.endswith('nocc:]') else occupied
-                    for kpt in range(self.nkpts):
-                        for term in terms:
-                            output = term[1].split('->')[1]
-                            fixed = dict(zip(output, (kpt, ia[kpt])))
-                            value = context.contract(term, fixed, (1, -1))
-                            if value is not None:
-                                densities[root, kpt, rows, cols] += value
+                    kadc_batch.accumulate(
+                        context, terms, densities[root, :, rows, cols])
         self._transition_cache[kshift] = densities
         return densities.reshape(U.shape[1], -1)
 
@@ -981,8 +979,8 @@ class KRADCEE(KRADCBase):
         e_occ, e_vir = self.e_occ, self.e_vir
         _, _, kconserv = self._momentum_maps(kshift)
         if out is None:
-            out = np.empty(self.doubles_shape, dtype=np.result_type(
-                e_occ, e_vir))
+            dtype = np.result_type(e_occ, e_vir)
+            out = np.empty(self.doubles_shape, dtype=dtype)
         # Fix one hole momentum to bound the temporary virtual-pair array.
         for ki in range(self.nkpts):
             occupied = e_occ[ki, :, None] + e_occ[:, None, :]
@@ -1013,22 +1011,8 @@ class KRADCEE(KRADCBase):
             sums only the momentum assignments allowed by the conserved sector.
         """
         context.data.update(r1=r1, r2=r2)
-        ia, ai, doubles = self._momentum_maps(context.kshift)
-        # Fix the external indices separately for singles and doubles rows.
-        for ki in range(self.nkpts):
-            for term in table.get('s1', ()):
-                value = context.contract(term, {'I': ki, 'D': ia[ki]}, (1, -1))
-                if value is not None:
-                    s1[ki] += value
-        for ki, kj, kc in kpts_helper.loop_kkk(self.nkpts):
-            fixed = dict(I=ki, J=kj, C=kc, D=doubles[ki, kc, kj])
-            # Contraction labels may differ in case; use the term's output.
-            for term in table.get('s2', ()):
-                output = term[1].split('->')[1]
-                momenta = dict(zip(output, fixed.values()))
-                value = context.contract(term, momenta, (1, 1, -1, -1))
-                if value is not None:
-                    s2[ki, kj, kc] += value
+        kadc_batch.accumulate(context, table.get('s1', ()), s1)
+        kadc_batch.accumulate(context, table.get('s2', ()), s2, doubles=True)
 
     @property
     def singles_shape(self):
@@ -1084,12 +1068,32 @@ def _fits_singles(adc, t2):
     return 6 * t2.nbytes < available
 
 
-def _add_singles(matrix, t2, ovov, kconserv, ia):
+def _diagonal_corrections(t2, ovov, kconserv):
+    """Compute both one-body corrections indexed by their own momentum."""
+    occupied, virtual = [], []
+    k = np.arange(len(kconserv))
+    for ki in k:
+        kb = kconserv[ki].T
+        ints = (ovov[ki].swapaxes(0, 1)
+                - 0.5 * ovov[ki, kb, k[:, None]].swapaxes(3, 5))
+        occ = -np.einsum('xyIiab,xyLaib->IL', t2[ki], ints)
+        occupied.append(occ + occ.conj().T)
+        ints = ovov[:, ki]
+        ints = ints - 0.5 * ints.swapaxes(0, 1).swapaxes(2, 4)
+        vir = -np.einsum('xyijDa,xyiAja->DA', t2[:, :, ki], ints)
+        virtual.append(vir + vir.conj().T)
+    return np.asarray(occupied), np.asarray(virtual)
+
+
+def _add_singles(matrix, t2, ovov, kconserv, ia, corrections=None):
     """Batch the inner momentum sums for the ADC(2) singles correction.
 
     x and y denote the internal hole and external spectator momenta in
     the first contraction. In the diagonal corrections both are summed.
     """
+    if corrections is None:
+        corrections = _diagonal_corrections(t2, ovov, kconserv)
+    occupied, virtual = corrections
     k = np.arange(len(ia))
     direct = ovov[k, ia, :]
     exchange = ovov[:, ia, k].transpose(1, 0, 4, 3, 2, 5)
@@ -1100,17 +1104,10 @@ def _add_singles(matrix, t2, ovov, kconserv, ia):
         matrix[ki] += block
         matrix[:, ki] += block.conj().transpose(0, 3, 4, 1, 2)
 
-        kb = kconserv[ki].T
-        ints = (ovov[ki].swapaxes(0, 1)
-                - 0.5 * ovov[ki, kb, k[:, None]].swapaxes(3, 5))
-        occ = -np.einsum('xyIiab,xyLaib->IL', t2[ki], ints)
-        ints = ovov[:, kd]
-        ints = ints - 0.5 * ints.swapaxes(0, 1).swapaxes(2, 4)
-        vir = -np.einsum('xyijDa,xyiAja->DA', t2[:, :, kd], ints)
         occ_view = np.einsum('IDLD->ILD', matrix[ki, ki])
         vir_view = np.einsum('IDIA->IDA', matrix[ki, ki])
-        occ_view += (occ + occ.conj().T)[:, :, None]
-        vir_view += vir + vir.conj().T
+        occ_view += occupied[ki, :, :, None]
+        vir_view += virtual[kd]
     return matrix
 
 
@@ -1121,63 +1118,62 @@ def _coupling_bytes(adc):
     return n**3 * (item * (3*o*v*(o**2 + v**2) + 10*o**2*v**2) + 12*8)
 
 
+def _coupling_chunk(adc):
+    """Bound simultaneous triple gathers by the available workspace."""
+    count = adc.nkpts**3
+    available = min(256e6, (adc.max_memory - lib.current_memory()[0]) * 5e5)
+    capacity = int(available // (_coupling_bytes(adc) // count))
+    return min(count, capacity, adc.momentum_chunk_size or count)
+
+
 def _fits_couplings(adc):
-    available = (adc.max_memory - lib.current_memory()[0]) * 1e6
-    return _coupling_bytes(adc) < available
+    return _coupling_chunk(adc) > 0
 
 
-def _materialize_ovvv(eris, context):
-    """Read normalized (ov|vv) once, including factor-only ERI containers."""
-    if eris.ovvv is not None:
-        return np.asarray(eris.ovvv)
-    adc = context.adc
-    shape = (adc.nkpts,) * 3 + (adc.nocc,) + (adc.nvir,) * 3
-    result = np.empty(shape, dtype=eris.Lov.dtype)
-    for triple in np.ndindex(shape[:3]):
-        result[triple] = context._read_block('ovvv', triple)
-    return result
-
-
-def _batched_couplings(eris, context, maps):
-    """Group conserving triples into a single batch axis t, in doubles order."""
+def _batched_couplings(context, maps):
+    """Gather conserving triples in doubles order, reusing small batches."""
     ia, ai, fourth = maps
     n = len(ia)
-    ki, kj, kc = np.indices((n, n, n)).reshape(3, -1)
-    kd = fourth[ki, kc, kj]
-    kl = ai[kd]
-    # Simultaneous pair exchange is its own inverse. Gather the partner
-    # instead of scattering to two rows, including for self-paired triples.
-    pair = (kj*n + ki)*n + kd
-    holes = (kj*n + ki)*n + kc
-    particles = (ki*n + kj)*n + kd
+    chunk = max(1, _coupling_chunk(context.adc))
+    contract = context.contract_batch
     packed = None
+
+    def prepare(start, stop):
+        ki, kj, kc = np.unravel_index(np.arange(start, stop), (n, n, n))
+        kd = fourth[ki, kc, kj]
+        pair = (kj * n + ki) * n + kd
+        holes = (kj * n + ki) * n + kc
+        particles = (ki * n + kj) * n + kd
+        v = kadc_batch.gather(context, 'ovvv', (ki, kc, ia[kj]))
+        o = kadc_batch.gather(context, 'ovoo', (ki, kc, kj))
+        return kj, ai[kd], pair, holes, particles, v, o, v.conj(), o.conj()
 
     def add(s1, s2, r1, r2):
         nonlocal packed
-        if packed is None:
-            v = _materialize_ovvv(eris, context)[ki, kc, ia[kj]]
-            o = np.asarray(eris.ovoo)[ki, kc, kj]
-            packed = v, o, v.conj(), o.conj()
-        v, o, vc, oc = packed
         r2 = r2.reshape((-1, *r2.shape[3:]))
         s2 = s2.reshape(r2.shape)
-        b = np.einsum('tJa,tICaD->tIJCD', r1[kj], vc)
-        b -= np.einsum('tlD,tICJl->tIJCD', r1[kl], oc)
-        s2 += b
-        s2 += b[pair].transpose(0, 2, 1, 4, 3)
-
-        # Several triples contribute to the same singles row.
-        partner = r2[pair]
-        z = 2 * partner.swapaxes(3, 4) - r2[holes]
-        np.add.at(s1, kj, np.einsum('tJICD,tICaD->tJa', z, v))
-        z = r2[particles] - 2 * partner.swapaxes(1, 2)
-        np.add.at(s1, kl, np.einsum('tIJDC,tICJl->tlD', z, o))
+        for start in range(0, n**3, chunk):
+            stop = min(start + chunk, n**3)
+            batch = packed if packed is not None else prepare(start, stop)
+            if chunk == n**3:
+                packed = batch
+            kj, kl, pair, holes, particles, v, o, vc, oc = batch
+            b = contract('tJa,tICaD->tIJCD', r1[kj], vc)
+            b -= contract('tlD,tICJl->tIJCD', r1[kl], oc)
+            s2[start:stop] += b
+            # Pair exchange is a permutation, even across batch boundaries.
+            s2[pair] += b.transpose(0, 2, 1, 4, 3)
+            partner = r2[pair]
+            z = 2 * partner.swapaxes(3, 4) - r2[holes]
+            np.add.at(s1, kj, contract('tJICD,tICaD->tJa', z, v))
+            z = r2[particles] - 2 * partner.swapaxes(1, 2)
+            np.add.at(s1, kl, contract('tIJDC,tICJl->tlD', z, o))
 
     return add
 
 
 def _block_couplings(eris, context, maps):
-    """Stream individual orbital blocks for larger spaces and higher orders."""
+    """Stream orbital blocks when a single batch exceeds the budget."""
     kshift_ia, kshift_ai, kconserv_r2 = maps
     nkpts = len(kshift_ia)
 

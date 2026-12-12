@@ -16,7 +16,14 @@
 #         Alexander Sokolov <alexander.y.sokolov@gmail.com>
 #
 
-"""Sector scheduling and the matrix-free Davidson interface for periodic ADC."""
+"""Sector scheduling and matrix-free Davidson for periodic ADC."""
+
+import hashlib
+import json
+import os
+from pathlib import Path
+import tempfile
+from zipfile import BadZipFile
 
 import numpy as np
 
@@ -50,7 +57,7 @@ def solve_sector(action, diag, initial, *, tol, tol_residual, max_space,
 
 
 def allocate_results(adc, nsectors, nroots):
-    """Allocate results in caller order, including zeroed optional properties."""
+    """Allocate ordered results with zeroed optional properties."""
     shape = nsectors, nroots
     dtype = np.result_type(adc.t2[0])
     energies = np.empty(shape)
@@ -62,29 +69,114 @@ def allocate_results(adc, nsectors, nroots):
     return energies, roots, strengths, transitions, converged
 
 
-def solve_sectors(adc, eris, kptlist, nroots, guess):
-    """Prepare each sector once, then store roots and optional properties."""
+def solve_one(adc, eris, shared, shift, nroots, guess):
+    """Prepare one matrix action and calculate its roots and properties."""
     log = logger.new_logger(adc)
-    energies, roots, strengths, transitions, converged = allocate_results(
-        adc, len(kptlist), nroots)
+    start = logger.process_clock(), logger.perf_counter()
+    action, diag = adc.gen_matvec(shift, shared, eris)
+    options = {} if guess is None else dict(type_='read', ini=guess)
+    initial = adc._init_guess(nroots, diag, kshift=shift, **options)
+    start = log.timer_debug1('prepare sector %d' % shift, *start)
+    conv, values, vectors = solve_sector(
+        action, diag, initial, tol=adc.conv_tol, tol_residual=adc.tol_residual,
+        max_space=adc.max_space, max_cycle=adc.max_cycle,
+        max_memory=adc.max_memory, verbose=log)
+    start = log.timer_debug1('Davidson sector %d' % shift, *start)
+    del action, diag, initial
+    row = tuple(x[0] for x in allocate_results(adc, 1, nroots))
+    energies, roots, strengths, transitions, converged = row
+    energies[:], roots[:], converged[:] = values.real, vectors, conv
+    del vectors
+    columns = adc._prepare_root_vectors(shift, roots)
+    if adc.compute_properties:
+        strengths[:], transitions[:] = adc.get_properties(
+            shift, columns, nroots, energies=energies)
+        log.timer_debug1('properties sector %d' % shift, *start)
+    return row
+
+
+def _checkpoint_folder(adc, arrays, nroots):
+    """Fingerprint the active reference, settings and integral contents."""
+    from pyscf.pbc.adc.kadc_parallel import settings
+    cell = adc.cell
+    metadata = [1, type(adc).__name__, settings(adc), nroots, adc.frozen,
+                cell.dimension, cell.cart, cell.precision]
+    header = json.dumps(
+        metadata, sort_keys=True, default=lambda x: x.tolist())
+    digest = hashlib.sha256(header.encode())
+    data = dict(arrays, lattice=cell.lattice_vectors(), atoms=cell._atm,
+                basis=cell._bas, environment=cell._env, mesh=cell.mesh)
+    for key, x in sorted(data.items()):
+        digest.update(str((key, x.shape, x.dtype)).encode())
+        for block in x:
+            digest.update(np.ascontiguousarray(block).view(np.uint8))
+    folder = Path(adc.checkpoint_dir).expanduser() / digest.hexdigest()
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def save_result(path, row):
+    """Publish complete, converged rows atomically, including properties."""
+    if path is None or not row[-1].all():
+        return
+    with tempfile.NamedTemporaryFile(dir=Path(path).parent,
+                                     delete=False) as tmp:
+        try:
+            np.savez(tmp, *row)
+            tmp.close()
+            os.replace(tmp.name, path)
+        finally:
+            Path(tmp.name).unlink(missing_ok=True)
+
+
+def read_result(path, results, i):
+    """Load an unpickled row with the expected shapes and dtypes."""
+    with np.load(path, allow_pickle=False) as archive:
+        for j, dest in enumerate(results):
+            array = archive[f'arr_{j}']
+            if array.shape != dest[i].shape or array.dtype != dest.dtype:
+                raise ValueError('Incompatible ADC result')
+            dest[i] = array
+
+
+def _pending(adc, arrays, shifts, nroots, results):
+    if adc.checkpoint_dir is None:
+        return [(i, k, None) for i, k in enumerate(shifts)]
+    folder = _checkpoint_folder(adc, arrays, nroots)
+    jobs = []
+    for i, shift in enumerate(shifts):
+        path = folder / f'{i}-{shift}.npz'
+        try:
+            read_result(path, results, i)
+            if results[-1][i].all():
+                logger.info(adc, 'Restored ADC sector %d', shift)
+                continue
+        except (OSError, ValueError, KeyError, BadZipFile, EOFError):
+            pass
+        jobs.append((i, shift, str(path)))
+    return jobs
+
+
+def solve_sectors(adc, eris, kptlist, nroots, guess):
+    """Share reference intermediates across serial or concurrent jobs."""
+    from pyscf.pbc.adc import kadc_parallel
+    results = allocate_results(adc, len(kptlist), nroots)
+    arrays = kadc_parallel.reference_arrays(adc, eris, guess)
+    jobs = _pending(adc, arrays, kptlist, nroots, results)
+    if not jobs:
+        return results
     shared = adc._shared_imds(eris)
-    for k, shift in enumerate(kptlist):
-        start = logger.process_clock(), logger.perf_counter()
-        action, diag = adc.gen_matvec(shift, shared, eris)
-        options = {} if guess is None else dict(type_='read', ini=guess[k])
-        initial = adc._init_guess(nroots, diag, kshift=shift, **options)
-        start = log.timer_debug1('prepare sector %d' % shift, *start)
-        conv, values, vectors = solve_sector(
-            action, diag, initial, tol=adc.conv_tol,
-            tol_residual=adc.tol_residual, max_space=adc.max_space,
-            max_cycle=adc.max_cycle, max_memory=adc.max_memory, verbose=log)
-        start = log.timer_debug1('Davidson sector %d' % shift, *start)
-        energies[k], roots[k], converged[k] = values.real, vectors, conv
-        del action, diag, initial, vectors
-        columns = adc._prepare_root_vectors(shift, roots[k])
-        if adc.compute_properties:
-            strengths[k], transitions[k] = adc.get_properties(
-                shift, columns, nroots, energies=energies[k])
-            log.timer_debug1('properties sector %d' % shift, *start)
-        del columns
-    return energies, roots, strengths, transitions, converged
+    arrays = kadc_parallel.worker_arrays(adc, arrays, shared)
+    workers = kadc_parallel.worker_count(adc, jobs, nroots, guess, arrays)
+    logger.info(adc, 'ADC sector workers = %d', workers)
+    if workers > 1:
+        kadc_parallel.solve(adc, arrays, jobs, nroots, workers, results)
+    else:
+        for i, shift, path in jobs:
+            initial = None if guess is None else guess[i]
+            row = solve_one(adc, eris, shared, shift, nroots, initial)
+            save_result(path, row)
+            for dest, value in zip(results, row):
+                dest[i] = value
+            del row
+    return results
