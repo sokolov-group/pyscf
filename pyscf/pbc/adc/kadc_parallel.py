@@ -16,7 +16,7 @@
 #         Alexander Sokolov <alexander.y.sokolov@gmail.com>
 #
 
-"""Process workers for independent periodic ADC sectors.
+"""Process workers for independent restricted periodic ADC sectors.
 
 Fresh interpreters avoid importing an unguarded input script or inheriting
 HDF5 handles. Workers open the same immutable arrays and claim one job at
@@ -39,9 +39,9 @@ from pyscf.lib import logger
 from pyscf.pbc import gto
 from pyscf.pbc.adc import kadc_solver
 from pyscf.pbc.adc.kadc_ao2mo import _ChemistsERIs
-from pyscf.pbc.adc.kadc_ea import KRADCEA
-from pyscf.pbc.adc.kadc_ee import KRADCEE, _coupling_bytes
-from pyscf.pbc.adc.kadc_ip import KRADCIP
+from pyscf.pbc.adc.kadc_rhf_ea import KRADCEA
+from pyscf.pbc.adc.kadc_rhf_ee import KRADCEE, _coupling_bytes
+from pyscf.pbc.adc.kadc_rhf_ip import KRADCIP
 
 _BLOCKS = ('oooo', 'ovoo', 'oovv', 'ovov', 'ovvo', 'ovvv', 'vvvv',
            'Lov', 'Lvv')
@@ -93,7 +93,7 @@ def worker_count(adc, shifts, nroots, guess, arrays=None):
     if count <= 1:
         return 1
 
-    item = adc.t2[0].dtype.itemsize
+    item = adc._result_dtype().itemsize
     vector = item * adc.vector_size()
     space = adc.max_space + 6 * (nroots - 1)
     private = 192_000_000 + (2 * space + 8 * nroots + 4) * vector
@@ -303,8 +303,7 @@ def _worker(folder, cell, driver, frozen, options, jobs, nroots):
         np.savez(folder / f'root-{i}.npz', *row)
         kadc_solver.save_result(checkpoint, row)
         del row
-        adc._transition_cache.clear()
-        adc._ee_momentum.clear()
+        adc._reset_sector_cache()
 
 
 if __name__ == '__main__':

@@ -18,7 +18,9 @@ r"""Restricted periodic ADC reference, sector solvers and FNO constructors.
 Use KRADCIP, KRADCEA or KRADCEE to select the excitation sector. All accept a
 KRHF reference, a periodic Cell (Gamma by default), or another periodic ADC
 object. KRADCBase computes reference amplitudes and correlation energies.
+KADCBase is the abstract driver interface for additional reference families.
 """
+from pyscf.pbc.adc.kadc_driver import KADCBase
 from pyscf.pbc.adc.kadc_rhf import KRADCBase, KRADCIP, KRADCEA, KRADCEE
 from pyscf.pbc.adc.kadc_fno import KRADCIPFNO, KRADCEAFNO, KRADCEEFNO
 

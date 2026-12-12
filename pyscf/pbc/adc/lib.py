@@ -29,12 +29,13 @@ from itertools import product
 
 import numpy as np
 
-from pyscf import __config__, lib as pyscf_lib
+from pyscf import lib as pyscf_lib
 from pyscf.lib import logger
+from pyscf.pbc.adc import kadc_logging
 from pyscf.pbc.adc.kadc_tensor import get_contract
 
 
-LINE_WIDTH = getattr(__config__, 'pbc_adc_line_width', 79)
+LINE_WIDTH = kadc_logging.DEFAULT_WIDTH
 IMPLEMENTED_METHODS = ('adc(2)', 'adc(2)-x', 'adc(3)')
 
 
@@ -126,109 +127,16 @@ def validate(adc):
         adc.check_sanity()
 
 
-def table_lines(data, title=None, width=None):
-    r"""Format columns as a comma-separated table, without writing to stdout.
-
-    Args:
-        data (dict): Ordered column headings and sequences of formatted cells.
-        title (str, optional): Heading; the footer reads ``End of <title>``.
-        width (int, optional): Minimum table width; defaults to LINE_WIDTH.
-
-    Returns:
-        list[str]: Printable lines. Short columns are padded with empty cells.
-
-    Examples:
-        Format and print every line of a fixed-width two-column table:
-
-        >>> from pyscf.pbc.adc.lib import table_lines
-        >>> lines = table_lines(
-        ...     {'k': [0, 1], 'Energy': ['1.0', '2.0']}, title='ADC', width=24)
-        >>> for line in lines:  # doctest: +NORMALIZE_WHITESPACE
-        ...     print(line)
-        **********ADC***********
-            k    ,    Energy
-            0    ,      1.0
-            1    ,      2.0
-        *******End of ADC*******
-        >>> [[cell.strip() for cell in row.split(',')] for row in lines[1:-1]]
-        [['k', 'Energy'], ['0', '1.0'], ['1', '2.0']]
-        >>> all(len(line) == 24 for line in lines)
-        True
-        >>> table_lines({})
-        []
-
-        A missing cell is left empty; width is a minimum and grows when
-        the headings or formatted values need more space:
-
-        >>> from pyscf.pbc.adc.lib import table_lines
-        >>> rows = table_lines({'k': [0, 1], 'E': ['1.0']}, width=5)
-        >>> [cell.strip() for cell in rows[-1].split(',')]
-        ['1', '']
-    """
-    if not data:
-        return []
-    columns = [[str(x) for x in values] for values in data.values()]
-    headings = [str(x) for x in data]
-    # Spread unused table width evenly after sizing columns to their contents.
-    widths = [max(map(len, [heading, *column]))
-              for heading, column in zip(headings, columns)]
-    line_width = max(
-        LINE_WIDTH if width is None else width,
-        sum(widths) + 2 * (len(widths) - 1))
-    for index in range(line_width - sum(widths) - 2 * (len(widths) - 1)):
-        widths[index % len(widths)] += 1
-
-    def row(values):
-        r"""Center one row within the column widths captured by table_lines().
-
-        Args:
-            values (sequence[str]): Formatted cells, one per captured column
-                width.
-
-        Returns:
-            str: Comma-space-separated row. Each cell is centered and padded to
-            its assigned width; this helper performs no numeric conversion.
-        """
-        return ', '.join(
-            f'{value:^{size}}' for value, size in zip(values, widths))
-
-    lines = [f'{title:*^{line_width}}'] if title else []
-    lines.append(row(headings))
-    for index in range(max(map(len, columns), default=0)):
-        lines.append(
-            row([col[index] if index < len(col) else '' for col in columns]))
-    if title:
-        lines.append(f"{'End of ' + title:*^{line_width}}")
-    return lines
+def table_lines(data, title=None, width=None, *, table_format='aligned'):
+    """Format an ADC table using the historical module width setting."""
+    return kadc_logging.table_lines(
+        data, title, LINE_WIDTH if width is None else width,
+        table_format=table_format)
 
 
 def log_table(adc, data, title=None):
-    r"""Write a formatted ADC table through the PySCF INFO logger.
-
-    Args:
-        adc: Object supplying stdout and verbose to the PySCF logger.
-        data (dict): Ordered headings and formatted cell sequences, as in
-            table_lines(). Unequal column lengths are padded with empty cells.
-        title (str, optional): Centered title and matching End of <title>
-            footer.
-
-    Returns:
-        None: Emit table lines when INFO logging is enabled. Width follows
-        the module-level LINE_WIDTH setting and expands to fit cell contents.
-
-    Examples:
-        >>> import io
-        >>> from pyscf.lib import logger
-        >>> from pyscf.pbc.adc.lib import log_table
-        >>> from types import SimpleNamespace
-        >>> output = io.StringIO()
-        >>> model = SimpleNamespace(stdout=output, verbose=logger.INFO)
-        >>> log_table(model, {'k': [0], 'E': ['1.0']}, 'ADC')
-        >>> 'End of ADC' in output.getvalue()
-        True
-    """
-    for line in table_lines(data, title):
-        logger.info(adc, line)
+    """Log a table using the driver's table_format and PySCF verbosity."""
+    kadc_logging.log_table(adc, data, title, width=LINE_WIDTH)
 
 
 _SIGNATURES = {

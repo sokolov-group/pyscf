@@ -43,9 +43,9 @@ Examples:
 from pyscf.pbc.adc.kadc_base import (
     KRADCBase, make_ref_rdm1, mo_splitter, orbital_number_lists,
 )
-from pyscf.pbc.adc.kadc_ip import KRADCIP
-from pyscf.pbc.adc.kadc_ea import KRADCEA
-from pyscf.pbc.adc.kadc_ee import KRADCEE
+from pyscf.pbc.adc.kadc_rhf_ip import KRADCIP
+from pyscf.pbc.adc.kadc_rhf_ea import KRADCEA
+from pyscf.pbc.adc.kadc_rhf_ee import KRADCEE
 
 __all__ = ['KRADCBase', 'KRADCIP', 'KRADCEA', 'KRADCEE', 'make_ref_rdm1',
            'mo_splitter', 'orbital_number_lists']

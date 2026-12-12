@@ -313,7 +313,7 @@ def make_rdm1(self, kptlist=None, root=None, K_idx=None,
         >>> np.shape(density)
         (1, 1, 2, 2, 2)
     """
-    from pyscf.pbc.adc.kadc_base import _KRADCCharged
+    from pyscf.pbc.adc.kadc_charged import _KRADCCharged
     if not isinstance(self, _KRADCCharged):
         raise NotImplementedError(
             'State densities are available for IP/EA; '

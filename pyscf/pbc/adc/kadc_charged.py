@@ -37,11 +37,15 @@ References:
 """
 
 import numpy as np
+from scipy.linalg import eigh
 
 from pyscf import lib
 from pyscf.lib import logger
-from pyscf.pbc.adc.kadc_batch import gather
-from pyscf.pbc.adc.lib import MomentumContractions
+from pyscf.lib.parameters import LARGE_DENOM
+from pyscf.pbc import tools
+from pyscf.pbc.adc.kadc_base import KRADCBase
+from pyscf.pbc.adc.kadc_tensor import start_sigma
+from pyscf.pbc.adc.lib import MomentumContractions, check_implemented, einsum
 
 
 def _grids(n, rank, chunk):
@@ -66,7 +70,44 @@ def _grids(n, rank, chunk):
         yield np.unravel_index(flat, (n,) * rank)
 
 
-def make_action(adc, eris, shift, singles, madelung, *, ip):
+def charged_diagonal(adc, kshift, blocks, eris, pair, spectator, sign):
+    """Build a charged preconditioner one spectator momentum at a time.
+
+    Args:
+        adc: Restricted charged driver defining the packed vector layout.
+        kshift (int): Removed or added electron momentum.
+        blocks: All singles matrices, or None to build them from eris.
+        eris: Integral owner for the optional singles build.
+        pair: Energies for the two holes (IP) or two particles (EA).
+        spectator: Energies for the remaining particle (IP) or hole (EA).
+        sign (int): Conversion from the pole to the reported energy.
+
+    Returns:
+        ndarray: Flat diagonal with inactive entries shifted out of range.
+    """
+    adc.method = check_implemented(adc.method)
+    if blocks is None:
+        blocks = adc.get_imds(eris=eris)
+    diagonal = np.empty(adc.vector_size(),
+                        dtype=np.result_type(blocks, pair, spectator))
+    singles = diagonal[:adc.n_singles]
+    doubles = diagonal[adc.n_singles:].reshape(adc.doubles_shape)
+    singles[:] = sign * np.diagonal(blocks[kshift])
+    partners = adc.khelper.kconserv[kshift]
+    for first in range(adc.nkpts):
+        second = partners[:, first]
+        doubles[first] = pair[:, None, :, None] + pair[second, None, None, :]
+        doubles[first] -= spectator[first, None, :, None, None]
+    if sign < 0:
+        np.negative(doubles, out=doubles)
+    if adc.frozen is not None or any(
+            coeff.shape[1] != adc.nmo for coeff in adc.mo_coeff):
+        singles[:], doubles[:] = adc._mask_frozen(
+            singles, doubles, kshift, const=LARGE_DENOM)
+    return diagonal
+
+
+def make_action(adc, eris, shift, singles, madelung):
     """Prepare the restricted charged ADC action at one momentum.
 
     Args:
@@ -78,7 +119,6 @@ def make_action(adc, eris, shift, singles, madelung, *, ip):
             sliced at shift. Its dimension is nocc for IP and nvir for EA.
         madelung (float or None): Finite-size correction in Hartree for
             the doubles block of ADC(2)-x and ADC(3).
-        ip (bool): Select ionization if True, attachment otherwise.
 
     Returns:
         callable or None: Apply M to a flat trial vector. None asks the
@@ -104,9 +144,9 @@ def make_action(adc, eris, shift, singles, madelung, *, ip):
     nkpts, nocc, nvir = adc.nkpts, adc.nocc, adc.nvir
     method = adc.method
     # Budget gathered orbital blocks, exchange partners and intermediates.
-    block_size = nocc**3 * nvir if ip else nocc * nvir**3
+    block_size = adc.n_singles**2 * nocc * nvir
     if method != 'adc(2)':
-        ladder_size = nocc**4 if ip else nvir**4
+        ladder_size = adc.n_singles**4
         block_size = max(block_size, nocc**2 * nvir**2, ladder_size)
     if method == 'adc(3)':
         block_size = max(block_size, nocc**3 * nvir, nocc * nvir**3)
@@ -119,10 +159,11 @@ def make_action(adc, eris, shift, singles, madelung, *, ip):
     ctx = MomentumContractions(adc, eris, shift, t1=adc.t1 or (None, None),
                                t2=adc.t2 or (None, None))
     ctx._cache_limit = min(ctx._cache_limit, int(available * 0.1))
-    apply_base = _ip_base if ip else _ea_base
-    apply_doubles = _ip_doubles if ip else _ea_doubles
-    apply_coupling = _ip_third if ip else _ea_third
-    n_singles = adc.n_singles
+    apply_base = adc._apply_base
+    apply_doubles = adc._apply_doubles
+    apply_coupling = adc._apply_third
+    pole_sign = adc._pole_sign
+    singles_shape = adc.singles_shape
     doubles_shape = adc.doubles_shape
     log = logger.new_logger(adc)
 
@@ -136,11 +177,8 @@ def make_action(adc, eris, shift, singles, madelung, *, ip):
         trial = r
         start = logger.process_clock(), logger.perf_counter()
         dtype = np.result_type(singles, trial, complex)
-        sigma_vector = np.empty(trial.size, dtype=dtype)
-        r1, r2 = trial[:n_singles], trial[n_singles:].reshape(doubles_shape)
-        sigma1 = sigma_vector[:n_singles]
-        sigma2 = sigma_vector[n_singles:].reshape(doubles_shape)
-        np.matmul(singles, r1, out=sigma1)
+        sigma_vector, r1, r2, sigma1, sigma2 = start_sigma(
+            singles, trial, singles_shape, doubles_shape, dtype)
         for first, second in _grids(nkpts, 2, batch_size):
             apply_base(ctx, first, second, r1, r2, sigma1, sigma2)
         if method != 'adc(2)':
@@ -149,261 +187,335 @@ def make_action(adc, eris, shift, singles, madelung, *, ip):
                 if method == 'adc(3)':
                     apply_coupling(ctx, *indices, r1, r2, sigma1, sigma2)
             if madelung is not None:
-                sigma2 += (madelung if ip else -madelung) * r2
-        if ip:
-            sigma_vector *= -1
+                sigma2 -= pole_sign * madelung * r2
+        if pole_sign < 0:
+            sigma_vector *= pole_sign
         log.timer_debug1('completed sigma vector calculation', *start)
         return sigma_vector
 
     return sigma
 
 
-def _ip_base(ctx, kj, kk, r1, r2, sigma1, sigma2):
-    """Couple a hole to two holes and one particle.
+class _KRADCCharged(KRADCBase):
+    """Shared kernel conventions for electron attachment and removal.
 
-    Args:
-        ctx (MomentumContractions): Integrals, energies and mesh maps.
-        kj, kk (ndarray): Equal-length vectors of free mesh indices.
-        r1 (ndarray): Trial singles of length nocc.
-        r2 (ndarray): Trial doubles of shape (nkpts, nkpts, nvir, nocc, nocc).
-        sigma1 (ndarray): Writable singles, accumulated in place.
-        sigma2 (ndarray): Writable doubles with the same axes as r2.
+    Both sectors project normalized roots onto one-electron transition
+    moments. IP exchanges two holes in the normalization metric and EA
+    exchanges two particles. Both use the same exchange operation on
+    the final two orbital axes and their corresponding momentum indices.
 
-    Returns:
-        None: Initialize each selected doubles row exactly once.
+    Each subclass owns its tensor dimensions, contraction kernels and
+    sign convention. The shared action schedules their momentum batches.
+
+    Methods:
+        get_imds: Build all one-hole or one-particle singles blocks.
+        gen_matvec: Prepare one matrix action and Davidson diagonal.
+        get_trans_moments: Assemble the charged transition matrix.
     """
-    contract = ctx.contract_batch
-    ka = ctx.kconserv[kk, ctx.kshift, kj]
-    direct = gather(ctx, 'ovoo', (kj, ka, kk))
-    exchange = gather(ctx, 'ovoo', (kk, ka, kj)).swapaxes(1, 3)
-    sigma1 += contract(
-        'tjaki,tajk->i', (2 * direct - exchange).conj(), r2[ka, kj])
-    e_occ, e_vir = ctx.data['eo'], ctx.data['ev']
-    energy_gap = (e_occ[kj, None, :, None] + e_occ[kk, None, None, :]
-            - e_vir[ka, :, None, None])
-    sigma2[ka, kj] = energy_gap * r2[ka, kj] + contract(
-        'tjaki,i->tajk', direct, r1)
 
+    _strength_label = 'Spec factor'
 
-def _ea_base(ctx, kb, kd, r1, r2, sigma1, sigma2):
-    """Couple a particle to two particles and one hole.
+    def get_imds(self, eris=None, kshift=0):
+        r"""Build the charged-sector singles effective-Hamiltonian
+        intermediate.
 
-    Args:
-        ctx (MomentumContractions): Integrals, energies and mesh maps.
-        kb, kd (ndarray): Equal-length vectors of free mesh indices.
-        r1 (ndarray): Trial singles of length nvir.
-        r2 (ndarray): Trial doubles of shape (nkpts, nkpts, nocc, nvir, nvir).
-        sigma1 (ndarray): Writable singles, accumulated in place.
-        sigma2 (ndarray): Writable doubles with the same axes as r2.
+        The zeroth-order matrix is diagonal in the canonical orbital energies.
+        Ground-state doubles and integral contractions add second-order terms,
+        plus third-order terms for ADC(3). ADC(2)-x retains ADC(2)'s singles
+        intermediate. In the physical ionization matrix, the singles block is
+        -M_ij[kshift] for IP and M_ab[kshift] for EA; orbital-energy signs are
+        retained in this intermediate.
 
-    Returns:
-        None: Initialize each selected doubles row exactly once.
-    """
-    contract = ctx.contract_batch
-    ka = np.full_like(kb, ctx.kshift)
-    ki = ctx.kconserv[kb, ka, kd]
-    direct = gather(ctx, 'ovvv', (ki, kd, ka))
-    exchange = gather(ctx, 'ovvv', (ki, kb, ka)).swapaxes(2, 4)
-    sigma1 += contract(
-        'tidab,tibd->a', (2 * direct - exchange).conj(), r2[ki, kb])
-    e_occ, e_vir = ctx.data['eo'], ctx.data['ev']
-    energy_gap = (e_vir[kb, None, :, None] + e_vir[kd, None, None, :]
-            - e_occ[ki, :, None, None])
-    sigma2[ki, kb] = energy_gap * r2[ki, kb] + contract(
-        'tidab,a->tibd', direct, r1)
+        Args:
+            eris (_ChemistsERIs, optional): Active MO integral container. With
+                None, call ao2mo(). Reference t1/t2 must already be available.
 
+            kshift (int): Accepted for the common solver interface. Charged
+                intermediates contain all momenta, independent of this value.
 
-def _ip_doubles(ctx, kj, kk, kh, r2, sigma2):
-    """First-order doubles interaction shared by IP-ADC(2)-x and IP-ADC(3).
+        Returns:
+            ndarray: Shape (nkpts, nocc, nocc) for IP or (nkpts, nvir, nvir)
+            for EA, including the requested perturbative corrections. This is
+            the singles intermediate, rather than the complete
+            singles-plus-doubles excitation matrix.
 
-    Args:
-        ctx (MomentumContractions): Integrals, energies and mesh maps.
-        kj, kk, kh (ndarray): Equal-length vectors of free mesh indices.
-        r2 (ndarray): Trial doubles of shape (nkpts, nkpts, nvir, nocc, nocc).
-        sigma2 (ndarray): Writable doubles with the same axes as r2.
+        Examples:
+            >>> import numpy as np
+            >>> from pyscf.pbc import gto, scf
+            >>> from pyscf.pbc.adc import kadc_rhf
+            >>> from pyscf.pbc.adc.kadc_rhf import KRADCIP
+            >>> cell = gto.M(
+            ...     atom='He 0 0 0',
+            ...     a=np.eye(3) * 3,
+            ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
+            ...     verbose=0)
+            >>> kmf = scf.KRHF(
+            ...     cell, cell.make_kpts([1, 1, 2]),
+            ...     exxdiv=None).density_fit().run()
+            >>> mykradcip = kadc_rhf.KRADCIP(kmf).run(0)
+            >>> with mykradcip.ao2mo() as eris:
+            ...     intermediate = mykradcip.get_imds(eris)
+            >>> intermediate.shape
+            (2, 1, 1)
+        """
+        self.method = check_implemented(self.method)
+        if eris is None:
+            eris = self.ao2mo()
+        # Accumulate charged singles corrections in the orbital-energy block.
+        singles_ham = self._get_adc0_ham()
+        self._get_adc2_ham(eris, singles_ham)
+        if self.method == 'adc(3)':
+            self._get_adc3_ham(eris, singles_ham)
+        return singles_ham
 
-    Returns:
-        None: Sum repeated rows over the internal momentum.
-    """
-    contract, conserve = ctx.contract_batch, ctx.kconserv
-    ka = conserve[kk, ctx.kshift, kj]
-    ki = conserve[kj, kh, kk]
-    block = -0.5 * contract(
-        'tkijh,tahi->tajk', gather(ctx, 'oooo', (kk, ki, kj)), r2[ka, kh])
-    block -= 0.5 * contract(
-        'tkhji,taih->tajk', gather(ctx, 'oooo', (kk, kh, kj)), r2[ka, ki])
-    # The two equivalent internal-hole sums have identical dummy indices.
-    kb = conserve[ka, kk, kh]
-    block += contract(
-        'tkhba,tbjh->tajk', gather(ctx, 'oovv', (kk, kh, kb)), r2[kb, kj])
-    kb = conserve[ka, kj, kh]
-    block += contract(
-        'tjhba,tbhk->tajk', gather(ctx, 'oovv', (kj, kh, kb)), r2[kb, kh])
-    ovvo = gather(ctx, 'ovvo', (kj, ka, kb))
-    block += contract('tjabh,tbkh->tajk', ovvo, r2[kb, kk])
-    block -= 2 * contract('tjabh,tbhk->tajk', ovvo, r2[kb, kh])
-    np.add.at(sigma2, (ka, kj), block)
+    def _charged_action(self, kshift, blocks, eris):
+        """Bind the singles matrix, integrals and finite-size correction.
 
+        Each sector supplies the tensor contractions and streaming action.
+        Select the streaming implementation if the smallest batch exceeds
+        the memory budget.
+        """
+        self.method = check_implemented(self.method)
+        if eris is None:
+            eris = self.ao2mo()
+        if blocks is None:
+            blocks = self.get_imds(eris=eris)
+        madelung = None
+        if self.method != 'adc(2)' and self.exxdiv is not None:
+            madelung = tools.madelung(self.cell, self.kpts)
+        action = make_action(self, eris, kshift, blocks[kshift], madelung)
+        if action is None:
+            return self._stream_action(kshift, blocks, eris, madelung)
+        return action
 
-def _ea_doubles(ctx, kx, ky, kj, r2, sigma2):
-    """Particle ladder and particle-hole terms of the EA doubles action.
+    def gen_matvec(self, kshift, imds=None, eris=None):
+        r"""Prepare a sector action and Davidson diagonal from shared
+        integrals.
 
-    Args:
-        ctx (MomentumContractions): Integrals, energies and mesh maps.
-        kx, ky, kj (ndarray): Equal-length vectors of free mesh indices.
-        r2 (ndarray): Trial doubles of shape (nkpts, nkpts, nocc, nvir, nvir).
-        sigma2 (ndarray): Writable doubles with the same axes as r2.
+        Args:
+            kshift (int): Momentum sector.
+            imds (ndarray, optional): Singles intermediate; None builds it for
+                kshift. Charged intermediates contain all one-particle momenta.
+            eris (_ChemistsERIs, optional): Open active integral owner. None
+                transforms once, then reuses it for the action and diagonal.
 
-    Returns:
-        None: Sum repeated rows over the internal momentum.
-    """
-    contract, conserve = ctx.contract_batch, ctx.kconserv
-    ki = conserve[ky, ctx.kshift, kx]
-    kw = conserve[kx, kj, ky]
-    ladder = gather(ctx, 'vvvv', (kx, ky, kw))
-    block = contract('txywz,tiwz->tixy', ladder.conj(), r2[ki, kw])
-    kz = conserve[ky, ki, kj]
-    ovvo = gather(ctx, 'ovvo', (ki, ky, kz))
-    block -= contract('tiyzj,tjzx->tixy', ovvo, r2[kj, kz])
-    block += 2 * contract('tiyzj,tjxz->tixy', ovvo, r2[kj, kx])
-    block -= contract(
-        'tijzy,tjxz->tixy', gather(ctx, 'oovv', (ki, kj, kz)), r2[kj, kx])
-    kz = conserve[kj, ki, kx]
-    block -= contract(
-        'tijzx,tjzy->tixy', gather(ctx, 'oovv', (ki, kj, kz)), r2[kj, kz])
-    np.add.at(sigma2, (ki, kx), block)
+        Returns:
+            tuple[callable, ndarray]: Matrix action sigma(r) and flat diagonal,
+            each using the same singles intermediate and active orbital layout.
+            Keep any supplied integral owner open while using the action.
 
+        Examples:
+            After preparing the ground state, use the same integrals to
+            form the action and its diagonal::
 
-def _ip_third(ctx, kj, kk, kb, r1, r2, sigma1, sigma2):
-    """Second-order singles-doubles couplings for IP-ADC(3).
+                action, diagonal = solver.gen_matvec(0, eris=eris)
+                sigma = action(trial_vector)
+        """
+        if eris is None:
+            eris = self.ao2mo()
+        if imds is None:
+            imds = self.get_imds(eris=eris, kshift=kshift)
+        return (self.matvec(kshift, imds, eris),
+                self.get_diag(kshift, imds, eris))
 
-    Args:
-        ctx (MomentumContractions): Integrals, energies and mesh maps.
-        kj, kk, kb (ndarray): Equal-length vectors of free mesh indices.
-        r1 (ndarray): Trial singles of length nocc.
-        r2 (ndarray): Trial doubles of shape (nkpts, nkpts, nvir, nocc, nocc).
-        sigma1 (ndarray): Writable singles, accumulated in place.
-        sigma2 (ndarray): Writable doubles with the same axes as r2.
+    def get_trans_moments(self, kshift):
+        r"""Assemble the charged transition matrix for every active MO.
 
-    Returns:
-        None: Add both directions of the dressed coupling.
-    """
-    contract, conserve = ctx.contract_batch, ctx.kconserv
-    ka = conserve[kj, ctx.kshift, kk]
-    kd = conserve[kj, kb, kk]
-    ki = conserve[kd, ka, kb]
-    direct = gather(ctx, 't2_1', (kj, kk, kb))
-    exchange = gather(ctx, 't2_1', (kk, kj, kb)).swapaxes(1, 2)
-    r2_diff = r2[ka, kj] - r2[ka, kk].swapaxes(2, 3)
-    pair = contract('tjkbd,tajk->tabd', direct, r2[ka, kj])
-    antisym = 0.25 * contract('tjkbd,tajk->tabd', direct - exchange, r2_diff)
-    ovvv = gather(ctx, 'ovvv', (ki, kd, ka))
-    sigma1 += contract('tabd,tidab->i', pair + antisym, ovvv)
-    sigma1 -= contract(
-        'tabd,tibad->i', antisym, gather(ctx, 'ovvv', (ki, kb, ka)))
-    virtual = contract('i,tidab->tdba', r1, ovvv.conj())
-    block = contract('tdba,tjkbd->tajk', virtual, direct.conj())
+        Each row is the effective creation/annihilation-operator vector for
+        one MO at kshift. It maps normalized ADC eigenvectors to spectroscopic
+        amplitudes as :math:`X=T U`; this T does not yet contain a root axis.
 
-    # The two occupied contractions coincide after interchanging j and k.
-    kh = conserve[ka, kj, kb]
-    ki = conserve[kk, kh, kb]
-    t2_block = gather(ctx, 't2_1', (kj, kh, ka))
-    t2_diff = t2_block - gather(ctx, 't2_1', (kh, kj, ka)).swapaxes(1, 2)
-    mixed = contract(
-        'thjba,tajk->tbhk', gather(ctx, 't2_1', (kh, kj, kb)), r2[ka, kj])
-    mixed += contract('tjhab,tajk->tbhk', t2_diff, r2_diff)
-    forward = contract('tjhab,tajk->tbhk', t2_diff, r2[ka, kj])
-    forward += contract('tjhab,tajk->tbhk', t2_block, r2_diff)
-    reverse = contract(
-        'tjhba,takj->tbhk', gather(ctx, 't2_1', (kj, kh, kb)), r2[ka, kk])
-    sigma1 += contract(
-        'tbhk,thbik->i', mixed + forward, gather(ctx, 'ovoo', (kh, kb, ki)))
-    sigma1 -= contract(
-        'tbhk,tibhk->i', mixed + reverse, gather(ctx, 'ovoo', (ki, kb, kh)))
+        Args:
+            kshift (int): Charged momentum sector and orbital k point.
 
-    # Reverse coupling. Here the third free momentum is an occupied line.
-    kh = kb
-    kb = conserve[kj, ka, kh]
-    ki = conserve[kk, kh, kb]
-    left = contract(
-        'i,thbik->tkbh', r1, gather(ctx, 'ovoo', (kh, kb, ki)).conj())
-    right = contract(
-        'i,tibhk->tkbh', r1, gather(ctx, 'ovoo', (ki, kb, kh)).conj())
-    t2_block = gather(ctx, 't2_1', (kh, kj, kb))
-    block += contract('tkbh,thjba->tajk', left - right, t2_block.conj())
-    t2_diff = (gather(ctx, 't2_1', (kj, kh, ka))
-            - gather(ctx, 't2_1', (kh, kj, ka)).swapaxes(1, 2))
-    block += contract('tkbh,tjhab->tajk', left, t2_diff.conj())
-    kb = conserve[kk, ka, kh]
-    ki = conserve[kj, kh, kb]
-    right = contract(
-        'i,tibhj->tjbh', r1, gather(ctx, 'ovoo', (ki, kb, kh)).conj())
-    t2_block = gather(ctx, 't2_1', (kk, kh, kb))
-    block -= contract('tjbh,tkhba->tajk', right, t2_block.conj())
-    np.add.at(sigma2, (ka, kj), block)
+        Returns:
+            ndarray: Complex matrix of shape (nmo, vector_size()). MO rows use
+            padded active occupied-then-virtual ordering. Perturbative terms
+            follow method and approx_trans_moments.
 
+        Examples:
+            >>> import numpy as np
+            >>> from pyscf.pbc import gto, scf
+            >>> from pyscf.pbc.adc import kadc_rhf
+            >>> from pyscf.pbc.adc.kadc_rhf import KRADCIP
+            >>> cell = gto.M(
+            ...     atom='He 0 0 0',
+            ...     a=np.eye(3) * 3,
+            ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
+            ...     verbose=0)
+            >>> kmf = scf.KRHF(
+            ...     cell, cell.make_kpts([1, 1, 2]),
+            ...     exxdiv=None).density_fit().run()
+            >>> mykradcip = kadc_rhf.KRADCIP(kmf).run(0)
+            >>> mykradcip.get_trans_moments(0).shape
+            (2, 5)
+        """
+        nmo = self.nmo
+        # Fill rows directly to avoid duplicating a full transition matrix.
+        moments = np.empty((nmo, self.vector_size()), dtype=complex)
+        for orb in range(nmo):
+            moments[orb] = self.get_trans_moments_orbital(orb, kshift)
+        return moments
 
-def _ea_third(ctx, kx, ky, kh, r1, r2, sigma1, sigma2):
-    """Second-order singles-doubles couplings for EA-ADC(3).
+    def _transition_vector(self, kshift, singles, doubles):
+        """Apply the charged spin metric to a bare transition row.
 
-    Args:
-        ctx (MomentumContractions): Integrals, energies and mesh maps.
-        kx, ky, kh (ndarray): Equal-length vectors of free mesh indices.
-        r1 (ndarray): Trial singles of length nvir.
-        r2 (ndarray): Trial doubles of shape (nkpts, nkpts, nocc, nvir, nvir).
-        sigma1 (ndarray): Writable singles, accumulated in place.
-        sigma2 (ndarray): Writable doubles with the same axes as r2.
+        Read both exchange partners from the unmodified doubles tensor.
+        Overwriting one partner before reading the other makes the result
+        depend on the traversal order of the mesh.
+        """
+        row = np.empty(self.vector_size(), dtype=doubles.dtype)
+        row[:self.n_singles] = singles
+        output = row[self.n_singles:].reshape(self.doubles_shape)
+        partners = self.khelper.kconserv[kshift]
+        for first, second in np.ndindex(doubles.shape[:2]):
+            partner = partners[second, first]
+            output[first, second] = (
+                2 * doubles[first, second]
+                - doubles[first, partner].swapaxes(1, 2))
+        return row
 
-    Returns:
-        None: Add both directions of the dressed coupling.
-    """
-    contract, conserve = ctx.contract_batch, ctx.kconserv
-    ki = conserve[ky, ctx.kshift, kx]
-    km = conserve[kx, kh, ky]
-    ka = conserve[km, ki, kh]
-    direct = gather(ctx, 't2_1', (kh, km, kx))
-    exchange = gather(ctx, 't2_1', (km, kh, kx)).swapaxes(1, 2)
-    r2_diff = r2[ki, kx] - r2[ki, ky].swapaxes(2, 3)
-    pair = contract('thmxy,tixy->tihm', direct, r2[ki, kx])
-    antisym = 0.25 * contract('thmxy,tixy->tihm', direct - exchange, r2_diff)
-    ovoo = gather(ctx, 'ovoo', (kh, ka, km))
-    sigma1 += contract('tihm,thami->a', pair + antisym, ovoo)
-    sigma1 -= contract(
-        'tihm,tmahi->a', antisym, gather(ctx, 'ovoo', (km, ka, kh)))
-    occupied = contract('a,thami->thmi', r1, ovoo.conj())
-    block = contract('thmi,thmxy->tixy', occupied, direct.conj())
+    def _metric_overlap(self, kshift, left, right):
+        """Contract the charged metric without a dense exchange matrix.
 
-    # Group contributions with the same virtual pair after relabeling x,y.
-    kd = conserve[ki, ky, kh]
-    ka = conserve[kx, kd, kh]
-    t2_block = gather(ctx, 't2_1', (ki, kh, ky))
-    swapped = gather(ctx, 't2_1', (kh, ki, ky))
-    t2_diff = t2_block - swapped.swapaxes(1, 2)
-    mixed = contract('tihyd,tixy->thxd', t2_diff, r2_diff)
-    mixed += contract(
-        'thidy,tixy->thxd', gather(ctx, 't2_1', (kh, ki, kd)), r2[ki, kx])
-    forward = contract('tihyd,tixy->thxd', t2_diff, r2[ki, kx])
-    forward += contract('tihyd,tixy->thxd', t2_block, r2_diff)
-    reverse = contract(
-        'tihdy,tiyx->thxd', gather(ctx, 't2_1', (ki, kh, kd)), r2[ki, ky])
-    reverse += contract('thiyd,tiyx->thxd', swapped, r2[ki, ky])
-    ovvv = gather(ctx, 'ovvv', (kh, kd, kx))
-    exchange = gather(ctx, 'ovvv', (kh, ka, kx))
-    sigma1 += contract('thxd,thdxa->a', mixed + forward, ovvv)
-    sigma1 -= contract('thxd,thaxd->a', mixed + 0.5 * reverse, exchange)
+        IP stores (ka, kj, a, j, k) and EA stores (ki, ka, i, a, b).
+        In both layouts the second mesh index and final two orbital
+        indices identify the pair to exchange. The sector fixes its
+        partner momentum, so only one orbital block is needed at a time.
+        """
+        split = self.n_singles
+        overlap = np.vdot(left[:split], right[:split])
+        bra = left[split:].reshape(self.doubles_shape)
+        ket = right[split:].reshape(self.doubles_shape)
+        partners = self.khelper.kconserv[kshift]
+        for first, second in np.ndindex(bra.shape[:2]):
+            partner = partners[second, first]
+            block = bra[first, second]
+            exchanged = ket[first, partner].swapaxes(1, 2)
+            overlap += 2 * np.vdot(block, ket[first, second])
+            overlap -= np.vdot(block, exchanged)
+        return overlap
 
-    # Conjugate ground tensors only. The action is linear in r1.
-    left = contract('thdxa,a->thxd', ovvv.conj(), r1)
-    right = contract('thaxd,a->thxd', exchange.conj(), r1)
-    t2_block = gather(ctx, 't2_1', (kh, ki, kd))
-    block += contract('thxd,thidy->tixy', left - right, t2_block.conj())
-    t2_diff = (gather(ctx, 't2_1', (ki, kh, ky))
-            - gather(ctx, 't2_1', (ki, kh, kd)).swapaxes(3, 4))
-    block += contract('thxd,tihyd->tixy', left, t2_diff.conj())
-    kd = conserve[kh, ctx.kshift, ky]
-    ka = conserve[ky, kd, kh]
-    other = gather(ctx, 'ovvv', (kh, ka, ky))
-    right = contract('thayd,a->thyd', other.conj(), r1)
-    t2_block = gather(ctx, 't2_1', (kh, ki, kx))
-    block -= contract('thyd,thixd->tixy', right, t2_block.conj())
-    np.add.at(sigma2, (ki, kx), block)
+    def renormalize_eigenvectors(self, kshift, U, nroots=None):
+        r"""Normalize charged eigenvectors in the spin-adapted ADC metric.
+
+        The metric is :math:`U_1^\dagger U_1+2U_2^\dagger U_2
+        -U_2^\dagger P U_2`, where P exchanges the two
+        holes (IP) or particles (EA), including their k indices.
+
+        Args:
+            kshift (int): Momentum sector fixing the exchange partner.
+            U (ndarray): Writable floating or complex eigenvectors of shape
+                (vector_size(), nroots). Columns must have nonzero metric norm.
+                This routine scales U in place.
+            nroots (int): Number of roots; must match the column count.
+
+        Returns:
+            ndarray: Normalized columns reshaped to (vector_size(), nroots).
+            The result shares the mutated input data.
+
+        Examples:
+            >>> import numpy as np
+            >>> from pyscf.pbc import gto, scf
+            >>> from pyscf.pbc.adc import kadc_rhf
+            >>> from pyscf.pbc.adc.kadc_rhf import KRADCIP
+            >>> cell = gto.M(
+            ...     atom='He 0 0 0',
+            ...     a=np.eye(3) * 3,
+            ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
+            ...     verbose=0)
+            >>> kmf = scf.KRHF(
+            ...     cell, cell.make_kpts([1, 1, 2]),
+            ...     exxdiv=None).density_fit().run()
+            >>> mykradcip = kadc_rhf.KRADCIP(kmf).run(0)
+            >>> vectors = np.zeros((mykradcip.vector_size(), 1), dtype=complex)
+            >>> vectors[0, 0] = 2
+            >>> normalized = mykradcip.renormalize_eigenvectors(0, vectors, 1)
+            >>> float(abs(normalized[0, 0]))
+            1.0
+        """
+        return self._normalize_columns(kshift, U, nroots)
+
+    def _resolve_degeneracy(self, kshift, energies, vectors, amplitudes):
+        """Choose metric-orthonormal roots ordered by decreasing strength.
+
+        Davidson can return nonorthogonal right eigenvectors inside a
+        degenerate eigenspace. Diagonalize the transition overlap in the
+        small root space using the charged metric as its Gram matrix.
+        This fixes a reproducible strength convention within a complete
+        multiplet. Rotate both the states and their transition amplitudes.
+        """
+        if energies is None:
+            return
+        energies = np.asarray(energies)
+        if energies.shape != (vectors.shape[1],):
+            raise ValueError('Expected one energy per root.')
+        # Only rotate numerical degeneracies, never use the much looser
+        # Davidson convergence threshold to merge nearby physical poles.
+        start = 0
+        while start < len(energies):
+            stop = start + 1
+            while (stop < len(energies) and
+                   abs(energies[stop] - energies[start]) <= 1e-10):
+                stop += 1
+            if stop - start > 1:
+                roots = vectors[:, start:stop]
+                poles = amplitudes[:, start:stop]
+                gram = np.array([
+                    [self._metric_overlap(kshift, u, v) for v in roots.T]
+                    for u in roots.T])
+                _, rotation = eigh(poles.conj().T @ poles, gram)
+                rotation = rotation[:, ::-1]
+                roots[:] = roots @ rotation
+                poles[:] = poles @ rotation
+            start = stop
+
+    def _root_properties(self, kshift, U, nroots, energies):
+        """Project normalized charged roots onto transition orbitals.
+
+        Args:
+            kshift (int): Momentum of the removed or attached electron.
+            U (ndarray): Writable root columns, normalized here in place.
+            nroots (int): Number of columns in U.
+            energies: Optional pole energies in Hartree. Equal-energy
+                columns are resolved in the charged metric when supplied.
+
+        Returns:
+            tuple: Spin-summed pole strengths P of shape (nroots,) and
+            spectroscopic amplitudes X of shape (nmo, nroots). The factor
+            of two counts equivalent spin channels of the restricted
+            reference.
+
+        References:
+            Banerjee and Sokolov (2022), doi:10.1021/acs.jctc.2c00565,
+            Eqs. (4)-(8). U holds the columns called Y in the paper.
+        """
+        T = self.get_trans_moments(kshift)
+        X = T @ self.renormalize_eigenvectors(kshift, U, nroots)
+        self._resolve_degeneracy(kshift, energies, U, X)
+        return 2.0 * einsum('pi,pi->i', X.conj(), X).real, X
+
+    def _shared_imds(self, eris):
+        """Build the singles intermediate shared by all charged k sectors.
+
+        Args:
+            eris: MO integrals for the active restricted reference.
+
+        Returns:
+            ndarray: All 1h-1h (IP) or 1p-1p (EA) blocks indexed by external
+            momentum. Each sector selects its own block before iteration.
+        """
+        return self.get_imds(eris)
+
+    def _transition_shape(self, nroots):
+        """Return the orbital-by-root shape of the charged amplitudes."""
+        return (self.nmo, nroots)
+
+    def _prepare_root_vectors(self, kshift, roots):
+        """Expose writable columns so saved roots match their pole strengths.
+
+        Without properties, keep the original Davidson vectors. With
+        properties, preserve the normalized basis chosen for degenerate
+        roots in both the stored vectors and spectroscopic amplitudes.
+        """
+        return roots.T if self.compute_properties else None

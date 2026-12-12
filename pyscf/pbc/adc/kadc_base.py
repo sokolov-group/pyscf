@@ -18,10 +18,14 @@
 
 r"""Restricted ADC reference, amplitude and shared excitation-driver routines.
 
-KRADCBase supplies reference data; KRADCIP, KRADCEA and KRADCEE solve
-their respective excitation sectors. Ground-state correlation energies are in
-Hartree per primitive cell; excitation roots are in Hartree and ordered
-by the selected kptlist. Active coefficients and amplitudes use KMP2
+KADCBase in kadc_driver owns the spin-independent workflow. KRADCBase
+binds the restricted reference. The IP and EA drivers inherit their
+charged conventions from _KRADCCharged. KRADCEE defines its own neutral
+action and properties.
+
+Ground-state correlation energies are in Hartree per primitive cell.
+Excitation roots are in Hartree and follow the selected kptlist.
+Active coefficients and amplitudes use KMP2
 padding to accommodate unequal orbital counts across the k mesh.
 
 Each numerical example includes imports and builds its own two-k-point
@@ -33,18 +37,16 @@ import copy
 
 import numpy as np
 
-from pyscf import __config__, lib
-from pyscf.data.nist import HARTREE2EV
+from pyscf import lib
 from pyscf.lib import logger
 from pyscf.lib.parameters import LOOSE_ZERO_TOL
 from pyscf.pbc import df, gto, scf
 from pyscf.pbc.adc import (
-    kadc_amplitudes, kadc_ao2mo, kadc_rdm, kadc_solver,
+    kadc_amplitudes, kadc_ao2mo, kadc_rdm,
 )
+from pyscf.pbc.adc.kadc_driver import KADCBase
 from pyscf.pbc.adc.kadc_rdm import make_ref_rdm1
-from pyscf.pbc.adc.lib import (
-    check_implemented, einsum, log_table, validate,
-)
+from pyscf.pbc.adc.lib import log_table, validate
 from pyscf.pbc.lib import kpts_helper
 from pyscf.pbc.mp.kmp2 import (
     _add_padding,
@@ -157,7 +159,7 @@ def orbital_number_lists(myadc):
             np.array(nvir_ar), np.array(nvir_fr), np.array(nremoved))
 
 
-class KRADCBase(lib.StreamObject):
+class KRADCBase(KADCBase):
     r"""Common reference, amplitudes and solver settings for periodic
     restricted ADC.
 
@@ -223,10 +225,6 @@ class KRADCBase(lib.StreamObject):
             :class:`kadc_ao2mo.AO2MO`.
         vector_size: Return the flattened singles-plus-doubles excitation
             dimension.
-        get_imds: Build the charged-sector singles effective-Hamiltonian
-            intermediate.
-        gen_matvec: Prepare a sector action and Davidson diagonal from shared
-            integrals.
         get_properties: Compute strengths and transition amplitudes for one
             sector.
         dump_flags_gs: Log reference settings using the common periodic ADC
@@ -234,8 +232,6 @@ class KRADCBase(lib.StreamObject):
         amplitudes: Populate self.t1, self.t2 and the ladder intermediate.
         correlation_energy: Contract doubles with integrals and store the
             correlation energy.
-        get_trans_moments: Assemble the charged transition matrix for every
-            active MO.
         ground_state_energy: Compute and store reference amplitudes and
             correlation energy.
         ip_adc: Solve IP-ADC using previously computed reference amplitudes.
@@ -284,33 +280,20 @@ class KRADCBase(lib.StreamObject):
         (True, True)
     """
 
-    _keys = {
-        'cell', 'kpts', 'khelper', 'exxdiv', 'method', 'frozen',
-        'mo_coeff', 'mo_occ', 'mo_energy', 'scf_energy', 'e_corr', 't1', 't2',
-        'nroots', 'nworkers', 'momentum_chunk_size', 'checkpoint_dir',
-        'tensor_backend',
-        'max_space', 'max_cycle', 'conv_tol', 'tol_residual',
-        'incore_complete', 'compute_properties', 'approx_trans_moments',
+    _keys = KADCBase._keys | {
+        'khelper', 'exxdiv', 'frozen', 'mo_coeff', 'mo_occ', 'mo_energy',
+        'scf_energy', 't1', 't2', 'incore_complete', 'approx_trans_moments',
         'integral_backend', 'chunk_size', 'keep_exxdiv', 'with_df', 'naux',
         'if_heri_eris', 'eris', 'if_naf', 'thresh_naf', 'if_corr',
         'oscillator_strength_mode', 'density_gv', 'imds',
-        'E', 'T', 'U', 'X', 'P', 'converged',
     }
-
-    # Sector controls for calls that use the driver defaults.
-    nroots = 1
-    nworkers = None
-    tensor_backend = 'numpy'
-    momentum_chunk_size = None
-    checkpoint_dir = None
+    _sector_choices = 'KRADCIP, KRADCEA or KRADCEE'
     incore_complete = False
-    compute_properties = True
     approx_trans_moments = True
     keep_exxdiv = False
     if_heri_eris = False
     if_naf = False
     if_corr = True
-    _strength_label = None
     _neutral = False
 
     # Only common reference data survive a sector conversion.
@@ -436,13 +419,7 @@ class KRADCBase(lib.StreamObject):
 
     def _init_defaults(self):
         """Initialize solver controls and empty reference buffers."""
-        # Set the ADC approximation, Davidson controls and property flags.
-        self.method = 'adc(2)'
-        self.max_space = getattr(__config__, 'adc_kadc_RADC_max_space', 12)
-        self.max_cycle = getattr(__config__, 'adc_kadc_RADC_max_cycle', 50)
-        self.conv_tol = getattr(__config__, 'adc_kadc_RADC_conv_tol', 1e-7)
-        self.tol_residual = getattr(
-            __config__, 'adc_kadc_RADC_tol_res', 1e-4)
+        self._init_solver('adc_kadc_RADC_')
         self._nocc = self._nmo = self._nvir = None
         self.t1 = self.t2 = self.e_corr = None
         self._chunk_size = None
@@ -455,153 +432,29 @@ class KRADCBase(lib.StreamObject):
         self.integral_backend = 'auto'
         self.density_gv = np.zeros(3)
 
-    def kernel(self, nroots=None, guess=None, eris=None, kptlist=None):
-        r"""Compute the reference and solve :math:`M(k) U_n=E_n U_n`.
-
-        Args:
-            nroots (int, optional): Roots per selected momentum sector, capped
-                at vector_size(). None uses self.nroots. A nonpositive value
-                requests only the ground-state calculation.
-            guess (array_like, optional): Trial vectors with shape
-                (len(kptlist), nroots, vector_size()), in kptlist order.
-            eris (_ChemistsERIs, optional): Pretransformed integrals.
-            kptlist: Momentum-sector indices, defaulting to every k point.
-
-        Returns:
-            tuple: E, U, P, X for an excited-state run; these are also stored
-                on the driver. E/P have shape (nsectors, nroots), and U has
-                shape (nsectors, nroots, vector_size()). X has shape
-                (nsectors, nmo, nroots) for IP/EA, or
-                (nsectors, nroots, nkpts, nmo, nmo) for EE. E is in Hartree.
-                P contains spectral factors (IP/EA) or oscillator strengths
-                (EE). With properties disabled, P and X are zero arrays.
-                A reference-only run returns scalar e_corr in Hartree and
-                clears all excitation results.
-
-        Raises:
-            TypeError: nroots is not an integer.
-            ValueError: A momentum index or trial vector is invalid.
-            NotImplementedError: Positive roots require an excitation solver
-                and array-like trial vectors.
-
-        Notes:
-            Charged sectors share a singles intermediate across all k points.
-            EE builds one per momentum transfer and stores metric-normalized
-            eigenvectors. Read E, U, P and X from the solver after kernel().
-
-            With nworkers=None the standard IP, EA and EE drivers use the
-            PySCF thread count and CPU affinity as upper limits. Small jobs,
-            custom actions and jobs with limited memory or scratch run
-            serially. Each worker uses one native thread. Use nworkers=1
-            to disable sector multiprocessing.
-
-            Set checkpoint_dir to reuse converged sectors on a later run.
-            Each file contains roots and properties in NumPy format. Keep
-            enough free space for the eigenvectors. The reference is still
-            calculated and compared byte for byte before a restart.
-
-        Examples:
-            Create the two-k-point helium reference below; lattice vectors
-            are in Angstrom and energies are in Hartree:
-
-            >>> import numpy as np
-            >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCEE
-            >>> cell = gto.M(
-            ...     atom='He 0 0 0',
-            ...     a=np.eye(3) * 3,
-            ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
-            ...     verbose=0)
-            >>> kmf = scf.KRHF(
-            ...     cell, cell.make_kpts([1, 1, 2]),
-            ...     exxdiv=None).density_fit().run()
-            >>> mykradcee = KRADCEE(kmf)
-            >>> round(mykradcee.kernel(nroots=0), 8)
-            -0.00416766
-            >>> excitation_results = mykradcee.kernel(nroots=2, kptlist=[0])
-            >>> mykradcee.E.round(6).tolist()
-            [[1.756312, 2.102047]]
-        """
-        if nroots is None:
-            nroots = self.nroots
-        if not isinstance(nroots, (int, np.integer)):
-            raise TypeError('nroots must be an integer.')
-        if nroots > 0 and self._strength_label is None:
-            raise NotImplementedError('Choose KRADCIP, KRADCEA or KRADCEE for '
-                                      'excitation calculations.')
-        # Rebuild reference data shared by all requested momentum sectors.
+    def _reset_sector_cache(self):
+        """Clear the restricted momentum maps and transition densities."""
         self._ee_momentum.clear()
         self._transition_cache.clear()
-        start = logger.process_clock(), logger.perf_counter()
-        eris = self._compute_reference(eris)
-        logger.timer_debug1(self, 'ADC reference', *start)
-        if nroots < 1:
-            self._clear_excitations()
-            return self.e_corr
 
-        started = logger.process_clock(), logger.perf_counter()
-        log = logger.Logger(self.stdout, self.verbose)
-        self.dump_flags()
-        nroots = min(nroots, self.vector_size())
-        kptlist, guess = kadc_solver.validate_sectors(
-            self.nkpts, kptlist, guess)
-        evals, evecs, P, X, conv = self._solve_sectors(
-            eris, kptlist, nroots, guess)
+    def _sector_backend(self):
+        """Use the restricted orbital and amplitude layout in subprocesses."""
+        from pyscf.pbc.adc import kadc_parallel
+        return kadc_parallel
 
-        # Publish results only after all selected sectors have been solved.
-        self._kptlist = kptlist
-        self.E, self.U, self.P, self.converged = evals, evecs, P, conv
-        self._save_transitions(X)
-        nfalse = conv.size - np.count_nonzero(conv)
-        if nfalse:
-            log.warn('Davidson iterations for %d root(s) did not converge.',
-                     nfalse)
-        if self.verbose >= logger.INFO:
-            self._log_roots()
-        log.timer('ADC', *started)
-        return evals, evecs, P, X
+    def _result_dtype(self):
+        """Infer the root and transition dtype from first-order doubles."""
+        return np.result_type(self.t2[0])
 
-    def irreducible_sectors(self, space_group=False, time_reversal=True):
-        """Return representatives, full-to-reduced indices and IBZ weights.
-
-        Use kernel(kptlist=representatives) only when the reference and
-        active space respect the requested symmetries. Expand scalar energies
-        with E[indices]. Eigenvectors and transition properties may require
-        additional transformations.
-        """
-        from pyscf.pbc.lib.kpts import make_kpts
-        mesh = make_kpts(self.cell, self.kpts,
-                         space_group_symmetry=space_group,
-                         time_reversal_symmetry=time_reversal)
-        return mesh.ibz2bz, mesh.bz2ibz, mesh.weights_ibz
-
-    def _solve_sectors(self, eris, kptlist, nroots, guess):
-        """Solve the requested sectors in order, sharing any charged IMDS."""
-        return kadc_solver.solve_sectors(self, eris, kptlist, nroots, guess)
-
-    def _save_transitions(self, X):
-        """Keep the complete set of transition arrays in kptlist order."""
-        self.X = X
-
-    def _log_roots(self):
-        """Report the energies and optional strengths in requested order."""
-        data = {'Method': [], 'k': [], 'Root': [], 'Energy (Eh)': [],
-                'Energy (eV)': []}
-        if self.compute_properties:
-            data[self._strength_label] = []
-        data['Converged'] = []
-        for k, kshift in enumerate(self._kptlist):
-            for root in range(self.E.shape[1]):
-                data['Method'].append(self.method)
-                data['k'].append(kshift)
-                data['Root'].append(root)
-                data['Energy (Eh)'].append(f'{self.E[k, root]:.10f}')
-                data['Energy (eV)'].append(
-                    f'{self.E[k, root] * HARTREE2EV:.8f}')
-                if self.compute_properties:
-                    data[self._strength_label].append(f'{self.P[k, root]:.8f}')
-                data['Converged'].append(self.converged[k, root])
-        log_table(self, data, 'ADC calculation summary')
+    def _project_guess(self, vector, kshift):
+        """Remove frozen and padded orbitals from a restricted trial vector."""
+        split = self.n_singles
+        singles = vector[:split]
+        doubles = vector[split:].reshape(self.doubles_shape)
+        singles, doubles = self._mask_frozen(singles, doubles, kshift,
+                                             const=0.0)
+        vector[:split] = singles
+        vector[split:] = doubles.ravel()
 
     def _compute_reference(self, eris=None):
         r"""Validate settings, transform integrals, and populate reference
@@ -638,22 +491,6 @@ class KRADCBase(lib.StreamObject):
         if self.if_heri_eris:
             self.eris = eris
         return eris
-
-    def _clear_excitations(self):
-        r"""Clear saved excited-state data after a reference-only calculation.
-
-        Returns:
-            None: Set E, U, P, X, T, converged and _adc_es to None.
-            Ground-state
-            amplitudes, correlation energy and reference orbitals remain
-            available.
-            This avoids exposing roots from an earlier run after
-            kernel(nroots=0).
-        """
-        self.E = self.U = self.P = self.X = self.T = None
-        self.converged = None
-        self._adc_es = None
-        self._kptlist = None
 
     def _invalidate_orbitals(self):
         r"""Discard cached padding and any automatically estimated chunk size.
@@ -739,160 +576,19 @@ class KRADCBase(lib.StreamObject):
         """
         return self.n_singles + self.n_doubles
 
-    def get_imds(self, eris=None, kshift=0):
-        r"""Build the charged-sector singles effective-Hamiltonian
-        intermediate.
-
-        The zeroth-order matrix is diagonal in the canonical orbital energies.
-        Ground-state doubles and integral contractions add second-order terms,
-        plus third-order terms for ADC(3). ADC(2)-x retains ADC(2)'s singles
-        intermediate. In the physical ionization matrix, the singles block is
-        -M_ij[kshift] for IP and M_ab[kshift] for EA; orbital-energy signs are
-        retained in this intermediate.
-
-        Args:
-            eris (_ChemistsERIs, optional): Active MO integral container. With
-                None, call ao2mo(). Reference t1/t2 must already be available.
-
-            kshift (int): Accepted for the common solver interface. Charged
-                intermediates contain all momenta, independent of this value.
-
-        Returns:
-            ndarray: Shape (nkpts, nocc, nocc) for IP or (nkpts, nvir, nvir)
-            for EA, including the requested perturbative corrections. This is
-            the singles intermediate, rather than the complete
-            singles-plus-doubles excitation matrix.
-
-        Examples:
-            >>> import numpy as np
-            >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import kadc_rhf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCIP
-            >>> cell = gto.M(
-            ...     atom='He 0 0 0',
-            ...     a=np.eye(3) * 3,
-            ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
-            ...     verbose=0)
-            >>> kmf = scf.KRHF(
-            ...     cell, cell.make_kpts([1, 1, 2]),
-            ...     exxdiv=None).density_fit().run()
-            >>> mykradcip = kadc_rhf.KRADCIP(kmf).run(0)
-            >>> with mykradcip.ao2mo() as eris:
-            ...     intermediate = mykradcip.get_imds(eris)
-            >>> intermediate.shape
-            (2, 1, 1)
-        """
-        self.method = check_implemented(self.method)
-        if eris is None:
-            eris = self.ao2mo()
-        # Accumulate charged singles corrections in the orbital-energy block.
-        singles_ham = self._get_adc0_ham()
-        self._get_adc2_ham(eris, singles_ham)
-        if self.method == 'adc(3)':
-            self._get_adc3_ham(eris, singles_ham)
-        return singles_ham
-
-    def _init_guess(self, nroots=None, diag=None, ascending=True,
-                    type_=None, ini=None, kshift=None):
-        r"""Build sector unit guesses or validate supplied root vectors.
-
-        Args:
-            nroots (int): Number of guesses, from 1 to vector_size().
-            diag (ndarray, optional): Preconditioner of length vector_size().
-                With None, obtain it from get_diag(kshift).
-            ascending (bool): Choose the lowest diagonal entries first;
-                False chooses the highest. Ignored for supplied vectors.
-            type_ (str, optional): None selects unit guesses; 'read' selects
-                ini. Other values are unsupported.
-            ini (array_like, optional): Input of shape (nroots, vector_size()).
-                A copy is made and frozen/padded components are zeroed.
-            kshift (int, optional): Momentum sector, defaulting to zero.
-
-        Returns:
-            list[ndarray]: nroots vectors of length vector_size(). Invalid
-            input shapes and zero-norm guesses raise ValueError.
-
-        Examples:
-            >>> import numpy as np
-            >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCIP
-            >>> cell = gto.M(
-            ...     atom='He 0 0 0',
-            ...     a=np.eye(3) * 3,
-            ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
-            ...     verbose=0)
-            >>> kmf = scf.KRHF(
-            ...     cell, cell.make_kpts([1, 1, 2]),
-            ...     exxdiv=None).density_fit().run()
-            >>> mykradcip = KRADCIP(kmf)
-            >>> guesses = mykradcip._init_guess(2, diag=np.arange(5.0))
-            >>> [int(np.argmax(vector)) for vector in guesses]
-            [0, 1]
-        """
+    def _normalize_columns(self, kshift, vectors, nroots):
+        """Normalize writable root columns using the sector's spin metric."""
         if nroots is None:
             nroots = self.nroots
-        if type_ not in (None, 'read'):
-            raise NotImplementedError(f'Unknown initial-guess type: {type_!r}')
-        dim = self.vector_size()
-        if not 1 <= nroots <= dim:
-            raise ValueError('nroots must be between 1 and vector_size().')
-        # Project supplied trial vectors onto the active orbital space.
-        if type_ == 'read':
-            g = np.asarray(ini).T.copy()
-            if g.shape != (dim, nroots):
-                raise ValueError(
-                    f'Shape of guess each k point should be ({dim},{nroots})')
-            for root in range(nroots):
-                singles = g[:self.n_singles, root]
-                doubles = g[self.n_singles:, root].reshape(self.doubles_shape)
-                singles, doubles = self._mask_frozen(
-                    singles, doubles, 0 if kshift is None else kshift,
-                    const=0.0)
-                g[:, root] = np.hstack((singles, doubles.ravel()))
-        else:
-            # Seed Davidson with unit vectors at the selected diagonal entries.
-            if diag is None:
-                diag = self.get_diag(0 if kshift is None else kshift)
-            order = np.argsort(diag)
-            if not ascending:
-                order = order[::-1]
-            g = np.zeros((dim, nroots), dtype=diag.dtype)
-            g[order[:nroots], np.arange(nroots)] = 1
-        for root in range(nroots):
-            if np.linalg.norm(g[:, root]) < LOOSE_ZERO_TOL:
-                raise ValueError(f'Guess vector {root} has zero norm; '
-                                 'check frozen orbitals and the input.')
-        return [g[:, root] for root in range(nroots)]
-
-    def gen_matvec(self, kshift, imds=None, eris=None):
-        r"""Prepare a sector action and Davidson diagonal from shared
-        integrals.
-
-        Args:
-            kshift (int): Momentum sector.
-            imds (ndarray, optional): Singles intermediate; None builds it for
-                kshift. Charged intermediates contain all one-particle momenta.
-            eris (_ChemistsERIs, optional): Open active integral owner. None
-                transforms once, then reuses it for the action and diagonal.
-
-        Returns:
-            tuple[callable, ndarray]: Matrix action sigma(r) and flat diagonal,
-            each using the same singles intermediate and active orbital layout.
-            Keep any supplied integral owner open while using the action.
-
-        Examples:
-            After preparing the ground state, use the same integrals to
-            form the action and its diagonal::
-
-                action, diagonal = solver.gen_matvec(0, eris=eris)
-                sigma = action(trial_vector)
-        """
-        if eris is None:
-            eris = self.ao2mo()
-        if imds is None:
-            imds = self.get_imds(eris=eris, kshift=kshift)
-        return (self.matvec(kshift, imds, eris),
-                self.get_diag(kshift, imds, eris))
+        if vectors.shape != (self.vector_size(), nroots):
+            raise ValueError(
+                'Eigenvectors must have shape (vector_size, nroots).')
+        for column in vectors.T:
+            norm_sq = self._metric_overlap(kshift, column, column).real
+            if norm_sq <= LOOSE_ZERO_TOL:
+                raise ValueError('Cannot normalize a zero-norm ADC vector.')
+            column /= np.sqrt(norm_sq)
+        return vectors
 
     def get_properties(self, kshift, U, nroots=None, *, energies=None):
         r"""Compute strengths and transition amplitudes for one sector.
@@ -904,7 +600,8 @@ class KRADCBase(lib.StreamObject):
             nroots (int, optional): Number of roots. Defaults to self.nroots.
             energies (array_like, optional): EE excitation energies in Hartree,
                 one per column. May be omitted for the first n saved roots in
-                their original order. Charged strengths are energy independent.
+                their original order. For charged sectors, supply energies
+                to resolve degenerate poles consistently.
 
         Returns:
             tuple: Real strengths P of shape (nroots,) and amplitudes X. For
@@ -1041,72 +738,8 @@ class KRADCBase(lib.StreamObject):
         """
         return singles, doubles
 
-    def get_trans_moments(self, kshift):
-        r"""Assemble the charged transition matrix for every active MO.
-
-        Each row is the effective creation/annihilation-operator vector for
-        one MO at kshift. It maps normalized ADC eigenvectors to spectroscopic
-        amplitudes as :math:`X=T U`; this T does not yet contain a root axis.
-
-        Args:
-            kshift (int): Charged momentum sector and orbital k point.
-
-        Returns:
-            ndarray: Complex matrix of shape (nmo, vector_size()). MO rows use
-            padded active occupied-then-virtual ordering. Perturbative terms
-            follow method and approx_trans_moments.
-
-        Examples:
-            >>> import numpy as np
-            >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import kadc_rhf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCIP
-            >>> cell = gto.M(
-            ...     atom='He 0 0 0',
-            ...     a=np.eye(3) * 3,
-            ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
-            ...     verbose=0)
-            >>> kmf = scf.KRHF(
-            ...     cell, cell.make_kpts([1, 1, 2]),
-            ...     exxdiv=None).density_fit().run()
-            >>> mykradcip = kadc_rhf.KRADCIP(kmf).run(0)
-            >>> mykradcip.get_trans_moments(0).shape
-            (2, 5)
-        """
-        nmo = self.nmo
-        T = []
-        for orb in range(nmo):
-            T_a = self.get_trans_moments_orbital(orb, kshift)
-            T.append(T_a)
-
-        T = np.array(T)
-        return T
-
     _close_amp_scratch = kadc_amplitudes._close_amp_scratch
     _contract_ladder = kadc_amplitudes._contract_ladder
-
-    def __setattr__(self, name, value):
-        r"""Assign an attribute, rejecting the removed sector-string settings.
-
-        Args:
-            name (str): Attribute name.
-            value: New value.
-
-        Raises:
-            AttributeError: type_ or method_type is supplied. Construct
-                KRADCIP, KRADCEA or KRADCEE to select the sector; type(obj)
-                identifies it.
-        """
-        if name == 'tensor_backend':
-            from pyscf.pbc.adc.kadc_tensor import get_contract
-            get_contract(value)
-        if name == 'momentum_chunk_size' and value is not None:
-            if not isinstance(value, (int, np.integer)) or value < 1:
-                raise ValueError('momentum_chunk_size must be positive.')
-        if name in ('type_', 'method_type'):
-            raise AttributeError('Select a sector with KRADCIP, KRADCEA or '
-                                 'KRADCEE; inspect it with type(obj).')
-        super().__setattr__(name, value)
 
     def _pad_orbitals(self):
         r"""Construct or reuse active-space coefficients and energies with KMP2
@@ -1245,7 +878,7 @@ class KRADCBase(lib.StreamObject):
             >>> energies.round(6).tolist()
             [[0.371589]]
         """
-        from pyscf.pbc.adc.kadc_ip import KRADCIP
+        from pyscf.pbc.adc.kadc_rhf_ip import KRADCIP
         solver = KRADCIP(self)
         return (*solver.kernel(nroots, guess, eris, kptlist), solver)
 
@@ -1291,7 +924,7 @@ class KRADCBase(lib.StreamObject):
             >>> energies.round(6).tolist()
             [[1.558245]]
         """
-        from pyscf.pbc.adc.kadc_ea import KRADCEA
+        from pyscf.pbc.adc.kadc_rhf_ea import KRADCEA
         solver = KRADCEA(self)
         return (*solver.kernel(nroots, guess, eris, kptlist), solver)
 
@@ -1337,7 +970,7 @@ class KRADCBase(lib.StreamObject):
             >>> energies.round(6).tolist()
             [[1.756312]]
         """
-        from pyscf.pbc.adc.kadc_ee import KRADCEE
+        from pyscf.pbc.adc.kadc_rhf_ee import KRADCEE
         solver = KRADCEE(self)
         return (*solver.kernel(nroots, guess, eris, kptlist), solver)
 
@@ -1447,33 +1080,6 @@ class KRADCBase(lib.StreamObject):
             raise ValueError('chunk_size must be a positive integer or None.')
         self._chunk_size = value
         self._chunk_size_manual = value is not None
-
-    @property
-    def nkpts(self):
-        r"""Return the number of k points in the current reference mesh.
-
-        Returns:
-            int: len(kpts). This property reflects a changed mesh immediately;
-            cached orbital and momentum data still need invalidation after
-            changes.
-
-        Examples:
-            >>> import numpy as np
-            >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc.kadc_rhf import KRADCBase
-            >>> cell = gto.M(
-            ...     atom='He 0 0 0',
-            ...     a=np.eye(3) * 3,
-            ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
-            ...     verbose=0)
-            >>> kmf = scf.KRHF(
-            ...     cell, cell.make_kpts([1, 1, 2]),
-            ...     exxdiv=None).density_fit().run()
-            >>> mykradcbase = KRADCBase(kmf)
-            >>> mykradcbase.nkpts
-            2
-        """
-        return len(self.kpts)
 
     @property
     def nocc(self):
@@ -1712,72 +1318,3 @@ class KRADCBase(lib.StreamObject):
     get_nocc = get_nocc
 
     get_nmo = get_nmo
-
-
-class _KRADCCharged(KRADCBase):
-    """Shared kernel conventions for electron attachment and removal.
-
-    Both sectors project normalized roots onto one-electron transition
-    moments. IP exchanges two holes in the normalization metric and EA
-    exchanges two particles. Each concrete driver supplies its own
-    normalization, transition moments and Hamiltonian blocks.
-
-    The batched matrix actions live in kadc_charged. This class handles
-    the shared data layout and property evaluation around those actions.
-    """
-
-    _strength_label = 'Spec factor'
-
-    def _root_properties(self, kshift, U, nroots, energies):
-        """Project normalized charged roots onto transition orbitals.
-
-        Args:
-            kshift (int): Momentum of the removed or attached electron.
-            U (ndarray): Writable root columns, normalized here in place.
-            nroots (int): Number of columns in U.
-            energies: Accepted for compatibility with the neutral driver.
-                Charged pole strengths do not require excitation energies.
-
-        Returns:
-            tuple: Spin-summed pole strengths P of shape (nroots,) and
-            spectroscopic amplitudes X of shape (nmo, nroots). The factor
-            of two counts equivalent spin channels of the restricted
-            reference.
-
-        References:
-            Banerjee and Sokolov (2022), doi:10.1021/acs.jctc.2c00565,
-            Eqs. (4)-(8). U holds the columns called Y in the paper.
-        """
-        T = self.get_trans_moments(kshift)
-        X = T @ self.renormalize_eigenvectors(kshift, U, nroots)
-        return 2.0 * einsum('pi,pi->i', X.conj(), X).real, X
-
-    def _shared_imds(self, eris):
-        """Build the singles intermediate shared by all charged k sectors.
-
-        Args:
-            eris: MO integrals for the active restricted reference.
-
-        Returns:
-            ndarray: All 1h-1h (IP) or 1p-1p (EA) blocks indexed by external
-            momentum. Each sector selects its own block before iteration.
-        """
-        return self.get_imds(eris)
-
-    def _transition_shape(self, nroots):
-        """Return the orbital-by-root shape of the charged amplitudes."""
-        return (self.nmo, nroots)
-
-    def _prepare_root_vectors(self, kshift, roots):
-        """Copy root columns for in-place property normalization.
-
-        Args:
-            kshift (int): Sector index supplied by the common solver.
-            roots (ndarray): Davidson vectors with one root per row.
-
-        Returns:
-            ndarray or None: Independent columns for charged transition
-            moments, or None when properties are disabled.
-        """
-        # Charged properties normalize in place. Preserve the Davidson roots.
-        return roots.T.copy() if self.compute_properties else None

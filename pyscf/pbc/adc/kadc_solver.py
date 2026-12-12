@@ -90,7 +90,7 @@ def allocate_results(adc, nsectors, nroots):
         use (sector, root, k, orbital, orbital).
     """
     shape = nsectors, nroots
-    dtype = np.result_type(adc.t2[0])
+    dtype = adc._result_dtype()
     energies = np.empty(shape)
     roots = np.empty((*shape, adc.vector_size()), dtype=dtype)
     converged = np.empty(shape, dtype=bool)
@@ -121,12 +121,12 @@ def solve_one(adc, eris, shared, shift, nroots, guess):
     action, diag = adc.gen_matvec(shift, shared, eris)
     options = {} if guess is None else dict(type_='read', ini=guess)
     initial = adc._init_guess(nroots, diag, kshift=shift, **options)
-    start = log.timer_debug1('prepare sector %d' % shift, *start)
+    start = log.timer_debug1(f'prepare sector {shift}', *start)
     conv, values, vectors = solve_sector(
         action, diag, initial, tol=adc.conv_tol, tol_residual=adc.tol_residual,
         max_space=adc.max_space, max_cycle=adc.max_cycle,
         max_memory=adc.max_memory, verbose=log)
-    start = log.timer_debug1('Davidson sector %d' % shift, *start)
+    start = log.timer_debug1(f'Davidson sector {shift}', *start)
     del action, diag, initial
     row = tuple(x[0] for x in allocate_results(adc, 1, nroots))
     energies, roots, strengths, transitions, converged = row
@@ -136,7 +136,7 @@ def solve_one(adc, eris, shared, shift, nroots, guess):
     if adc.compute_properties:
         strengths[:], transitions[:] = adc.get_properties(
             shift, columns, nroots, energies=energies)
-        log.timer_debug1('properties sector %d' % shift, *start)
+        log.timer_debug1(f'properties sector {shift}', *start)
     return row
 
 
@@ -148,9 +148,10 @@ def _checkpoint_folder(adc, arrays, nroots):
         guesses and numerical options. Hashing by leading slice bounds the
         extra memory required for disk-backed data.
     """
-    from pyscf.pbc.adc.kadc_parallel import settings
+    settings = adc._sector_backend().settings
     cell = adc.cell
-    metadata = [1, type(adc).__name__, settings(adc), nroots, adc.frozen,
+    # Version 2 stores phase-covariant charged poles and their root basis.
+    metadata = [2, type(adc).__name__, settings(adc), nroots, adc.frozen,
                 cell.dimension, cell.cart, cell.precision]
     header = json.dumps(
         metadata, sort_keys=True, default=lambda x: x.tolist())
@@ -239,18 +240,27 @@ def solve_sectors(adc, eris, kptlist, nroots, guess):
         sectors bypass both Hamiltonian preparation and diagonalization.
         Only pending sectors enter the worker-count estimate.
     """
-    from pyscf.pbc.adc import kadc_parallel
+    backend = adc._sector_backend()
+    if backend is None and (adc.checkpoint_dir is not None or
+                            adc.nworkers not in (None, 1)):
+        raise NotImplementedError(
+            'This reference needs a sector backend for checkpoints or '
+            'multiple workers.')
     results = allocate_results(adc, len(kptlist), nroots)
-    arrays = kadc_parallel.reference_arrays(adc, eris, guess)
+    arrays = None
+    if backend is not None:
+        arrays = backend.reference_arrays(adc, eris, guess)
     jobs = _pending(adc, arrays, kptlist, nroots, results)
     if not jobs:
         return results
     shared = adc._shared_imds(eris)
-    arrays = kadc_parallel.worker_arrays(adc, arrays, shared)
-    workers = kadc_parallel.worker_count(adc, jobs, nroots, guess, arrays)
+    workers = 1
+    if backend is not None:
+        arrays = backend.worker_arrays(adc, arrays, shared)
+        workers = backend.worker_count(adc, jobs, nroots, guess, arrays)
     logger.info(adc, 'ADC sector workers = %d', workers)
     if workers > 1:
-        kadc_parallel.solve(adc, arrays, jobs, nroots, workers, results)
+        backend.solve(adc, arrays, jobs, nroots, workers, results)
     else:
         for i, shift, path in jobs:
             initial = None if guess is None else guess[i]

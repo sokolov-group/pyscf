@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 
-"""Contraction backends for batched periodic ADC kernels.
+"""Contraction backends and two-block vector views for periodic ADC.
 
 The scheduler and HDF5 readers own host arrays. A backend receives explicit
 einsum labels and arrays and returns a host array in the requested order.
@@ -51,3 +51,34 @@ def get_contract(name):
         from opt_einsum import contract
         return contract
     raise ValueError("tensor_backend must be 'numpy' or 'opt_einsum'.")
+
+
+def start_sigma(singles, trial, singles_shape, doubles_shape, dtype,
+                *, zero_doubles=False):
+    """Apply the singles block and expose views of a two-block response.
+
+    Args:
+        singles (ndarray): Square singles block at one external momentum
+            or transfer. Its row count determines the packing boundary.
+        trial (ndarray): Flat Davidson trial vector in C order.
+        singles_shape, doubles_shape (tuple): Sector-specific tensor axes.
+        dtype: Output dtype, including any required complex promotion.
+        zero_doubles (bool): Clear the doubles output before accumulation.
+            Leave False only when the caller overwrites every doubles row.
+
+    Returns:
+        tuple: Flat sigma, trial singles and doubles, then sigma singles
+        and doubles. The last two arrays share storage with sigma. Treat
+        the trial views as read-only. The caller adds sector-specific
+        couplings and applies any overall sign.
+    """
+    split = singles.shape[0]
+    sigma = np.empty(trial.size, dtype=dtype)
+    r1 = trial[:split].reshape(singles_shape)
+    r2 = trial[split:].reshape(doubles_shape)
+    sigma1 = sigma[:split].reshape(singles_shape)
+    sigma2 = sigma[split:].reshape(doubles_shape)
+    np.matmul(singles, trial[:split], out=sigma[:split])
+    if zero_doubles:
+        sigma2.fill(0)
+    return sigma, r1, r2, sigma1, sigma2
