@@ -209,296 +209,308 @@ class KRADCIP(_KRADCCharged):
             supplied separately by _get_adc0_ham() and _get_adc2_ham(). The
             physical singles block is minus this intermediate.
         """
+        M_ij = np.zeros_like(self._get_adc0_ham()) if M is None else M
+        for ki in range(self.nkpts):
+            self._add_second_order_amplitudes(M_ij[ki], eris, ki)
+            self._add_mixed_pairs(M_ij[ki], eris, ki)
+            self._add_density_terms(M_ij[ki], eris, ki)
+            self._add_hole_ladder(M_ij[ki], eris, ki)
+        return M_ij
+
+    def _add_second_order_amplitudes(self, M_ij, eris, ki):
+        """Dress the hole block with second-order singles and doubles."""
         nkpts = self.nkpts
         kconserv = self.khelper.kconserv
-        eris_ovov = eris.ovov
-        M_ij = np.zeros_like(self._get_adc0_ham()) if M is None else M
+        kj = ki
         t1_2 = self.t1[0]
-        eris_ovoo = eris.ovoo
-        eris_ovvo = eris.ovvo
-        eris_oovv = eris.oovv
-        eris_oooo = eris.oooo
+        t2_2 = self.t2[1]
+        for kl in range(nkpts):
+            kd = kconserv[kj, ki, kl]
+            M_ij += 2. * einsum(
+                'ld,ldji->ij',
+                t1_2[kl], eris.ovoo[kl, kd, kj]).conj()
+            M_ij -= einsum(
+                'ld,jdli->ij',
+                t1_2[kl], eris.ovoo[kj, kd, kl]).conj()
 
-        # Dress the hole block with second-order singles and doubles.
-        for ki in range(nkpts):
-            kj = ki
-            for kl in range(nkpts):
-                kd = kconserv[kj, ki, kl]
-                M_ij[ki] += 2. * einsum(
-                    'ld,ldji->ij',
-                    t1_2[kl], eris_ovoo[kl, kd, kj]).conj()
-                M_ij[ki] -= einsum(
-                    'ld,jdli->ij',
-                    t1_2[kl], eris_ovoo[kj, kd, kl]).conj()
+            kd = kconserv[ki, kj, kl]
+            M_ij += 2. * einsum(
+                'ld,ldij->ij',
+                t1_2[kl].conj(), eris.ovoo[kl, kd, ki].conj()).conj()
+            M_ij -= einsum(
+                'ld,idlj->ij',
+                t1_2[kl].conj(), eris.ovoo[ki, kd, kl].conj()).conj()
 
-                kd = kconserv[ki, kj, kl]
-                M_ij[ki] += 2. * einsum(
-                    'ld,ldij->ij',
-                    t1_2[kl].conj(), eris_ovoo[kl, kd, ki].conj()).conj()
-                M_ij[ki] -= einsum(
-                    'ld,idlj->ij',
-                    t1_2[kl].conj(), eris_ovoo[ki, kd, kl].conj()).conj()
+            for kd in range(nkpts):
 
-                for kd in range(nkpts):
-                    t2_1 = self.t2[0]
+                ke = kconserv[kj, kd, kl]
+                t2_2_ild = t2_2[ki, kl, kd]
+                M_ij += 0.5 * 0.5 * einsum(
+                    'ilde,jdle->ij',
+                    t2_2_ild, eris.ovov[kj, kd, kl]).conj()
+                M_ij -= 0.5 * 0.5 * einsum(
+                    'ilde,jeld->ij',
+                    t2_2_ild, eris.ovov[kj, ke, kl]).conj()
+                M_ij += 0.5 * einsum(
+                    'ilde,jdle->ij',
+                    t2_2_ild, eris.ovov[kj, kd, kl]).conj()
+                del t2_2_ild
 
-                    ke = kconserv[kj, kd, kl]
-                    t2_2_ild = self.t2[1][ki, kl, kd]
-                    M_ij[ki] += 0.5 * 0.5 * einsum(
-                        'ilde,jdle->ij',
-                        t2_2_ild, eris_ovov[kj, kd, kl]).conj()
-                    M_ij[ki] -= 0.5 * 0.5 * einsum(
-                        'ilde,jeld->ij',
-                        t2_2_ild, eris_ovov[kj, ke, kl]).conj()
-                    M_ij[ki] += 0.5 * einsum(
-                        'ilde,jdle->ij',
-                        t2_2_ild, eris_ovov[kj, kd, kl]).conj()
-                    del t2_2_ild
+                t2_2_lid = t2_2[kl, ki, kd]
+                M_ij -= 0.5 * 0.5 * einsum(
+                    'lide,jdle->ij',
+                    t2_2_lid, eris.ovov[kj, kd, kl]).conj()
+                M_ij += 0.5 * 0.5 * einsum(
+                    'lide,jeld->ij',
+                    t2_2_lid, eris.ovov[kj, ke, kl]).conj()
 
-                    t2_2_lid = self.t2[1][kl, ki, kd]
-                    M_ij[ki] -= 0.5 * 0.5 * einsum(
-                        'lide,jdle->ij',
-                        t2_2_lid, eris_ovov[kj, kd, kl]).conj()
-                    M_ij[ki] += 0.5 * 0.5 * einsum(
-                        'lide,jeld->ij',
-                        t2_2_lid, eris_ovov[kj, ke, kl]).conj()
+                t2_2_jld = t2_2[kj, kl, kd]
+                M_ij += 0.5 * 0.5 * einsum(
+                    'jlde,leid->ij',
+                    t2_2_jld.conj(), eris.ovov[kl, ke, ki].conj()).conj()
+                M_ij -= 0.5 * 0.5 * einsum(
+                    'jlde,ield->ij',
+                    t2_2_jld.conj(), eris.ovov[ki, ke, kl].conj()).conj()
+                M_ij += 0.5 * einsum(
+                    'jlde,leid->ij',
+                    t2_2_jld.conj(), eris.ovov[kl, ke, ki].conj()).conj()
 
-                    t2_2_jld = self.t2[1][kj, kl, kd]
-                    M_ij[ki] += 0.5 * 0.5 * einsum(
-                        'jlde,leid->ij',
-                        t2_2_jld.conj(), eris_ovov[kl, ke, ki].conj()).conj()
-                    M_ij[ki] -= 0.5 * 0.5 * einsum(
-                        'jlde,ield->ij',
-                        t2_2_jld.conj(), eris_ovov[ki, ke, kl].conj()).conj()
-                    M_ij[ki] += 0.5 * einsum(
-                        'jlde,leid->ij',
-                        t2_2_jld.conj(), eris_ovov[kl, ke, ki].conj()).conj()
+                t2_2_ljd = t2_2[kl, kj, kd]
+                M_ij -= 0.5 * 0.5 * einsum(
+                    'ljde,leid->ij',
+                    t2_2_ljd.conj(), eris.ovov[kl, ke, ki].conj()).conj()
+                M_ij += 0.5 * 0.5 * einsum(
+                    'ljde,ield->ij',
+                    t2_2_ljd.conj(), eris.ovov[ki, ke, kl].conj()).conj()
 
-                    t2_2_ljd = self.t2[1][kl, kj, kd]
-                    M_ij[ki] -= 0.5 * 0.5 * einsum(
-                        'ljde,leid->ij',
-                        t2_2_ljd.conj(), eris_ovov[kl, ke, ki].conj()).conj()
-                    M_ij[ki] += 0.5 * 0.5 * einsum(
-                        'ljde,ield->ij',
-                        t2_2_ljd.conj(), eris_ovov[ki, ke, kl].conj()).conj()
+    def _add_mixed_pairs(self, M_ij, eris, ki):
+        """Contract mixed hole-particle pairs with ovvo and oovv."""
+        nkpts = self.nkpts
+        kconserv = self.khelper.kconserv
+        kj = ki
+        t2_1 = self.t2[0]
+        for km, ke, kd in kpts_helper.loop_kkk(nkpts):
 
-            # Contract pairs of doubles into mixed hole-particle intermediates.
-            for km, ke, kd in kpts_helper.loop_kkk(nkpts):
-                t2_1 = self.t2[0]
+            kl = kconserv[kd, km, ke]
+            kf = kconserv[kj, kd, kl]
+            pair_mejf = einsum(
+                'lmde,jldf->mejf',
+                t2_1[kl, km, kd].conj(), t2_1[kj, kl, kd])
+            M_ij -= 0.5 * 2 * einsum(
+                'mejf,ifem->ij',
+                pair_mejf, eris.ovvo[ki, kf, ke])
+            M_ij -= 0.5 * 2 * einsum(
+                'meif,jfem->ij',
+                pair_mejf.conj(), eris.ovvo[kj, kf, ke].conj())
+            M_ij += 0.5 * einsum(
+                'mejf,imef->ij',
+                pair_mejf, eris.oovv[ki, km, ke])
+            M_ij += 0.5 * einsum(
+                'meif,jmef->ij',
+                pair_mejf.conj(), eris.oovv[kj, km, ke].conj())
 
-                kl = kconserv[kd, km, ke]
-                kf = kconserv[kj, kd, kl]
-                temp_t2_v_1 = einsum(
-                    'lmde,jldf->mejf',
-                    t2_1[kl, km, kd].conj(), t2_1[kj, kl, kd])
-                M_ij[ki] -= 0.5 * 2 * einsum(
-                    'mejf,ifem->ij',
-                    temp_t2_v_1, eris_ovvo[ki, kf, ke])
-                M_ij[ki] -= 0.5 * 2 * einsum(
-                    'meif,jfem->ij',
-                    temp_t2_v_1.conj(), eris_ovvo[kj, kf, ke].conj())
-                M_ij[ki] += 0.5 * einsum(
-                    'mejf,imef->ij',
-                    temp_t2_v_1, eris_oovv[ki, km, ke])
-                M_ij[ki] += 0.5 * einsum(
-                    'meif,jmef->ij',
-                    temp_t2_v_1.conj(), eris_oovv[kj, km, ke].conj())
+            pair_mejf = einsum(
+                'mlde,ljdf->mejf',
+                t2_1[km, kl, kd].conj(), t2_1[kl, kj, kd])
+            M_ij -= 0.5 * 2 * einsum(
+                'mejf,ifem->ij',
+                pair_mejf, eris.ovvo[ki, kf, ke])
+            M_ij += 0.5 * einsum(
+                'mejf,imef->ij',
+                pair_mejf, eris.oovv[ki, km, ke])
+            M_ij -= 0.5 * 2 * einsum(
+                'meif,jfem->ij',
+                pair_mejf.conj(), eris.ovvo[kj, kf, ke].conj())
+            M_ij += 0.5 * einsum(
+                'meif,jmef->ij',
+                pair_mejf.conj(), eris.oovv[kj, km, ke].conj())
+            del pair_mejf
 
-                temp_t2_v_new = einsum(
-                    'mlde,ljdf->mejf',
-                    t2_1[km, kl, kd].conj(), t2_1[kl, kj, kd])
-                M_ij[ki] -= 0.5 * 2 * einsum(
-                    'mejf,ifem->ij',
-                    temp_t2_v_new, eris_ovvo[ki, kf, ke])
-                M_ij[ki] += 0.5 * einsum(
-                    'mejf,imef->ij',
-                    temp_t2_v_new, eris_oovv[ki, km, ke])
-                M_ij[ki] -= 0.5 * 2 * einsum(
-                    'meif,jfem->ij',
-                    temp_t2_v_new.conj(), eris_ovvo[kj, kf, ke].conj())
-                M_ij[ki] += 0.5 * einsum(
-                    'meif,jmef->ij',
-                    temp_t2_v_new.conj(), eris_oovv[kj, km, ke].conj())
-                del temp_t2_v_new
+            pair_mejf = einsum(
+                'lmde,ljdf->mejf',
+                t2_1[kl, km, kd].conj(), t2_1[kl, kj, kd])
+            M_ij += 0.5 * 4 * einsum(
+                'mejf,ifem->ij',
+                pair_mejf, eris.ovvo[ki, kf, ke])
+            M_ij += 0.5 * 4 * einsum(
+                'meif,jfem->ij',
+                pair_mejf.conj(), eris.ovvo[kj, kf, ke].conj())
+            M_ij -= 0.5 * 2 * einsum(
+                'meif,jmef->ij',
+                pair_mejf.conj(), eris.oovv[kj, km, ke].conj())
+            M_ij -= 0.5 * 2 * einsum(
+                'mejf,imef->ij',
+                pair_mejf, eris.oovv[ki, km, ke])
+            del pair_mejf
 
-                temp_t2_v_2 = einsum(
-                    'lmde,ljdf->mejf',
-                    t2_1[kl, km, kd].conj(), t2_1[kl, kj, kd])
-                M_ij[ki] += 0.5 * 4 * einsum(
-                    'mejf,ifem->ij',
-                    temp_t2_v_2, eris_ovvo[ki, kf, ke])
-                M_ij[ki] += 0.5 * 4 * einsum(
-                    'meif,jfem->ij',
-                    temp_t2_v_2.conj(), eris_ovvo[kj, kf, ke].conj())
-                M_ij[ki] -= 0.5 * 2 * einsum(
-                    'meif,jmef->ij',
-                    temp_t2_v_2.conj(), eris_oovv[kj, km, ke].conj())
-                M_ij[ki] -= 0.5 * 2 * einsum(
-                    'mejf,imef->ij',
-                    temp_t2_v_2, eris_oovv[ki, km, ke])
-                del temp_t2_v_2
+            pair_mejf = einsum(
+                'mlde,jldf->mejf',
+                t2_1[km, kl, kd].conj(), t2_1[kj, kl, kd])
+            M_ij += 0.5 * einsum(
+                'mejf,ifem->ij',
+                pair_mejf, eris.ovvo[ki, kf, ke])
+            M_ij += 0.5 * einsum(
+                'meif,jfem->ij',
+                pair_mejf.conj(), eris.ovvo[kj, kf, ke].conj())
+            M_ij -= 0.5 * 2 * einsum(
+                'meif,jmef->ij',
+                pair_mejf.conj(), eris.oovv[kj, km, ke].conj())
+            M_ij -= 0.5 * 2 * einsum(
+                'mejf,imef->ij',
+                pair_mejf, eris.oovv[ki, km, ke])
+            del pair_mejf
 
-                temp_t2_v_3 = einsum(
-                    'mlde,jldf->mejf',
-                    t2_1[km, kl, kd].conj(), t2_1[kj, kl, kd])
-                M_ij[ki] += 0.5 * einsum(
-                    'mejf,ifem->ij',
-                    temp_t2_v_3, eris_ovvo[ki, kf, ke])
-                M_ij[ki] += 0.5 * einsum(
-                    'meif,jfem->ij',
-                    temp_t2_v_3.conj(), eris_ovvo[kj, kf, ke].conj())
-                M_ij[ki] -= 0.5 * 2 * einsum(
-                    'meif,jmef->ij',
-                    temp_t2_v_3.conj(), eris_oovv[kj, km, ke].conj())
-                M_ij[ki] -= 0.5 * 2 * einsum(
-                    'mejf,imef->ij',
-                    temp_t2_v_3, eris_oovv[ki, km, ke])
-                del temp_t2_v_3
+    def _add_density_terms(self, M_ij, eris, ki):
+        """Trace doubles pairs into occupied and virtual densities."""
+        nkpts = self.nkpts
+        kconserv = self.khelper.kconserv
+        kj = ki
+        t2_1 = self.t2[0]
+        for km, ke, kd in kpts_helper.loop_kkk(nkpts):
 
-            # Trace doubles pairs over internal lines for two-index
-            # intermediates.
-            for km, ke, kd in kpts_helper.loop_kkk(nkpts):
+            kl = kconserv[kd, km, ke]
+            kf = kconserv[kl, kd, km]
+            density_fe = einsum(
+                'lmdf,lmde->fe',
+                t2_1[kl, km, kd], t2_1[kl, km, kd].conj())
+            M_ij += 3.0 * einsum(
+                'fe,jief->ij',
+                density_fe, eris.oovv[kj, ki, ke]).conj()
+            M_ij -= 1.5 * einsum(
+                'fe,jfei->ij',
+                density_fe, eris.ovvo[kj, kf, ke]).conj()
+            M_ij += einsum(
+                'ef,jief->ij',
+                density_fe.T, eris.oovv[kj, ki, ke]).conj()
+            M_ij -= 0.5 * einsum(
+                'ef,jfei->ij',
+                density_fe.T, eris.ovvo[kj, kf, ke]).conj()
+            del density_fe
 
-                kl = kconserv[kd, km, ke]
-                kf = kconserv[kl, kd, km]
-                temp_t2_v_8 = einsum(
-                    'lmdf,lmde->fe',
-                    t2_1[kl, km, kd], t2_1[kl, km, kd].conj())
-                M_ij[ki] += 3.0 * einsum(
-                    'fe,jief->ij',
-                    temp_t2_v_8, eris_oovv[kj, ki, ke]).conj()
-                M_ij[ki] -= 1.5 * einsum(
-                    'fe,jfei->ij',
-                    temp_t2_v_8, eris_ovvo[kj, kf, ke]).conj()
-                M_ij[ki] += einsum(
-                    'ef,jief->ij',
-                    temp_t2_v_8.T, eris_oovv[kj, ki, ke]).conj()
-                M_ij[ki] -= 0.5 * einsum(
-                    'ef,jfei->ij',
-                    temp_t2_v_8.T, eris_ovvo[kj, kf, ke]).conj()
-                del temp_t2_v_8
+            density_fe = einsum(
+                'lmdf,mlde->fe',
+                t2_1[kl, km, kd], t2_1[km, kl, kd].conj())
+            M_ij -= 1.0 * einsum(
+                'fe,jief->ij',
+                density_fe, eris.oovv[kj, ki, ke]).conj()
+            M_ij -= 1.0 * einsum(
+                'ef,jief->ij',
+                density_fe.T, eris.oovv[kj, ki, ke]).conj()
+            M_ij += 0.5 * einsum(
+                'fe,jfei->ij',
+                density_fe, eris.ovvo[kj, kf, ke]).conj()
+            M_ij += 0.5 * einsum(
+                'ef,jfei->ij',
+                density_fe.T, eris.ovvo[kj, kf, ke]).conj()
+            del density_fe
 
-                temp_t2_v_9 = einsum(
-                    'lmdf,mlde->fe',
-                    t2_1[kl, km, kd], t2_1[km, kl, kd].conj())
-                M_ij[ki] -= 1.0 * einsum(
-                    'fe,jief->ij',
-                    temp_t2_v_9, eris_oovv[kj, ki, ke]).conj()
-                M_ij[ki] -= 1.0 * einsum(
-                    'ef,jief->ij',
-                    temp_t2_v_9.T, eris_oovv[kj, ki, ke]).conj()
-                M_ij[ki] += 0.5 * einsum(
-                    'fe,jfei->ij',
-                    temp_t2_v_9, eris_ovvo[kj, kf, ke]).conj()
-                M_ij[ki] += 0.5 * einsum(
-                    'ef,jfei->ij',
-                    temp_t2_v_9.T, eris_ovvo[kj, kf, ke]).conj()
-                del temp_t2_v_9
+            kl = kconserv[kd, km, ke]
+            kn = kconserv[kd, kl, ke]
+            density_nm = einsum(
+                'lnde,lmde->nm',
+                t2_1[kl, kn, kd], t2_1[kl, km, kd].conj())
+            M_ij -= 3.0 * einsum(
+                'nm,jinm->ij',
+                density_nm, eris.oooo[kj, ki, kn]).conj()
+            M_ij -= 1.0 * einsum(
+                'mn,jinm->ij',
+                density_nm.T, eris.oooo[kj, ki, kn]).conj()
+            M_ij += 1.5 * einsum(
+                'nm,jmni->ij',
+                density_nm, eris.oooo[kj, km, kn]).conj()
+            M_ij += 0.5 * einsum(
+                'mn,jmni->ij',
+                density_nm.T, eris.oooo[kj, km, kn]).conj()
+            del density_nm
 
-                kl = kconserv[kd, km, ke]
-                kn = kconserv[kd, kl, ke]
-                temp_t2_v_10 = einsum(
-                    'lnde,lmde->nm',
-                    t2_1[kl, kn, kd], t2_1[kl, km, kd].conj())
-                M_ij[ki] -= 3.0 * einsum(
-                    'nm,jinm->ij',
-                    temp_t2_v_10, eris_oooo[kj, ki, kn]).conj()
-                M_ij[ki] -= 1.0 * einsum(
-                    'mn,jinm->ij',
-                    temp_t2_v_10.T, eris_oooo[kj, ki, kn]).conj()
-                M_ij[ki] += 1.5 * einsum(
-                    'nm,jmni->ij',
-                    temp_t2_v_10, eris_oooo[kj, km, kn]).conj()
-                M_ij[ki] += 0.5 * einsum(
-                    'mn,jmni->ij',
-                    temp_t2_v_10.T, eris_oooo[kj, km, kn]).conj()
-                del temp_t2_v_10
+            density_nm = einsum(
+                'lnde,mlde->nm',
+                t2_1[kl, kn, kd], t2_1[km, kl, kd].conj())
+            M_ij += 1.0 * einsum(
+                'nm,jinm->ij',
+                density_nm, eris.oooo[kj, ki, kn]).conj()
+            M_ij -= 0.5 * einsum(
+                'nm,jmni->ij',
+                density_nm, eris.oooo[kj, km, kn]).conj()
+            M_ij -= 0.5 * einsum(
+                'mn,jmni->ij',
+                density_nm.T, eris.oooo[kj, km, kn]).conj()
+            M_ij += 1.0 * einsum(
+                'mn,jinm->ij',
+                density_nm.T, eris.oooo[kj, ki, kn]).conj()
+            del density_nm
 
-                temp_t2_v_11 = einsum(
-                    'lnde,mlde->nm',
-                    t2_1[kl, kn, kd], t2_1[km, kl, kd].conj())
-                M_ij[ki] += 1.0 * einsum(
-                    'nm,jinm->ij',
-                    temp_t2_v_11, eris_oooo[kj, ki, kn]).conj()
-                M_ij[ki] -= 0.5 * einsum(
-                    'nm,jmni->ij',
-                    temp_t2_v_11, eris_oooo[kj, km, kn]).conj()
-                M_ij[ki] -= 0.5 * einsum(
-                    'mn,jmni->ij',
-                    temp_t2_v_11.T, eris_oooo[kj, km, kn]).conj()
-                M_ij[ki] += 1.0 * einsum(
-                    'mn,jinm->ij',
-                    temp_t2_v_11.T, eris_oooo[kj, ki, kn]).conj()
-                del temp_t2_v_11
+    def _add_hole_ladder(self, M_ij, eris, ki):
+        """Close the four-hole intermediates with oooo integrals."""
+        nkpts = self.nkpts
+        kconserv = self.khelper.kconserv
+        kj = ki
+        t2_1 = self.t2[0]
+        for km, ke, kd in kpts_helper.loop_kkk(nkpts):
+            kl = kconserv[kd, km, ke]
+            kn = kconserv[kd, ki, ke]
+            pair_inlm = einsum(
+                'inde,lmde->inlm',
+                t2_1[ki, kn, kd].conj(), t2_1[kl, km, kd])
+            M_ij += 0.5 * 1.25 * einsum(
+                'inlm,jlnm->ij',
+                pair_inlm, eris.oooo[kj, kl, kn].conj())
+            M_ij -= 0.5 * 0.25 * einsum(
+                'inlm,jmnl->ij',
+                pair_inlm, eris.oooo[kj, km, kn].conj())
 
-            # Close the occupied intermediates with four-hole integrals.
-            for km, ke, kd in kpts_helper.loop_kkk(nkpts):
-                t2_1 = self.t2[0]
-                kl = kconserv[kd, km, ke]
-                kn = kconserv[kd, ki, ke]
-                temp_t2_v_12 = einsum(
-                    'inde,lmde->inlm',
-                    t2_1[ki, kn, kd].conj(), t2_1[kl, km, kd])
-                M_ij[ki] += 0.5 * 1.25 * einsum(
-                    'inlm,jlnm->ij',
-                    temp_t2_v_12, eris_oooo[kj, kl, kn].conj())
-                M_ij[ki] -= 0.5 * 0.25 * einsum(
-                    'inlm,jmnl->ij',
-                    temp_t2_v_12, eris_oooo[kj, km, kn].conj())
+            M_ij += 0.5 * 1.25 * einsum(
+                'jnlm,ilnm->ij',
+                pair_inlm.conj(), eris.oooo[ki, kl, kn])
+            M_ij -= 0.5 * 0.25 * einsum(
+                'jnlm,imnl->ij',
+                pair_inlm.conj(), eris.oooo[ki, km, kn])
+            del pair_inlm
 
-                M_ij[ki] += 0.5 * 1.25 * einsum(
-                    'jnlm,ilnm->ij',
-                    temp_t2_v_12.conj(), eris_oooo[ki, kl, kn])
-                M_ij[ki] -= 0.5 * 0.25 * einsum(
-                    'jnlm,imnl->ij',
-                    temp_t2_v_12.conj(), eris_oooo[ki, km, kn])
-                del temp_t2_v_12
+            pair_inlm = einsum(
+                'nide,mlde->inlm',
+                t2_1[kn, ki, kd].conj(), t2_1[km, kl, kd])
+            M_ij += 0.5 * 0.25 * einsum(
+                'inlm,jlnm->ij',
+                pair_inlm, eris.oooo[kj, kl, kn].conj())
+            M_ij -= 0.5 * 0.25 * einsum(
+                'inlm,jmnl->ij',
+                pair_inlm, eris.oooo[kj, km, kn].conj())
+            M_ij += 0.5 * 0.25 * einsum(
+                'jnlm,ilnm->ij',
+                pair_inlm.conj(), eris.oooo[ki, kl, kn])
+            M_ij -= 0.5 * 0.25 * einsum(
+                'jnlm,imnl->ij',
+                pair_inlm.conj(), eris.oooo[ki, km, kn])
 
-                temp_t2_v_12_1 = einsum(
-                    'nide,mlde->inlm',
-                    t2_1[kn, ki, kd].conj(), t2_1[km, kl, kd])
-                M_ij[ki] += 0.5 * 0.25 * einsum(
-                    'inlm,jlnm->ij',
-                    temp_t2_v_12_1, eris_oooo[kj, kl, kn].conj())
-                M_ij[ki] -= 0.5 * 0.25 * einsum(
-                    'inlm,jmnl->ij',
-                    temp_t2_v_12_1, eris_oooo[kj, km, kn].conj())
-                M_ij[ki] += 0.5 * 0.25 * einsum(
-                    'jnlm,ilnm->ij',
-                    temp_t2_v_12_1.conj(), eris_oooo[ki, kl, kn])
-                M_ij[ki] -= 0.5 * 0.25 * einsum(
-                    'jnlm,imnl->ij',
-                    temp_t2_v_12_1.conj(), eris_oooo[ki, km, kn])
+            pair_inml = einsum(
+                'inde,mlde->inml',
+                t2_1[ki, kn, kd].conj(), t2_1[km, kl, kd])
+            M_ij -= 0.5 * 0.5 * einsum(
+                'inml,jlnm->ij',
+                pair_inml, eris.oooo[kj, kl, kn].conj())
+            M_ij += 0.5 * 0.25 * einsum(
+                'inml,jmnl->ij',
+                pair_inml, eris.oooo[kj, km, kn].conj())
 
-                temp_t2_v_13 = einsum(
-                    'inde,mlde->inml',
-                    t2_1[ki, kn, kd].conj(), t2_1[km, kl, kd])
-                M_ij[ki] -= 0.5 * 0.5 * einsum(
-                    'inml,jlnm->ij',
-                    temp_t2_v_13, eris_oooo[kj, kl, kn].conj())
-                M_ij[ki] += 0.5 * 0.25 * einsum(
-                    'inml,jmnl->ij',
-                    temp_t2_v_13, eris_oooo[kj, km, kn].conj())
+            M_ij -= 0.5 * 0.5 * einsum(
+                'jnml,ilnm->ij',
+                pair_inml.conj(), eris.oooo[ki, kl, kn])
+            M_ij += 0.5 * 0.25 * einsum(
+                'jnml,imnl->ij',
+                pair_inml.conj(), eris.oooo[ki, km, kn])
+            del pair_inml
 
-                M_ij[ki] -= 0.5 * 0.5 * einsum(
-                    'jnml,ilnm->ij',
-                    temp_t2_v_13.conj(), eris_oooo[ki, kl, kn])
-                M_ij[ki] += 0.5 * 0.25 * einsum(
-                    'jnml,imnl->ij',
-                    temp_t2_v_13.conj(), eris_oooo[ki, km, kn])
-                del temp_t2_v_13
-
-                temp_t2_v_13_1 = einsum(
-                    'nide,lmde->inml',
-                    t2_1[kn, ki, kd].conj(), t2_1[kl, km, kd])
-                M_ij[ki] += 0.5 * 0.25 * einsum(
-                    'inml,jmnl->ij',
-                    temp_t2_v_13_1, eris_oooo[kj, km, kn].conj())
-                M_ij[ki] += 0.5 * 0.25 * einsum(
-                    'jnml,imnl->ij',
-                    temp_t2_v_13_1.conj(), eris_oooo[ki, km, kn])
-                del temp_t2_v_13_1
-        return M_ij
+            pair_inml = einsum(
+                'nide,lmde->inml',
+                t2_1[kn, ki, kd].conj(), t2_1[kl, km, kd])
+            M_ij += 0.5 * 0.25 * einsum(
+                'inml,jmnl->ij',
+                pair_inml, eris.oooo[kj, km, kn].conj())
+            M_ij += 0.5 * 0.25 * einsum(
+                'jnml,imnl->ij',
+                pair_inml.conj(), eris.oooo[ki, km, kn])
+            del pair_inml
 
     @staticmethod
     def _apply_base(context, kj, kk, r1, r2, sigma1, sigma2):
@@ -671,20 +683,16 @@ class KRADCIP(_KRADCCharged):
             >>> mykradcip.get_trans_moments_orbital(0, 0).shape
             (5,)
         """
-        method = self.method
-        nkpts = self.nkpts
-        nocc = self.nocc
-        nvir = self.nvir
+        nkpts, nocc = self.nkpts, self.nocc
         t2_1 = self.t2[0]
-
-        idn_occ = np.identity(nocc)
-
-        T1 = np.zeros(nocc, dtype=np.complex128)
-        T2 = np.zeros((nkpts, nkpts, nvir, nocc, nocc), dtype=np.complex128)
+        # ADC(3) and full ADC(2)-x transitions include second-order doubles.
+        orders = 2 if self._needs_t2_2 else 1
+        T1 = np.zeros(self.singles_shape, dtype=np.complex128)
+        T2 = np.zeros(self.doubles_shape, dtype=np.complex128)
 
         # Build the leading one-hole transition amplitudes.
         if orb < nocc:
-            T1 += idn_occ[orb, :]
+            T1[orb] = 1.0
             for kk in range(nkpts):
                 for kc in range(nkpts):
                     kd = self.khelper.kconserv[kk, kc, kshift]
@@ -714,106 +722,92 @@ class KRADCIP(_KRADCCharged):
                         t2_1[kshift, kk, kc][orb, :, :, :].conj(),
                         t2_1[ki, kk, kc])
         else:
-            if (self.approx_trans_moments is False or self.method == "adc(3)"):
+            if not self.approx_trans_moments or self.method == 'adc(3)':
                 t1_2 = self.t1[0]
                 T1 += t1_2[kshift][:, (orb - nocc)]
 
-            # Add the two-hole/one-particle transition amplitudes.
             for ki in range(nkpts):
                 for kj in range(nkpts):
                     ka = self.khelper.kconserv[kj, kshift, ki]
+                    for doubles in self.t2[:orders]:
+                        block = doubles[ki, kj, ka].transpose(2, 3, 1, 0)
+                        T2[ka, kj] -= block[:, orb - nocc]
 
-                    t2_1_t = -t2_1[ki, kj, ka].transpose(2, 3, 1, 0)
-                    T2[ka, kj] += t2_1_t[:, orb - nocc, :, :]
-
-            del t2_1_t
-        # Include second-order doubles in the higher-order transitions.
-        if (self.method == 'adc(2)-x' and self.approx_trans_moments is False
-            or self.method == 'adc(3)'):
-            t2_2 = self.t2[1]
-
-            if orb >= nocc:
-                for ki in range(nkpts):
-                    for kj in range(nkpts):
-                        ka = self.khelper.kconserv[kj, kshift, ki]
-
-                        t2_2_t = -t2_2[ki, kj, ka].transpose(2, 3, 1, 0)
-                        T2[ka, kj] += t2_2_t[:, orb - nocc, :, :]
-
-        # Dress the one-hole transition at third order.
-        if (method == 'adc(3)'):
-            if orb < nocc:
-                for kk in range(nkpts):
-                    for kc in range(nkpts):
-                        kd = self.khelper.kconserv[kk, kc, kshift]
-                        ki = self.khelper.kconserv[kd, kk, kc]
-                        T1 += 0.25 * einsum(
-                            'kdc,ikdc->i',
-                            t2_1[kk, ki, kd][:, orb, :, :].conj(),
-                            t2_2[ki, kk, kd])
-                        T1 -= 0.25 * einsum(
-                            'kcd,ikdc->i',
-                            t2_1[kk, ki, kc][:, orb, :, :].conj(),
-                            t2_2[ki, kk, kd])
-                        T1 -= 0.25 * einsum(
-                            'kdc,ikcd->i',
-                            t2_1[kk, ki, kd][:, orb, :, :].conj(),
-                            t2_2[ki, kk, kc])
-                        T1 += 0.25 * einsum(
-                            'kcd,ikcd->i',
-                            t2_1[kk, ki, kc][:, orb, :, :].conj(),
-                            t2_2[ki, kk, kc])
-                        T1 -= 0.25 * einsum(
-                            'kdc,ikdc->i',
-                            t2_1[ki, kk, kd][orb, :, :, :].conj(),
-                            t2_2[ki, kk, kd])
-                        T1 -= 0.25 * einsum(
-                            'kcd,ikcd->i',
-                            t2_1[ki, kk, kc][orb, :, :, :].conj(),
-                            t2_2[ki, kk, kc])
-
-                        T1 += 0.25 * einsum(
-                            'ikdc,kdc->i',
-                            t2_1[ki, kk, kd],
-                            t2_2[kk, ki, kd][:, orb, :, :].conj())
-                        T1 -= 0.25 * einsum(
-                            'ikcd,kdc->i',
-                            t2_1[ki, kk, kc],
-                            t2_2[kk, ki, kd][:, orb, :, :].conj())
-                        T1 -= 0.25 * einsum(
-                            'ikdc,kcd->i',
-                            t2_1[ki, kk, kd],
-                            t2_2[kk, ki, kc][:, orb, :, :].conj())
-                        T1 += 0.25 * einsum(
-                            'ikcd,kcd->i',
-                            t2_1[ki, kk, kc],
-                            t2_2[kk, ki, kc][:, orb, :, :].conj())
-                        T1 -= 0.25 * einsum(
-                            'ikcd,kcd->i',
-                            t2_1[ki, kk, kc],
-                            t2_2[ki, kk, kc][orb, :, :, :].conj())
-                        T1 -= 0.25 * einsum(
-                            'ikdc,kdc->i',
-                            t2_1[ki, kk, kd],
-                            t2_2[ki, kk, kd][orb, :, :, :].conj())
-            else:
-
-                # The contracted occupied and virtual indices of t1
-                # have the same momentum. The free hole is at kshift.
-                for kk in range(nkpts):
-                    singles = t1_2[kk].conj()
-                    virtual = orb - nocc
-                    T1 += einsum(
-                        'kic,kc->i',
-                        t2_1[kk, kshift, kk][:, :, :, virtual], singles)
-                    T1 -= 0.5 * einsum(
-                        'ikc,kc->i',
-                        t2_1[kshift, kk, kk][:, :, :, virtual], singles)
-
-            del t2_2
-        del t2_1
-
+        if self.method == 'adc(3)':
+            self._add_third_order_transition(T1, orb, kshift)
         return self._transition_vector(kshift, T1, T2)
+
+    def _add_third_order_transition(self, T1, orb, kshift):
+        """Add third-order singles terms for one transition orbital."""
+        nkpts, nocc = self.nkpts, self.nocc
+        t1_2 = self.t1[0]
+        t2_1, t2_2 = self.t2[:2]
+        if orb < nocc:
+            for kk in range(nkpts):
+                for kc in range(nkpts):
+                    kd = self.khelper.kconserv[kk, kc, kshift]
+                    ki = self.khelper.kconserv[kd, kk, kc]
+                    T1 += 0.25 * einsum(
+                        'kdc,ikdc->i',
+                        t2_1[kk, ki, kd][:, orb, :, :].conj(),
+                        t2_2[ki, kk, kd])
+                    T1 -= 0.25 * einsum(
+                        'kcd,ikdc->i',
+                        t2_1[kk, ki, kc][:, orb, :, :].conj(),
+                        t2_2[ki, kk, kd])
+                    T1 -= 0.25 * einsum(
+                        'kdc,ikcd->i',
+                        t2_1[kk, ki, kd][:, orb, :, :].conj(),
+                        t2_2[ki, kk, kc])
+                    T1 += 0.25 * einsum(
+                        'kcd,ikcd->i',
+                        t2_1[kk, ki, kc][:, orb, :, :].conj(),
+                        t2_2[ki, kk, kc])
+                    T1 -= 0.25 * einsum(
+                        'kdc,ikdc->i',
+                        t2_1[ki, kk, kd][orb, :, :, :].conj(),
+                        t2_2[ki, kk, kd])
+                    T1 -= 0.25 * einsum(
+                        'kcd,ikcd->i',
+                        t2_1[ki, kk, kc][orb, :, :, :].conj(),
+                        t2_2[ki, kk, kc])
+
+                    T1 += 0.25 * einsum(
+                        'ikdc,kdc->i',
+                        t2_1[ki, kk, kd],
+                        t2_2[kk, ki, kd][:, orb, :, :].conj())
+                    T1 -= 0.25 * einsum(
+                        'ikcd,kdc->i',
+                        t2_1[ki, kk, kc],
+                        t2_2[kk, ki, kd][:, orb, :, :].conj())
+                    T1 -= 0.25 * einsum(
+                        'ikdc,kcd->i',
+                        t2_1[ki, kk, kd],
+                        t2_2[kk, ki, kc][:, orb, :, :].conj())
+                    T1 += 0.25 * einsum(
+                        'ikcd,kcd->i',
+                        t2_1[ki, kk, kc],
+                        t2_2[kk, ki, kc][:, orb, :, :].conj())
+                    T1 -= 0.25 * einsum(
+                        'ikcd,kcd->i',
+                        t2_1[ki, kk, kc],
+                        t2_2[ki, kk, kc][orb, :, :, :].conj())
+                    T1 -= 0.25 * einsum(
+                        'ikdc,kdc->i',
+                        t2_1[ki, kk, kd],
+                        t2_2[ki, kk, kd][orb, :, :, :].conj())
+        else:
+            # The contracted occupied and virtual indices of t1
+            # have the same momentum. The free hole is at kshift.
+            for kk in range(nkpts):
+                singles = t1_2[kk].conj()
+                virtual = orb - nocc
+                T1 += einsum(
+                    'kic,kc->i',
+                    t2_1[kk, kshift, kk][:, :, :, virtual], singles)
+                T1 -= 0.5 * einsum(
+                    'ikc,kc->i',
+                    t2_1[kshift, kk, kk][:, :, :, virtual], singles)
 
     make_rdm1_eigenvectors = kadc_ip_rdm.make_rdm1_eigenvectors
 
