@@ -33,6 +33,19 @@ from pyscf.lib.parameters import LOOSE_ZERO_TOL
 from pyscf.pbc.adc import kadc_logging, kadc_solver
 
 
+SUPPORTED_METHODS = frozenset({'adc(2)', 'adc(2)-x', 'adc(3)'})
+
+
+def normalize_method(method):
+    """Return the canonical spelling of a supported ADC approximation."""
+    if not isinstance(method, str):
+        raise TypeError('ADC method must be a string.')
+    method = method.lower()
+    if method not in SUPPORTED_METHODS:
+        raise NotImplementedError(f'Unsupported ADC approximation {method!r}')
+    return method
+
+
 class KADCBase(lib.StreamObject, ABC):
     """Common calculation lifecycle for periodic ADC reference families.
 
@@ -321,7 +334,7 @@ class KADCBase(lib.StreamObject, ABC):
         return [guesses[:, root] for root in range(nroots)]
 
     def __setattr__(self, name, value):
-        r"""Assign an attribute, rejecting the removed sector-string settings.
+        r"""Validate solver settings and normalize the method name.
 
         Args:
             name (str): Attribute name.
@@ -331,6 +344,8 @@ class KADCBase(lib.StreamObject, ABC):
             AttributeError: type_ or method_type is supplied. Construct
                 a concrete driver to select the excitation sector.
         """
+        if name == 'method':
+            value = normalize_method(value)
         if name == 'table_format' and value not in ('aligned', 'csv'):
             raise ValueError("table_format must be 'aligned' or 'csv'.")
         if name == 'tensor_backend':

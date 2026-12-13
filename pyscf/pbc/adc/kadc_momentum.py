@@ -17,111 +17,16 @@
 #         Alexander Sokolov <alexander.y.sokolov@gmail.com>
 #
 
-"""Tensor contractions and validation shared by periodic ADC.
+"""Momentum conservation, orbital phases and cached ADC contractions."""
 
-``einsum`` uses optimized contraction paths. ``MomentumContractions``
-keeps k-point conservation explicit without dense supercell tensors.
-"""
 from collections import Counter, OrderedDict
 from functools import lru_cache
 from itertools import product
 
 import numpy as np
 
-from pyscf import lib as pyscf_lib
-from pyscf.lib import logger
-from pyscf.pbc.adc.kadc_tensor import get_contract
-
-
-IMPLEMENTED_METHODS = ('adc(2)', 'adc(2)-x', 'adc(3)')
-
-
-def einsum(subscripts, *operands, **kwargs):
-    r"""Contract orbital tensors with PySCF's optimized Einstein summation.
-
-    Args:
-        subscripts (str): Einstein input/output labels, for example
-            'ij,jk->ik'. Ellipses and omitted output labels follow PySCF's
-            einsum interface.
-        *operands (array_like): Tensors in the order specified by subscripts.
-        **kwargs: Options forwarded to pyscf.lib.einsum. optimize defaults
-            to True; an explicit value supplied by the caller is retained.
-
-    Returns:
-        ndarray or scalar: Contracted result with output axes in subscripts
-        order. Result shape and dtype follow the selected contraction.
-
-    Raises:
-        ValueError: The operand dimensions are incompatible with the
-            contraction indices.
-
-    Examples:
-        >>> import numpy as np
-        >>> from pyscf.pbc.adc.lib import einsum
-        >>> einsum('ij,j->i', np.eye(2), np.array([2.0, 3.0])).tolist()
-        [2.0, 3.0]
-    """
-    kwargs.setdefault('optimize', True)
-    return pyscf_lib.einsum(subscripts, *operands, **kwargs)
-
-
-def check_implemented(method, supported=IMPLEMENTED_METHODS):
-    r"""Normalize an ADC approximation name and check whether it is supported.
-
-    Args:
-        method (str): Case-insensitive approximation name. The spelling,
-            parentheses and hyphen must match one of the supported entries.
-        supported (sequence[str]): Lowercase allowed names; defaults to
-            ('adc(2)', 'adc(2)-x', 'adc(3)').
-
-    Returns:
-        str: Lowercase approximation name. No surrounding whitespace is
-        removed.
-
-    Raises:
-        NotImplementedError: The normalized name is not in supported.
-
-    Examples:
-        >>> from pyscf.pbc.adc.lib import check_implemented
-        >>> check_implemented('ADC(2)-X')
-        'adc(2)-x'
-        >>> check_implemented('adc(4)')
-        Traceback (most recent call last):
-            ...
-        NotImplementedError: adc(4)
-    """
-    method = method.lower()
-    if method not in supported:
-        raise NotImplementedError(method)
-    return method
-
-
-def validate(adc):
-    r"""Normalize the ADC approximation and run verbosity-aware sanity checks.
-
-    Args:
-        adc (KRADCBase): Driver with method and verbose attributes, and a
-            check_sanity() method. Only the method is checked against the
-            implemented list here.
-
-    Returns:
-        None: The lowercase method is stored back on adc. Invoke
-        check_sanity() only when verbose is at least logger.WARN.
-
-    Raises:
-        NotImplementedError: The requested ADC approximation is unsupported.
-
-    Examples:
-        >>> from pyscf.pbc.adc.lib import validate
-        >>> from types import SimpleNamespace
-        >>> model = SimpleNamespace(method='ADC(2)', verbose=0)
-        >>> validate(model)
-        >>> model.method
-        'adc(2)'
-    """
-    adc.method = check_implemented(adc.method)
-    if adc.verbose >= logger.WARN:
-        adc.check_sanity()
+from pyscf.pbc.adc.kadc_ao2mo import _ChemistsERIs
+from pyscf.pbc.adc.kadc_tensor import einsum, get_contract
 
 
 class MomentumContractions:
@@ -135,13 +40,14 @@ class MomentumContractions:
 
     Args:
         adc (KRADCBase): Reference supplying the k mesh, active energies,
-            amplitudes
-            and max_memory. A momentum mesh with index zero as its origin is
+            amplitudes and max_memory. A mesh with origin at index zero is
             assumed by the addition/negation tables.
         eris (_ChemistsERIs, optional): Integral blocks or DF factors. It can
             be omitted for contractions involving amplitudes and energies only.
         kshift (int): External momentum sector, default zero.
         t1, t2 (tuple, optional): Amplitude overrides. None uses adc.t1/adc.t2.
+        cache_bytes (int, optional): Upper bound on tensor cache bytes.
+            Set to zero to disable caching of tensor blocks and plans.
 
     Attributes:
         signatures (dict): Signed orbital phases of ground-state tensors.
@@ -167,7 +73,7 @@ class MomentumContractions:
         >>> import numpy as np
         >>> from pyscf.pbc import gto, scf
         >>> from pyscf.pbc.adc import KRADCBase
-        >>> from pyscf.pbc.adc.lib import MomentumContractions
+        >>> from pyscf.pbc.adc.kadc_momentum import MomentumContractions
         >>> cell = gto.M(
         ...     atom='He 0 0 0',
         ...     a=np.eye(3) * 3,
@@ -196,7 +102,7 @@ class MomentumContractions:
 
     @classmethod
     @lru_cache(maxsize=1024)
-    def constraints(cls, equation, names, shift):
+    def momentum_constraints(cls, equation, names, shift):
         """Collect signed momentum coefficients and sector offsets."""
         # Combine repeated orbital labels into one mesh equation per operand.
         inputs = equation.split('->')[0].split(',')
@@ -213,7 +119,7 @@ class MomentumContractions:
 
     @classmethod
     @lru_cache(maxsize=None)
-    def conjugations(cls, equation, names, output_signs):
+    def conjugation_flags(cls, equation, names, output_signs):
         r"""Choose operand conjugations consistent with the desired external
         phases.
 
@@ -237,8 +143,10 @@ class MomentumContractions:
             ValueError: No conjugation pattern satisfies phase balance.
 
         Examples:
-            >>> from pyscf.pbc.adc.lib import MomentumContractions as Context
-            >>> Context.conjugations('Ia,La->IL', ('t1_2', 't1_2'), (1, -1))
+            >>> from pyscf.pbc.adc import kadc_momentum
+            >>> context = kadc_momentum.MomentumContractions
+            >>> context.conjugation_flags(
+            ...     'Ia,La->IL', ('t1_2', 't1_2'), (1, -1))
             (False, True)
         """
         inputs, output = equation.split('->')
@@ -257,30 +165,18 @@ class MomentumContractions:
                 return tuple(flip < 0 for flip in flips)
         raise ValueError(f'Cannot orient contraction {equation}: {names}')
 
-    def __init__(self, adc, eris=None, kshift=0, t1=None, t2=None):
-        r"""Bind reference tensors and initialize bounded momentum/tensor
-        caches.
-
-        Args:
-            adc (KRADCBase): Reference with initialized amplitude tuples and
-                energies.
-            eris (_ChemistsERIs, optional): Shared integrals; required only for
-                contraction terms that contain integral operands.
-            kshift (int): Sector used by response-tensor conservation
-                equations.
-            t1, t2 (tuple, optional): Override singles/doubles amplitude
-                tuples.
-                Missing higher-order entries may be None.
-
-        Returns:
-            None: Retain tensor references, momentum lookup tables and empty
-            LRU
-            caches. No full supercell tensor is constructed and no files are
-            owned.
-        """
+    def __init__(self, adc, eris=None, kshift=0, t1=None, t2=None,
+                 *, cache_bytes=None):
+        """Bind the reference and start empty momentum and tensor caches."""
         self.adc = adc
         backend = getattr(adc, 'tensor_backend', 'numpy')
         self.contract_batch = get_contract(backend)
+        # A caller may supply only DF factors and a subset of stored
+        # integrals. Give these the same lazy readers as a worker uses.
+        if eris is not None and not isinstance(eris, _ChemistsERIs):
+            blocks = {key: getattr(eris, key, None)
+                      for key in _ChemistsERIs.block_names}
+            eris = _ChemistsERIs(adc, blocks)
         self.eris = eris
         self.kshift = kshift
         self.nkpts = adc.nkpts
@@ -300,8 +196,12 @@ class MomentumContractions:
         self._plans_bytes = 0
         self._cache = OrderedDict()
         self._cache_bytes = 0
-        self._cache_limit = int(
-            min(128, max(1, adc.max_memory * 0.1)) * 1000000.0)
+        budget_mb = min(128, max(1, adc.max_memory * 0.1))
+        self._cache_limit = int(budget_mb * 1e6)
+        if cache_bytes is not None:
+            if cache_bytes < 0:
+                raise ValueError('cache_bytes must be nonnegative.')
+            self._cache_limit = min(self._cache_limit, cache_bytes)
 
     def gather(self, name, indices):
         """Read a batch from memory, a disk dataset or lazy DF blocks.
@@ -322,12 +222,12 @@ class MomentumContractions:
             if isinstance(array, np.ndarray):
                 return array[indices]
             if array.nbytes <= self._cache_limit // 3:
-                dense = self._cached(
+                dense = self._get_or_build(
                     ('dense', name), lambda: np.asarray(array))
                 return dense[indices]
-        return np.stack([self._block(name, k) for k in zip(*indices)])
+        return np.stack([self.get_block(name, k) for k in zip(*indices)])
 
-    def _sum(self, terms):
+    def sum_momenta(self, terms):
         r"""Evaluate an integer linear combination of k indices modulo the
         mesh.
 
@@ -350,7 +250,7 @@ class MomentumContractions:
                                  else self.neg[index]]
         return value
 
-    def _plan(self, equation, names, fixed):
+    def _plan_momenta(self, equation, names, fixed):
         r"""Enumerate allowed operand momenta for fixed external orbital
         labels.
 
@@ -376,7 +276,7 @@ class MomentumContractions:
             self._plans[key] = plans, cost
             return plans
         inputs = equation.split('->')[0].split(',')
-        equations = self.constraints(equation, names, self.kshift)
+        equations = self.momentum_constraints(equation, names, self.kshift)
         labels = set(''.join(inputs))
         plans = []
 
@@ -403,7 +303,7 @@ class MomentumContractions:
                 changed = False
                 for coefficients, rhs in equations:
                     missing = [x for x in coefficients if x not in known]
-                    total = self._sum((known[x], n) for x, n in
+                    total = self.sum_momenta((known[x], n) for x, n in
                                       coefficients.items() if x in known)
                     if not missing:
                         if total != rhs:
@@ -442,7 +342,7 @@ class MomentumContractions:
             self._plans_bytes += cost
         return plans
 
-    def _cached(self, key, build):
+    def _get_or_build(self, key, build):
         r"""Read or construct a tensor using the bounded least-recently-used
         cache.
 
@@ -475,7 +375,7 @@ class MomentumContractions:
         self._cache_bytes += value.nbytes
         return value
 
-    def _block(self, name, kpts):
+    def get_block(self, name, kpts):
         r"""Obtain one orbital block, caching only response-independent
         operands.
 
@@ -492,7 +392,7 @@ class MomentumContractions:
         if name.startswith('r'):
             return self._read_block(name, kpts)
         key = ('block', name, kpts)
-        return self._cached(key, lambda: self._read_block(name, kpts))
+        return self._get_or_build(key, lambda: self._read_block(name, kpts))
 
     def _read_block(self, name, kpts):
         r"""Select an energy, amplitude, response or integral orbital block.
@@ -522,16 +422,7 @@ class MomentumContractions:
             return tensor[kpts[0]]
         # These virtual blocks may need reconstruction from DF factors.
         if name == 'ovvv':
-            blocks = getattr(self.eris, 'ovvv_kpoint_normalized', None)
-            if blocks is None:
-                blocks = self.eris.ovvv
-            if blocks is not None:
-                return blocks[kpts[:3]]
-            # Reconstruct the block if only the DF factors are available.
-            kp, kq, kr = kpts[:3]
-            ks = self.kconserv[kp, kq, kr]
-            return einsum('Lpq,Lrs->pqrs', self.eris.Lov[kp, kq],
-                          self.eris.Lvv[kr, ks]) / self.nkpts
+            return self.eris.ovvv_kpoint_normalized[kpts[:3]]
         if name == 'vvvv':
             return self.eris.vvvv_kpoint_normalized[kpts[:3]]
         return getattr(self.eris, name)[kpts[:3]]
@@ -561,7 +452,7 @@ class MomentumContractions:
             >>> import numpy as np
             >>> from pyscf.pbc import gto, scf
             >>> from pyscf.pbc.adc import KRADCBase
-            >>> from pyscf.pbc.adc.lib import MomentumContractions
+            >>> from pyscf.pbc.adc.kadc_momentum import MomentumContractions
             >>> cell = gto.M(
             ...     atom='He 0 0 0',
             ...     a=np.eye(3) * 3,
@@ -576,17 +467,18 @@ class MomentumContractions:
             (1,)
         """
         coefficient, equation, names = term
-        conjugate = self.conjugations(equation, names, tuple(output_signs))
-        plans = self._plan(equation, names, fixed)
+        conjugate = self.conjugation_flags(
+            equation, names, tuple(output_signs))
+        plans = self._plan_momenta(equation, names, fixed)
         response = [i for i, name in enumerate(names) if name.startswith('r')]
         # Factor linear terms so Davidson vectors can share ground tensors.
         if len(response) == 1 and len(names) > 1:
-            return self._linear_contract(
+            return self._contract_linear_response(
                 term, fixed, conjugate, plans, response[0])
         # Sum weighted orbital contractions over allowed k-point assignments.
         value = None
         for momenta in plans:
-            operands = [self._block(name, ks)
+            operands = [self.get_block(name, ks)
                         for name, ks in zip(names, momenta)]
             if any(operand is None for operand in operands):
                 continue
@@ -599,7 +491,8 @@ class MomentumContractions:
                 value += coefficient * block
         return value
 
-    def _linear_contract(self, term, fixed, conjugate, plans, response):
+    def _contract_linear_response(self, term, fixed, conjugate, plans,
+                                  response):
         r"""Reuse a ground-only intermediate for a term linear in one response
         tensor.
 
@@ -615,7 +508,7 @@ class MomentumContractions:
             term (tuple): Coefficient, einsum equation and operand-name tuple.
             fixed (dict[str, int]): Fixed external momentum assignments.
             conjugate (sequence[bool]): Precomputed operand conjugation flags.
-            plans (list[tuple]): Allowed momentum assignments from _plan().
+            plans (list[tuple]): Allowed momentum assignments.
             response (int): Position of the sole r-prefixed operand in term.
 
         Returns:
@@ -659,7 +552,7 @@ class MomentumContractions:
                 # Sum the ground factors for this response momentum tuple.
                 intermediate = None
                 for momenta in assignments:
-                    operands = [self._block(
+                    operands = [self.get_block(
                         names[i], momenta[i]) for i in ground]
                     if any(x is None for x in operands):
                         continue
@@ -673,10 +566,10 @@ class MomentumContractions:
                 return intermediate
 
             # Apply the trial vector to the cached ground intermediate.
-            intermediate = self._cached(key, build)
+            intermediate = self._get_or_build(key, build)
             if intermediate is None:
                 continue
-            vector = self._block(names[response], response_kpts)
+            vector = self.get_block(names[response], response_kpts)
             block = einsum(final_eq, vector, intermediate)
             if value is None:
                 value = coefficient * block

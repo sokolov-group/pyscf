@@ -672,8 +672,13 @@ class DriverAPI(unittest.TestCase):
         mykradc = adc.KRADCIP(mf)
         with self.assertRaises(NotImplementedError):
             mykradc.method = 'adc(4)'
-            mykradc.ground_state_energy()
+        with self.assertRaises(TypeError):
+            mykradc.method = None
+        self.assertEqual(mykradc.method, 'adc(2)')
+        mykradc.set(method='ADC(2)-X')
+        self.assertEqual(mykradc.method, 'adc(2)-x')
         mykradc.method = 'ADC(2)'
+        self.assertEqual(mykradc.method, 'adc(2)')
         self.assertIsInstance(mykradc.ground_state_energy(), float)
         for kptlist in ([], [-1], [mykradc.nkpts], ['0']):
             with self.assertRaises(ValueError):

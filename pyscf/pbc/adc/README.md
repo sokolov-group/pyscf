@@ -86,7 +86,7 @@ flowchart TD
 
 | File | Where to look |
 | --- | --- |
-| [kadc_driver.py](kadc_driver.py) | `kernel` controls the run. `_init_guess` builds unit vectors or projects supplied vectors into the active space. |
+| [kadc_driver.py](kadc_driver.py) | Validates method names on assignment. `kernel` controls the run. `_init_guess` builds unit vectors or projects supplied vectors into the active space. |
 | [kadc_base.py](kadc_base.py) | `KRADCBase` prepares KRHF orbitals, frozen masks, padding and reference data. |
 | [kadc_sector.py](kadc_sector.py) | `_KRADCSector` defines the restricted excitation layout, property checks and hooks for sector workers. |
 | [kadc_ao2mo.py](kadc_ao2mo.py) | `AO2MO` transforms integrals in memory, on disk or by density fitting. `_ChemistsERIs` owns the resulting blocks. |
@@ -109,7 +109,7 @@ flowchart TD
     ee --> terms["kadc_ee_terms.py"]
     charged --> tensor["kadc_tensor.py"]
     ee --> tensor
-    charged --> context["lib.py · MomentumContractions"]
+    charged --> context["kadc_momentum.py · MomentumContractions"]
     batch --> context
 ```
 
@@ -121,8 +121,8 @@ flowchart TD
 | [kadc_rhf_ee.py](kadc_rhf_ee.py) | Neutral singlet momentum maps, particle–hole matrix, couplings, transition densities and oscillator strengths. |
 | [kadc_ee_terms.py](kadc_ee_terms.py) | Coefficients, index strings and operand names for neutral singles, matrix products and transition densities. |
 | [kadc_ee_batch.py](kadc_ee_batch.py) | Adds the neutral response momentum signs and evaluates EE terms in batches or by streaming. |
-| [lib.py](lib.py) | Validates settings. `MomentumContractions` resolves momentum constraints and caches plans and tensor blocks. Its `gather` method reads batches for all sectors. |
-| [kadc_tensor.py](kadc_tensor.py) | Selects the contraction backend. `start_sigma` forms shaped views of packed vectors and applies the singles block. |
+| [kadc_momentum.py](kadc_momentum.py) | `MomentumContractions` resolves momentum constraints and caches plans and tensor blocks. Its `gather` method reads batches for all sectors. |
+| [kadc_tensor.py](kadc_tensor.py) | Provides optimized `einsum` and selects the batch backend. `start_sigma` forms shaped views of packed vectors and applies the singles block. |
 
 ### Trace a worker request
 

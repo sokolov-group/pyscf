@@ -46,8 +46,8 @@ from pyscf.pbc import tools
 from pyscf.pbc.mp.kmp2 import padding_k_idx
 from pyscf.pbc.adc import kadc_rdm
 from pyscf.pbc.adc.kadc_sector import _KRADCSector
-from pyscf.pbc.adc.kadc_tensor import start_sigma
-from pyscf.pbc.adc.lib import MomentumContractions, check_implemented, einsum
+from pyscf.pbc.adc.kadc_tensor import einsum, start_sigma
+from pyscf.pbc.adc.kadc_momentum import MomentumContractions
 
 
 def _grids(n, rank, chunk):
@@ -121,9 +121,9 @@ def make_action(adc, eris, shift, singles, madelung):
     if batch_size < 1:
         return None
     batch_size = min(batch_size, adc.momentum_chunk_size or batch_size)
-    ctx = MomentumContractions(adc, eris, shift, t1=adc.t1 or (None, None),
-                               t2=adc.t2 or (None, None))
-    ctx._cache_limit = min(ctx._cache_limit, int(available * 0.1))
+    ctx = MomentumContractions(
+        adc, eris, shift, t1=adc.t1 or (None, None),
+        t2=adc.t2 or (None, None), cache_bytes=int(available * 0.1))
     apply_base = adc._apply_base
     apply_doubles = adc._apply_doubles
     apply_coupling = adc._apply_third
@@ -273,7 +273,6 @@ class _KRADCCharged(_KRADCSector):
             >>> intermediate.shape
             (2, 1, 1)
         """
-        self.method = check_implemented(self.method)
         if eris is None:
             eris = self.ao2mo()
         # Accumulate charged singles corrections in the orbital-energy block.
@@ -301,7 +300,6 @@ class _KRADCCharged(_KRADCSector):
             ndarray: Flat diagonal in Hartree. Inactive padded entries
             receive LARGE_DENOM so they cannot seed low-energy roots.
         """
-        self.method = check_implemented(self.method)
         if imds is None:
             imds = self.get_imds(eris=eris)
         pair, spectator = self._pair_and_spectator(self.e_occ, self.e_vir)
@@ -340,7 +338,6 @@ class _KRADCCharged(_KRADCSector):
         Returns:
             callable: Apply the charged Hamiltonian to a packed trial vector.
         """
-        self.method = check_implemented(self.method)
         if eris is None:
             eris = self.ao2mo()
         if imds is None:

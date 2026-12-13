@@ -24,6 +24,7 @@ import numpy as np
 
 from pyscf import lib
 from pyscf.pbc import adc, gto, scf
+from pyscf.pbc.adc.kadc_ao2mo import _ChemistsERIs
 from pyscf.pbc.adc import kadc_parallel, kadc_rhf_ee, kadc_solver
 
 
@@ -127,7 +128,7 @@ class SectorTests(unittest.TestCase):
                 options = kadc_parallel.settings(solver)
                 for key in ('oscillator_strength_mode', 'density_gv'):
                     self.assertEqual(key in options, cls is adc.KRADCEE)
-                reference = dict.fromkeys(kadc_parallel._BLOCKS)
+                reference = dict.fromkeys(_ChemistsERIs.block_names)
                 arrays = kadc_parallel.worker_arrays(solver, reference, None)
                 self.assertEqual(set(arrays), expected)
 

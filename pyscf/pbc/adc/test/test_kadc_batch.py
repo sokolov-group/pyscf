@@ -21,6 +21,7 @@ import unittest
 import numpy as np
 
 from pyscf.pbc import adc, gto, scf
+from pyscf.pbc.adc.kadc_momentum import MomentumContractions
 
 
 class BatchTests(unittest.TestCase):
@@ -83,6 +84,20 @@ class BatchTests(unittest.TestCase):
                 reference = model._get_adc3_ham(eris, shift)
                 np.testing.assert_allclose(
                     result, initial + reference, atol=2e-12, rtol=0)
+
+    def test_cache_budget(self):
+        """A zero budget must bypass the caches without changing results."""
+        model = self._model(adc.KRADCIP)
+        with model.ao2mo() as eris:
+            model.ground_state_energy(eris)
+            context = MomentumContractions(model, eris, cache_bytes=0)
+            term = (1., 'I->I', ('eo',))
+            energy = context.contract(term, {'I': 1}, (0,))
+            np.testing.assert_array_equal(energy, model.e_occ[1])
+            self.assertFalse(context._cache)
+            self.assertFalse(context._plans)
+            with self.assertRaises(ValueError):
+                MomentumContractions(model, eris, cache_bytes=-1)
 
     def test_invalid_backend(self):
         model = self._model(adc.KRADCIP)

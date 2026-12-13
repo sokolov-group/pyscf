@@ -25,8 +25,7 @@ from pyscf.lib import logger
 from pyscf.pbc.adc import kadc_ip_rdm
 from pyscf.pbc.adc.kadc_ao2mo import _ChemistsERIs
 from pyscf.pbc.adc.kadc_charged import _KRADCCharged
-from pyscf.pbc.adc.kadc_tensor import start_sigma
-from pyscf.pbc.adc.lib import check_implemented, einsum
+from pyscf.pbc.adc.kadc_tensor import einsum, start_sigma
 from pyscf.pbc.lib import kpts_helper
 
 
@@ -1054,8 +1053,6 @@ class KRADCIP(_KRADCCharged):
             >>> mykradcip.get_trans_moments_orbital(0, 0).shape
             (5,)
         """
-        self.method = check_implemented(self.method)
-
         method = self.method
         nkpts = self.nkpts
         nocc = self.nocc

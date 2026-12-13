@@ -20,7 +20,7 @@
 
 import numpy as np
 
-from pyscf.pbc.adc.lib import einsum
+from pyscf.pbc.adc.kadc_tensor import einsum
 
 
 def make_rdm1_eigenvectors(self, L, R, kshift, if_ss):

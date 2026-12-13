@@ -41,8 +41,6 @@ from pyscf.pbc.adc import kadc_solver
 from pyscf.pbc.adc.kadc_ao2mo import _ChemistsERIs
 from pyscf.pbc.adc.kadc_sector import _KRADCSector
 
-_BLOCKS = ('oooo', 'ovoo', 'oovv', 'ovov', 'ovvo', 'ovvv', 'vvvv',
-           'Lov', 'Lvv')
 _ORBITALS = ('mo_coeff', 'mo_energy', 'mo_occ')
 _THREADS = ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS',
             'BLIS_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS',
@@ -124,7 +122,7 @@ def reference_arrays(adc, eris, guess):
         except ValueError:  # Unequal orbital counts across k-points
             for k, array in enumerate(orbitals):
                 data[f'{name}-{k}'] = np.asarray(array)
-    for key in _BLOCKS:
+    for key in _ChemistsERIs.block_names:
         data[key] = getattr(eris, key, None)
     return {key: x for key, x in data.items() if x is not None}
 
@@ -133,7 +131,7 @@ def worker_arrays(adc, reference, shared):
     """Skip integral blocks that only the parent needs to build IMDS."""
     blocks = adc._worker_blocks()
     arrays = {key: value for key, value in reference.items()
-              if key not in _BLOCKS or key in blocks}
+              if key not in _ChemistsERIs.block_names or key in blocks}
     if isinstance(shared, tuple):
         for i, block in enumerate(shared):
             arrays[f'imds-{i}'] = block
@@ -239,9 +237,7 @@ def _worker(folder, cell, driver, frozen, options, jobs, nroots):
     adc.set(**options)
     adc.t1 = data.get('t1_2'), data.get('t1_3')
     adc.t2 = data['t2_1'], data.get('t2_2')
-    eris = _ChemistsERIs(adc)
-    for key in _BLOCKS:
-        setattr(eris, key, data.get(key))
+    eris = _ChemistsERIs(adc, data)
     shared = data.get('imds')
     if 'imds-0' in data:
         count = sum(key.startswith('imds-') for key in data)

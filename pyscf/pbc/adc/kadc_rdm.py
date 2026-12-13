@@ -21,7 +21,7 @@
 import numpy as np
 
 from pyscf.lib import logger
-from pyscf.pbc.adc.lib import check_implemented, einsum
+from pyscf.pbc.adc.kadc_tensor import einsum
 from pyscf.pbc.mp.kmp2 import get_frozen_mask, padded_mo_coeff, padding_k_idx
 
 
@@ -71,8 +71,6 @@ def make_ref_rdm1(adc, with_frozen=True, ao_repr=False):
         >>> mykradcbase.make_ref_rdm1(ao_repr=True).shape
         (2, 2, 2)
     """
-
-    adc.method = check_implemented(adc.method)
 
     t1 = adc.t1
     t2 = adc.t2

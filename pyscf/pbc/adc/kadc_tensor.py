@@ -24,6 +24,14 @@ from functools import lru_cache
 
 import numpy as np
 
+from pyscf import lib
+
+
+def einsum(subscripts, *operands, **kwargs):
+    """Use PySCF's optimized path unless the caller supplies one."""
+    kwargs.setdefault('optimize', True)
+    return lib.einsum(subscripts, *operands, **kwargs)
+
 
 def _numpy(equation, *arrays):
     """Contract host arrays, planning the path for three or more operands.

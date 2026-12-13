@@ -23,7 +23,7 @@ from functools import lru_cache
 import numpy as np
 
 from pyscf import lib
-from pyscf.pbc.adc.lib import MomentumContractions
+from pyscf.pbc.adc.kadc_momentum import MomentumContractions
 
 
 class EEContractions(MomentumContractions):
@@ -54,7 +54,7 @@ def _plan(equation, names, shift):
         residual conservation checks, in evaluation order.
     """
     inputs, output = equation.split('->')
-    constraints = EEContractions.constraints(equation, names, shift)
+    constraints = EEContractions.momentum_constraints(equation, names, shift)
     unknown = set(inputs.replace(',', '')) - set(output)
     # The third-order singles matrix has two independent particle-hole
     # pairs. Its two-index terms are diagonal in the spectator momentum.
@@ -115,12 +115,12 @@ def _assignments(context, equation, names, chunk, matrix):
         else:
             mesh[output[-1]] = fourth[grid[0], grid[2], grid[1]]
         for label, sign, rhs, terms in steps:
-            total = context._sum((mesh[x], c) for x, c in terms)
+            total = context.sum_momenta((mesh[x], c) for x, c in terms)
             value = context.add[rhs, context.neg[total]]
             mesh[label] = value if sign > 0 else context.neg[value]
         valid = np.ones(len(flat), dtype=bool)
         for coeff, rhs in checks:
-            total = context._sum((mesh[x], c) for x, c in coeff.items())
+            total = context.sum_momenta((mesh[x], c) for x, c in coeff.items())
             valid &= total == rhs
         if valid.any():
             axes = len(output) - 1
@@ -222,7 +222,7 @@ def _accumulate(context, terms, target, signs, matrix):
             _stream(context, term, target, signs)
             continue
         chunk = max(1, min(chunk, adc.momentum_chunk_size or chunk))
-        conjugate = context.conjugations(equation, names, signs)
+        conjugate = context.conjugation_flags(equation, names, signs)
         inputs, output = equation.split('->')
         batched = 'Z' + inputs.replace(',', ',Z') + '->Z' + output
         batches = _assignments(context, equation, names, chunk, matrix)

@@ -44,7 +44,6 @@ from pyscf.pbc.adc import kadc_amplitudes, kadc_ao2mo
 from pyscf.pbc.adc.kadc_driver import KADCBase
 from pyscf.pbc.adc.kadc_rdm import make_ref_rdm1
 from pyscf.pbc.adc.kadc_logging import log_table
-from pyscf.pbc.adc.lib import validate
 from pyscf.pbc.lib import kpts_helper
 from pyscf.pbc.mp.kmp2 import (
     _add_padding,
@@ -444,7 +443,8 @@ class KRADCBase(KADCBase):
         self._invalidate_orbitals()
         if self.mo_coeff is None or self.mo_occ is None:
             raise ValueError('MO coefficients and occupations are required.')
-        validate(self)
+        if self.verbose >= logger.WARN:
+            self.check_sanity()
         self._dump_orbital_info()
         # Use the same MO integrals for amplitudes and correlation energy.
         if eris is None:

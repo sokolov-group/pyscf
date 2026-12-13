@@ -28,8 +28,7 @@ from pyscf.lib import logger
 from pyscf.pbc.adc import kadc_ee_batch, kadc_ee_terms
 from pyscf.pbc.adc.kadc_ao2mo import _ChemistsERIs
 from pyscf.pbc.adc.kadc_sector import _KRADCSector
-from pyscf.pbc.adc.kadc_tensor import start_sigma
-from pyscf.pbc.adc.lib import check_implemented, einsum
+from pyscf.pbc.adc.kadc_tensor import einsum, start_sigma
 from pyscf.pbc.lib import kpts_helper
 
 
@@ -258,7 +257,6 @@ class KRADCEE(_KRADCSector):
             >>> M.shape
             (2, 2)
         """
-        self.method = check_implemented(self.method)
         if eris is None:
             eris = self.ao2mo()
         # Accumulate each requested order in the same particle-hole tensor.
@@ -710,7 +708,6 @@ class KRADCEE(_KRADCSector):
             >>> bool(np.allclose(diagonal[:mykradcee.n_singles], M.diagonal()))
             True
         """
-        self.method = check_implemented(self.method)
         if M_ab is None:
             M_ab = self.get_imds(eris, kshift)
         dtype = np.result_type(self.t2[0], M_ab)
@@ -787,8 +784,6 @@ class KRADCEE(_KRADCSector):
             >>> sigma.shape
             (10,)
         """
-
-        self.method = check_implemented(self.method)
 
         n_singles = self.n_singles
         if eris is None:
@@ -1240,7 +1235,7 @@ def _block_couplings(eris, context, maps):
             ka = kshift_ia[kJ]
             kl = kshift_ai[kD]
             if eris.ovvv is None:
-                ovvv = context._block('ovvv', (kI, kC, ka, kD))
+                ovvv = context.get_block('ovvv', (kI, kC, ka, kD))
             else:
                 ovvv = eris.ovvv[kI, kC, ka]
             ovoo = eris.ovoo[kI, kC, kJ]

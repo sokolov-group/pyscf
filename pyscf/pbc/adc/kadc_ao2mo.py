@@ -35,7 +35,7 @@ import numpy as np
 from pyscf import lib
 from pyscf.ao2mo import _ao2mo
 from pyscf.lib import logger
-from pyscf.pbc.adc.lib import einsum
+from pyscf.pbc.adc.kadc_tensor import einsum
 from pyscf.pbc.df import FFTDF, df
 
 
@@ -196,18 +196,15 @@ class _ChemistsERIs:
         (1, 1, 1, 1)
     """
 
-    def __init__(self, adc):
-        r"""Initialize integral metadata without allocating any integral
-        tensors.
+    block_names = ('oooo', 'ovoo', 'oovv', 'ovov', 'ovvo', 'ovvv', 'vvvv',
+                   'Lov', 'Lvv')
 
-        Args:
-            adc (KRADCBase): Reference supplying orbital counts, k points and
-                dtype.
+    def __init__(self, adc, blocks=None):
+        """Bind integral metadata and optional borrowed blocks.
 
-        Returns:
-            None: All integral and DF-factor attributes initially contain None.
-            allocate() or an AO2MO backend populates the required storage
-            later.
+        blocks maps integral names to arrays or datasets. Workers can
+        reopen just the required blocks without copying the data or
+        taking ownership of the parent's scratch files.
         """
         self.nocc = adc.nocc
         self.nvir = adc.nmo - adc.nocc
@@ -215,9 +212,9 @@ class _ChemistsERIs:
         self.kconserv = adc.khelper.kconserv
         self.dtype = np.result_type(*[c.dtype for c in adc.mo_coeff])
         self.feri = None  # Integral scratch file.
-        self.Lov = self.Lvv = self.Lpq_mo = None
-        for name in ('oooo', 'oovv', 'ovoo', 'ovov', 'ovvo', 'ovvv', 'vvvv'):
-            setattr(self, name, None)
+        self.Lpq_mo = None
+        for name in self.block_names:
+            setattr(self, name, None if blocks is None else blocks.get(name))
 
     def allocate(self, names, outcore=False):
         r"""Allocate selected four-index blocks in memory or in one scratch
