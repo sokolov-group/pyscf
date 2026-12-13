@@ -12,7 +12,7 @@ import weakref
 import numpy as np
 
 from pyscf.pbc import adc, gto, scf
-from pyscf.pbc.adc import kadc_ao2mo, kadc_base, kadc_logging
+from pyscf.pbc.adc import kadc_ao2mo, kadc_rhf, kadc_logging
 from pyscf.pbc.adc.kadc_rhf_ea_stream import contract_virtual_ladder
 from pyscf.pbc.scf.hf import INVALID_ORBITAL_ENERGY
 
@@ -77,7 +77,7 @@ class DriverAPI(unittest.TestCase):
         test_input_validation: Check method normalization and invalid
             root/sector inputs.
         test_solver_uses_sector_guess_helpers: Check that each sector routes
-            default and supplied guesses through _init_guess and reproduces
+            default and supplied guesses through get_init_guess and reproduces
             converged roots from supplied vectors.
         test_sector_intermediates_and_transitions: Check intermediate reuse and
             root layout across two transfers.
@@ -314,6 +314,12 @@ class DriverAPI(unittest.TestCase):
         densities = model.make_rdm1(root=[[0], [0]], if_ss=True)
         np.testing.assert_allclose(model.rdm1_ss, densities[1][0], atol=1e-10)
 
+    def test_fno_cutoff_lengths(self):
+        """Reject unequal scans before changing the orbital space."""
+        model = adc.KRADCIPFNO(mf)
+        with self.assertRaisesRegex(ValueError, 'same length'):
+            model._scan_thresholds([1e-4, 1e-5], [0.9], None)
+
     def test_fno_single_nonzero_sector(self):
         """A physical sector ID need not equal its result row."""
         model = adc.KRADCIPFNO(mf).set(ref_state=([0], [1]))
@@ -426,8 +432,6 @@ class DriverAPI(unittest.TestCase):
                     method='ADC(2)', verbose=0, stdout=None, nkpts=nkpts,
                     n_singles=n_singles, doubles_shape=shape,
                     vector_size=lambda: vector_size,
-                    _pair_and_spectator=solver_type._pair_and_spectator,
-                    _pole_sign=solver_type._pole_sign,
                     e_occ=e_occ, e_vir=e_vir,
                     khelper=SimpleNamespace(kconserv=kconserv),
                     nmo=nocc+nvir, frozen=None,
@@ -510,7 +514,7 @@ class DriverAPI(unittest.TestCase):
         occupations = [values.copy() for values in model.mo_occ]
         expected = ([[0], [1, 2], [3, 4], [5]], [[0], [1], [2], [3]])
         for kpt in range(model.nkpts):
-            masks = kadc_base.mo_splitter(model, np.int64(kpt))
+            masks = kadc_rhf.mo_splitter(model, np.int64(kpt))
             self.assertEqual(len(masks), 4)
             for mask in masks:
                 self.assertEqual(mask.ndim, 1)
@@ -522,15 +526,15 @@ class DriverAPI(unittest.TestCase):
                 expected[kpt])
             np.testing.assert_array_equal(model.mo_occ[kpt], occupations[kpt])
         self.assertEqual(
-            [x.tolist() for x in kadc_base.orbital_number_lists(model)],
+            [x.tolist() for x in kadc_rhf.orbital_number_lists(model)],
             [[1, 1], [2, 1], [2, 1], [0, 0], [1, 1]])
         np.testing.assert_array_equal(
-            kadc_base.mo_splitter(model), kadc_base.mo_splitter(model, 0))
+            kadc_rhf.mo_splitter(model), kadc_rhf.mo_splitter(model, 0))
         for invalid in (-1, model.nkpts):
             with self.assertRaises(IndexError):
-                kadc_base.mo_splitter(model, invalid)
+                kadc_rhf.mo_splitter(model, invalid)
         with self.assertRaises(TypeError):
-            kadc_base.mo_splitter(model, 0.5)
+            kadc_rhf.mo_splitter(model, 0.5)
 
     def test_ground_state_and_amplitudes(self):
         r"""Check scalar reference energies, stored amplitudes and correlation
@@ -638,7 +642,7 @@ class DriverAPI(unittest.TestCase):
         mykradc = adc.KRADCIP(mf)
         for name in ('type_', 'method_type'):
             self.assertFalse(hasattr(mykradc, name))
-            with self.assertRaisesRegex(AttributeError, 'Select a sector'):
+            with self.assertRaisesRegex(AttributeError, 'Select an ADC type'):
                 setattr(mykradc, name, 'ee')
         coeff = mykradc.padded_coeff
         self.assertIs(coeff, mykradc.padded_coeff)
@@ -689,14 +693,14 @@ class DriverAPI(unittest.TestCase):
 
     def test_solver_uses_sector_guess_helpers(self):
         """Check that each sector routes default and supplied guesses through
-        _init_guess and reproduces converged roots from supplied vectors.
+        get_init_guess and reproduces converged roots from supplied vectors.
         """
         mykradc = adc.KRADCIP(mf)
         mykradc.compute_properties = False
         mykradc.ground_state_energy()
         for solver_type in (adc.KRADCIP, adc.KRADCEA, adc.KRADCEE):
             mykradc_es = solver_type(mykradc)
-            helper = '_init_guess'
+            helper = 'get_init_guess'
             with (
                 self.subTest(sector=type(mykradc_es).__name__),
                 mock.patch.object(

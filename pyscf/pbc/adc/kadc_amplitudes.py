@@ -27,10 +27,10 @@ from pyscf import lib
 from pyscf.lib import logger
 from pyscf.pbc import tools
 from pyscf.pbc.adc.kadc_ao2mo import _ChemistsERIs
-from pyscf.pbc.mp.kmp2 import padding_k_idx
-from pyscf.pbc.adc.kadc_tensor import einsum
+from pyscf.pbc.adc.kadc_momentum import MomentumContractions, einsum
 from pyscf.pbc.cc.kccsd_rhf import _get_epq
 from pyscf.pbc.lib import kpts_helper
+from pyscf.pbc.mp.kmp2 import padding_k_idx
 
 
 def second_order_doubles(adc, eris, t2, ladder, out, occ, vir):
@@ -554,7 +554,6 @@ def amplitudes(self, eris=None):
         # singles.
         if (self.method == "adc(3)"
                 and self.approx_trans_moments is False):
-            from pyscf.pbc.adc.kadc_momentum import MomentumContractions
             context = MomentumContractions(
                 self, eris, t1=(t1_2, None), t2=(t2_1, t2_2))
             t1_3 = np.zeros_like(t1_2)

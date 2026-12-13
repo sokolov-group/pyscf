@@ -37,9 +37,8 @@ import numpy as np
 from pyscf import lib
 from pyscf.lib import logger
 from pyscf.pbc import gto
-from pyscf.pbc.adc import kadc_solver
+from pyscf.pbc.adc import kadc_driver
 from pyscf.pbc.adc.kadc_ao2mo import _ChemistsERIs
-from pyscf.pbc.adc.kadc_sector import _KRADCSector
 
 _ORBITALS = ('mo_coeff', 'mo_energy', 'mo_occ')
 _THREADS = ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS',
@@ -48,10 +47,11 @@ _THREADS = ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS',
 
 
 def _worker_class(name):
-    """Only public restricted sector classes can be rebuilt in a worker."""
+    """Rebuild only public restricted excitation drivers in a worker."""
     from pyscf.pbc import adc
     cls = vars(adc).get(name)
-    if isinstance(cls, type) and issubclass(cls, _KRADCSector):
+    drivers = (adc.KRADCIP, adc.KRADCEA, adc.KRADCEE)
+    if isinstance(cls, type) and issubclass(cls, drivers):
         return cls
     return None
 
@@ -218,7 +218,7 @@ def solve(adc, arrays, jobs, nroots, workers, results):
                 if output:
                     adc.stdout.write(output)
         for i, _, _ in jobs:
-            kadc_solver.read_result(folder / f'root-{i}.npz', results, i)
+            kadc_driver.read_result(folder / f'root-{i}.npz', results, i)
 
 
 def _worker(folder, cell, driver, frozen, options, jobs, nroots):
@@ -248,11 +248,11 @@ def _worker(folder, cell, driver, frozen, options, jobs, nroots):
         except FileNotFoundError:
             continue
         guess = data['guess'][i] if 'guess' in data else None
-        row = kadc_solver.solve_one(adc, eris, shared, shift, nroots, guess)
+        row = kadc_driver.solve_kpoint(adc, eris, shared, shift, nroots, guess)
         np.savez(folder / f'root-{i}.npz', *row)
-        kadc_solver.save_result(checkpoint, row)
+        kadc_driver.save_result(checkpoint, row)
         del row
-        adc._reset_sector_cache()
+        adc._reset_momentum_cache()
 
 
 if __name__ == '__main__':

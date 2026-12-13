@@ -13,16 +13,16 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-r"""Restricted periodic ADC reference, sector solvers and FNO constructors.
+r"""Restricted periodic ADC reference, excitation solvers and FNO constructors.
 
-Use KRADCIP, KRADCEA or KRADCEE to select the excitation sector. All accept a
+Use KRADCIP, KRADCEA or KRADCEE to select the ADC type. All accept a
 KRHF reference, a periodic Cell (Gamma by default), or another periodic ADC
 object. KRADCBase computes reference amplitudes and correlation energies.
 KADCBase is the abstract driver interface for additional reference families.
 For frozen natural orbitals, select KRADCIPFNO, KRADCEAFNO or KRADCEEFNO.
 """
 from pyscf.pbc.adc.kadc_driver import KADCBase
-from pyscf.pbc.adc.kadc_base import KRADCBase
+from pyscf.pbc.adc.kadc_rhf import KRADCBase
 from pyscf.pbc.adc.kadc_rhf_ip import KRADCIP
 from pyscf.pbc.adc.kadc_rhf_ea import KRADCEA
 from pyscf.pbc.adc.kadc_rhf_ee import KRADCEE

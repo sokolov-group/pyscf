@@ -19,9 +19,9 @@
 r"""Restricted ADC reference, orbital padding and ground-state amplitudes.
 
 KADCBase in kadc_driver owns the spin-independent workflow. KRADCBase
-binds the restricted reference. The IP and EA drivers inherit their
-charged conventions from _KRADCCharged. KRADCEE defines its own neutral
-action and properties.
+binds the restricted reference. IP, EA and EE inherit directly from it.
+They bind the vector utilities below and define their own spin metrics,
+Hamiltonians and transition operators.
 
 Ground-state correlation energies are in Hartree per primitive cell.
 Excitation roots are in Hartree and follow the selected kptlist.
@@ -36,9 +36,11 @@ from types import SimpleNamespace
 import copy
 
 import numpy as np
+from scipy.linalg import eigh
 
 from pyscf import lib
 from pyscf.lib import logger
+from pyscf.lib.parameters import LOOSE_ZERO_TOL
 from pyscf.pbc import df, gto, scf
 from pyscf.pbc.adc import kadc_amplitudes, kadc_ao2mo
 from pyscf.pbc.adc.kadc_driver import KADCBase
@@ -83,7 +85,7 @@ def mo_splitter(myadc, kpt=0):
         six-orbital model, and display the four masks:
 
         >>> import numpy as np
-        >>> from pyscf.pbc.adc.kadc_base import mo_splitter
+        >>> from pyscf.pbc.adc.kadc_rhf import mo_splitter
         >>> from types import SimpleNamespace
         >>> model = SimpleNamespace(
         ...     nkpts=1,
@@ -127,7 +129,7 @@ def orbital_number_lists(myadc):
         One occupied MO, one active virtual MO and one removed virtual MO:
 
         >>> import numpy as np
-        >>> from pyscf.pbc.adc.kadc_base import orbital_number_lists
+        >>> from pyscf.pbc.adc.kadc_rhf import orbital_number_lists
         >>> from pyscf.pbc.scf.hf import INVALID_ORBITAL_ENERGY
         >>> from types import SimpleNamespace
         >>> model = SimpleNamespace(
@@ -170,7 +172,7 @@ class KRADCBase(KADCBase):
         mf (KRHF, Cell or KRADCBase): Periodic reference. A Cell creates a
             density-fitted KRHF at Gamma, with SCF deferred until needed.
             Converting an ADC shares common reference data and amplitudes while
-            clearing sector results and caches. Shared scratch arrays remain
+            clearing root results and caches. Shared scratch arrays remain
             readable if either object recomputes its reference.
         frozen (int or sequence, optional): KMP2 frozen-space specification;
             None inherits the source setting when converting an ADC.
@@ -270,7 +272,7 @@ class KRADCBase(KADCBase):
         'if_heri_eris', 'eris', 'if_naf', 'thresh_naf', 'if_corr',
         'imds',
     }
-    _sector_choices = 'KRADCIP, KRADCEA or KRADCEE'
+    _adc_types = 'KRADCIP, KRADCEA or KRADCEE'
     incore_complete = False
     approx_trans_moments = True
     keep_exxdiv = False
@@ -278,7 +280,7 @@ class KRADCBase(KADCBase):
     if_naf = False
     if_corr = True
 
-    # Only common reference data survive a sector conversion.
+    # Only common reference data survive an ADC type change.
     _reference_keys = _keys - {'E', 'U', 'X', 'P', 'converged',
                                'chunk_size'}
 
@@ -303,12 +305,12 @@ class KRADCBase(KADCBase):
         Returns:
             None: Set ADC(2) defaults for a new SCF/Cell reference. ADC
             conversion preserves common settings and reference data, clears
-            sector results and caches, and shares the amplitude-storage owner
+            root results and caches, and shares the amplitude-storage owner
             to keep scratch arrays alive without retaining the source solver.
             Mutable reference bookkeeping is copied independently.
 
         Examples:
-            Construct from a Cell and convert sectors without running SCF.
+            Construct from a Cell and change ADC type without running SCF.
             The lattice length below is in Angstrom:
 
             >>> import numpy as np
@@ -327,10 +329,9 @@ class KRADCBase(KADCBase):
             self._init_from_adc(mf, frozen, mo_coeff, mo_occ, mo_energy, kpts)
         else:
             self._init_from_scf(mf, frozen, mo_coeff, mo_occ, mo_energy, kpts)
-            self._init_defaults()
-        # Both construction paths start with empty orbital/sector caches.
+        # Both construction paths start with empty orbital and momentum caches.
         self._padded_orbitals = None
-        self._clear_excitations()
+        self._set_results()
 
     def _init_from_adc(self, mf, frozen, mo_coeff, mo_occ, mo_energy, kpts):
         """Share a reference unless the new driver overrides its orbitals."""
@@ -338,7 +339,20 @@ class KRADCBase(KADCBase):
             raise ValueError(
                 'Supply kpts only with a Cell; an ADC object inherits '
                 'the k-point mesh of its reference.')
-        self._init_from_ground_state(mf)
+        # Share the reference arrays and copy per-solver bookkeeping below.
+        missing = object()
+        for key in self._reference_keys:
+            value = getattr(mf, key, missing)
+            if value is not missing and value is not getattr(
+                    type(self), key, missing):
+                setattr(self, key, value)
+        for key in ('_scf', '_nocc', '_nmo', '_nvir', '_chunk_size',
+                    '_chunk_size_manual', 'stdout', 'verbose', 'max_memory'):
+            setattr(self, key, getattr(mf, key))
+        self.imds = copy.copy(mf.imds)
+        self.frozen = copy.deepcopy(mf.frozen)
+        self._amp_storage = getattr(mf, '_amp_storage', None)
+
         overrides = {'frozen': frozen, 'mo_coeff': mo_coeff,
                      'mo_occ': mo_occ, 'mo_energy': mo_energy}
         if any(value is not None for value in overrides.values()):
@@ -397,8 +411,6 @@ class KRADCBase(KADCBase):
             self.mo_energy = [np.asarray(e)[v]
                               for e, v in zip(self.mo_energy, valid)]
 
-    def _init_defaults(self):
-        """Initialize solver controls and empty reference buffers."""
         self._init_solver('adc_kadc_RADC_')
         self._nocc = self._nmo = self._nvir = None
         self.t1 = self.t2 = self.e_corr = None
@@ -449,7 +461,8 @@ class KRADCBase(KADCBase):
             eris = self.ao2mo()
         self.amplitudes(eris)
         self.correlation_energy(eris)
-        self._finalize()
+        logger.note(self, 'MP%s correlation energy per cell (Eh) = %.8f',
+                    self.method[4], self.e_corr)
         if self.if_heri_eris:
             self.eris = eris
         return eris
@@ -478,7 +491,7 @@ class KRADCBase(KADCBase):
             KRADCBase: This object, for PySCF method chaining.
 
         Examples:
-            For an initialized sector solver, call ``solver.dump_flags()``.
+            For an initialized ADC solver, call ``solver.dump_flags()``.
         """
         log = logger.new_logger(self, verbose)
         log.info('******** %s / %s ********', type(self).__name__, self.method)
@@ -490,39 +503,7 @@ class KRADCBase(KADCBase):
                  self.max_memory, lib.current_memory()[0])
         return self
 
-    def ao2mo(self, backend=None):
-        r"""Return active-space MO integrals using :class:`kadc_ao2mo.AO2MO`.
-
-        Args:
-            backend (str, optional): Override integral_backend for this call.
-
-        Returns:
-            _ChemistsERIs: The owner of arrays, DF factors and scratch files.
-
-        Raises:
-            ValueError: The requested integral backend is unknown.
-
-        Examples:
-            Create the two-k-point helium reference below; lattice vectors
-            are in Angstrom and energies are in Hartree:
-
-            >>> import numpy as np
-            >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import KRADCBase
-            >>> cell = gto.M(
-            ...     atom='He 0 0 0',
-            ...     a=np.eye(3) * 3,
-            ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
-            ...     verbose=0)
-            >>> kmf = scf.KRHF(
-            ...     cell, cell.make_kpts([1, 1, 2]),
-            ...     exxdiv=None).density_fit().run()
-            >>> mykradcbase = KRADCBase(kmf)
-            >>> with mykradcbase.ao2mo('density_fit') as eris:
-            ...     print(eris.ovov.shape)
-            (2, 2, 2, 1, 1, 1, 1)
-        """
-        return kadc_ao2mo.ao2mo(self, backend)
+    ao2mo = kadc_ao2mo.ao2mo
 
     def _ensure_reference(self):
         r"""Run the underlying KRHF if necessary and fill missing orbital data.
@@ -566,16 +547,6 @@ class KRADCBase(KADCBase):
     amplitudes = kadc_amplitudes.amplitudes
     correlation_energy = kadc_amplitudes.correlation_energy
 
-    def _finalize(self):
-        r"""Log the computed reference correlation energy per primitive cell.
-
-        Returns:
-            KRADCBase: This object with e_corr stored in Hartree per cell.
-        """
-        logger.note(self, 'MP%s correlation energy per cell (Eh) = %.8f',
-                    self.method[4], self.e_corr)
-        return self
-
     _close_amp_scratch = kadc_amplitudes._close_amp_scratch
     _contract_ladder = kadc_amplitudes._contract_ladder
 
@@ -597,32 +568,6 @@ class KRADCBase(KADCBase):
             self._padded_orbitals = (coeff, energy[:, :self.nocc],
                                     energy[:, self.nocc:])
         return self._padded_orbitals
-
-    def _init_from_ground_state(self, adc):
-        r"""Copy shared reference data and its amplitude-storage owner.
-
-        Args:
-            adc (KRADCBase): Reference or sector solver to convert.
-
-        Returns:
-            None: Preserve common reference/settings attributes and dimensional
-            overrides. Copy mutable bookkeeping and share the amplitude-storage
-            owner without retaining the source solver. Sector results, caches
-            and FNO-only settings are excluded from the converted object.
-        """
-        # Share the reference arrays and copy per-solver bookkeeping below.
-        missing = object()
-        for key in self._reference_keys:
-            value = getattr(adc, key, missing)
-            if value is not missing and value is not getattr(
-                    type(self), key, missing):
-                setattr(self, key, value)
-        for key in ('_scf', '_nocc', '_nmo', '_nvir', '_chunk_size',
-                    '_chunk_size_manual', 'stdout', 'verbose', 'max_memory'):
-            setattr(self, key, getattr(adc, key))
-        self.imds = copy.copy(adc.imds)
-        self.frozen = copy.deepcopy(adc.frozen)
-        self._amp_storage = getattr(adc, '_amp_storage', None)
 
     def ground_state_energy(self, eris=None):
         r"""Compute and store reference amplitudes and correlation energy.
@@ -780,3 +725,194 @@ class KRADCBase(KADCBase):
     get_nocc = get_nocc
 
     get_nmo = get_nmo
+
+    def _parallel_backend(self):
+        """Use the restricted orbital and amplitude layout in subprocesses."""
+        from pyscf.pbc.adc import kadc_parallel
+        return kadc_parallel
+
+    def _result_dtype(self):
+        """Infer the root and transition dtype from first-order doubles."""
+        return np.result_type(self.t2[0])
+
+    _worker_options = ()
+
+    def _prepare_worker_arrays(self, arrays):
+        """Optionally pack additional blocks before sharing worker arrays."""
+
+
+# Vector and Davidson operations bound by the excitation classes.
+@property
+def n_singles(self):
+    """Number of packed singles entries, including padding."""
+    return int(np.prod(self.singles_shape))
+
+
+@property
+def n_doubles(self):
+    """Number of packed doubles entries, including padding."""
+    return int(np.prod(self.doubles_shape))
+
+
+def vector_size(self):
+    """Number of entries in a packed singles-then-doubles vector."""
+    return self.n_singles + self.n_doubles
+
+
+def renormalize_eigenvectors(self, kshift, U, nroots=None):
+    r"""Normalize charged eigenvectors in the spin-adapted ADC metric.
+
+    For IP and EA the metric is :math:`U_1^\dagger U_1+2U_2^\dagger U_2
+    -U_2^\dagger P U_2`, where P exchanges the two
+    holes (IP) or particles (EA), including their k indices. EE calls
+    this routine on a copy with its own singlet overlap.
+
+    Args:
+        kshift (int): Momentum sector fixing the exchange partner.
+        U (ndarray): Writable floating or complex eigenvectors of shape
+            (vector_size(), nroots). Columns must have nonzero metric norm.
+            This routine scales U in place.
+        nroots (int, optional): Column count. Defaults to self.nroots.
+
+    Returns:
+        ndarray: Normalized columns reshaped to (vector_size(), nroots).
+        The result shares the mutated input data.
+
+    Examples:
+        >>> import numpy as np
+        >>> from pyscf.pbc import gto, scf
+        >>> from pyscf.pbc.adc import KRADCIP
+        >>> cell = gto.M(
+        ...     atom='He 0 0 0',
+        ...     a=np.eye(3) * 3,
+        ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
+        ...     verbose=0)
+        >>> kmf = scf.KRHF(
+        ...     cell, cell.make_kpts([1, 1, 2]),
+        ...     exxdiv=None).density_fit().run()
+        >>> mykradcip = KRADCIP(kmf).run(0)
+        >>> vectors = np.zeros((mykradcip.vector_size(), 1), dtype=complex)
+        >>> vectors[0, 0] = 2
+        >>> normalized = mykradcip.renormalize_eigenvectors(0, vectors, 1)
+        >>> float(abs(normalized[0, 0]))
+        1.0
+    """
+    if nroots is None:
+        nroots = self.nroots
+    if U.shape != (self.vector_size(), nroots):
+        raise ValueError(
+            'Eigenvectors must have shape (vector_size, nroots).')
+    for column in U.T:
+        norm_sq = self._metric_overlap(kshift, column, column).real
+        if norm_sq <= LOOSE_ZERO_TOL:
+            raise ValueError('Cannot normalize a zero-norm ADC vector.')
+        column /= np.sqrt(norm_sq)
+    return U
+
+
+def resolve_degenerate_poles(adc, kshift, energies, vectors, amplitudes):
+    """Choose metric-orthonormal roots ordered by decreasing strength.
+
+    Davidson can return nonorthogonal right eigenvectors inside a
+    degenerate eigenspace. Diagonalize the transition overlap in the
+    small root space using the charged metric as its Gram matrix.
+    This fixes a reproducible strength convention within a complete
+    multiplet. Rotate both the states and their transition amplitudes.
+    """
+    if energies is None:
+        return
+    energies = np.asarray(energies)
+    if energies.shape != (vectors.shape[1],):
+        raise ValueError('Expected one energy per root.')
+    # Only rotate numerical degeneracies, never use the much looser
+    # Davidson convergence threshold to merge nearby physical poles.
+    start = 0
+    while start < len(energies):
+        stop = start + 1
+        while (stop < len(energies) and
+               abs(energies[stop] - energies[start]) <= 1e-10):
+            stop += 1
+        if stop - start > 1:
+            roots = vectors[:, start:stop]
+            poles = amplitudes[:, start:stop]
+            gram = np.array([
+                [adc._metric_overlap(kshift, u, v) for v in roots.T]
+                for u in roots.T])
+            _, rotation = eigh(poles.conj().T @ poles, gram)
+            rotation = rotation[:, ::-1]
+            roots[:] = roots @ rotation
+            poles[:] = poles @ rotation
+        start = stop
+
+def _worker_extra_bytes(self, itemsize):
+    """Reserve space for charged momentum batches of four-index ERIs."""
+    return itemsize * self.nkpts**2 * self.nmo**4
+
+
+def _project_guess(self, vector, kshift):
+    """Remove frozen and padded orbitals from a restricted trial vector."""
+    split = self.n_singles
+    singles = vector[:split]
+    doubles = vector[split:].reshape(self.doubles_shape)
+    singles, doubles = self._mask_frozen(singles, doubles, kshift,
+                                         const=0.0)
+    vector[:split] = singles
+    vector[split:] = doubles.ravel()
+
+
+def gen_matvec(self, kshift, imds=None, eris=None):
+    r"""Prepare an IP or EA action and diagonal from the same MO integrals.
+
+    Args:
+        kshift (int): Momentum sector.
+        imds (ndarray, optional): Singles intermediate; None builds it for
+            kshift. Charged intermediates contain all one-particle momenta.
+        eris (_ChemistsERIs, optional): Open active integral owner. None
+            transforms once, then reuses it for the action and diagonal.
+
+    Returns:
+        tuple[callable, ndarray]: Matrix action sigma(r) and flat diagonal,
+        each using the same singles intermediate and active orbital layout.
+        Keep any supplied integral owner open while using the action.
+
+    Examples:
+        After preparing the ground state, use the same integrals to
+        form the action and its diagonal::
+
+            action, diagonal = solver.gen_matvec(0, eris=eris)
+            sigma = action(trial_vector)
+    """
+    if eris is None:
+        eris = self.ao2mo()
+    if imds is None:
+        imds = self.get_imds(eris=eris, kshift=kshift)
+    return (self.matvec(kshift, imds, eris),
+            self.get_diag(kshift, imds, eris))
+
+
+def _shared_imds(self, eris):
+    """Build the singles intermediate shared by all charged k sectors.
+
+    Args:
+        eris: MO integrals for the active restricted reference.
+
+    Returns:
+        ndarray: All 1h-1h (IP) or 1p-1p (EA) blocks indexed by external
+        momentum. Each sector selects its own block before iteration.
+    """
+    return self.get_imds(eris)
+
+
+def _transition_shape(self, nroots):
+    """Return the orbital-by-root shape of the charged amplitudes."""
+    return (self.nmo, nroots)
+
+
+def _prepare_root_vectors(self, kshift, roots):
+    """Expose writable columns so saved roots match their pole strengths.
+
+    Without properties, keep the original Davidson vectors. With
+    properties, preserve the normalized basis chosen for degenerate
+    roots in both the stored vectors and spectroscopic amplitudes.
+    """
+    return roots.T if self.compute_properties else None

@@ -21,7 +21,7 @@
 import numpy as np
 
 from pyscf.lib import logger
-from pyscf.pbc.adc.kadc_tensor import einsum
+from pyscf.pbc.adc.kadc_momentum import einsum
 from pyscf.pbc.mp.kmp2 import get_frozen_mask, padded_mo_coeff, padding_k_idx
 
 
@@ -172,7 +172,7 @@ def _add_third_order_density(adc, rdm1):
 
 
 def _add_doubles_density(adc, rdm1, *, kshift=None, weight=1, L2=None,
-                         R1=None):
+                         R1=None, add_mixed=None):
     """Trace first-order doubles once per occupied momentum.
 
     The reference uses a half-density and adds its adjoint later.
@@ -206,7 +206,7 @@ def _add_doubles_density(adc, rdm1, *, kshift=None, weight=1, L2=None,
             'kKijBa,kKijaA->KAB', direct, exchange.conj())
         if charged:
             exchanged[ki] = exchange[:, kshift]
-            adc._density.add_mixed_block(ov, ki, kshift, L2, R1, direct)
+            add_mixed(ov, ki, kshift, L2, R1, direct)
         del direct, exchange
 
     if charged:
@@ -267,91 +267,8 @@ def make_rdm1_eigenvectors(self, L, R, kshift, if_ss):
     R1, R2 = right[:split], right[split:].reshape(shape)
 
     rdm1 = np.zeros((self.nkpts, nmo, nmo), dtype=np.complex128)
-    # IP retains the reordered left doubles, EA a fixed amplitude slice.
-    partner = self._density.add_vector_terms(
-        self, rdm1, kshift, L1, L2, R1, R2)
-    weight = np.dot(L1, R1)
-    if if_ss:
-        rdm1[:, :nocc, :nocc] += np.eye(nocc)
-        weight += 1
-
-    exchanged = _add_doubles_density(
-        self, rdm1, kshift=kshift, weight=weight, L2=L2, R1=R1)
-    self._density.add_exchange_terms(
-        self, rdm1, kshift, L1, R1, partner, exchanged)
-    if not self.approx_trans_moments or self.method == 'adc(3)':
-        # Each sector contracts the fixed orbital with its own index order.
-        singles = self.t1[0]
-        rdm1[kshift, :nocc, nocc:] -= einsum(
-            self._density.SINGLES_EQUATION, L1, R1, singles[kshift])
-        rdm1[:, :nocc, nocc:] += 2 * weight * singles
+    self._add_state_density(rdm1, kshift, L1, L2, R1, R2, if_ss)
     rdm1[:, nocc:, :nocc] = rdm1[:, :nocc, nocc:].conj().transpose(0, 2, 1)
-    return rdm1
-
-
-def _make_rdm1(self, root=None, kptlist=None, K_idx=None, if_ss=False):
-    r"""Build active-space one-particle densities for saved charged roots.
-
-    Copy and metric-normalize the saved eigenvectors before contracting
-    them. Use make_rdm1() to restore frozen MOs or transform
-    these active MO densities to the AO basis.
-
-    Args:
-        root (sequence[sequence[int]]): Root indices for each requested
-            sector. Although the signature allows None, callers must
-            provide the index lists; the driver prepares defaults.
-        kptlist (sequence[int]): Sectors in the order used by saved U.
-        K_idx (sequence[int]): Sectors to return, in the requested order.
-            kptlist and K_idx must be supplied to this low-level method.
-        if_ss (bool): Add an extra reference-density contribution for the
-            state-specific/state-averaged FNO construction.
-
-    Returns:
-        list[ndarray]: One entry per requested sector, each with shape
-        (number_of_requested_roots, nkpts, nmo, nmo). The MO axes retain
-        active padding. No frozen-orbital restoration is performed here.
-
-    Examples:
-        >>> import numpy as np
-        >>> from pyscf.pbc import gto, scf
-        >>> from pyscf.pbc.adc import KRADCIP
-        >>> cell = gto.M(
-        ...     atom='He 0 0 0',
-        ...     a=np.eye(3) * 3,
-        ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
-        ...     verbose=0)
-        >>> kmf = scf.KRHF(
-        ...     cell, cell.make_kpts([1, 1, 2]),
-        ...     exxdiv=None).density_fit().run()
-        >>> mykradcip = KRADCIP(kmf).run(0)
-        >>> excitation_results = mykradcip.kernel(1, kptlist=[0])
-        >>> densities = mykradcip._make_rdm1([[0]], [0], [0])
-        >>> np.shape(densities)
-        (1, 1, 2, 2, 2)
-        >>> round(float(
-        ...     np.trace(densities[0][0], axis1=1, axis2=2).real.mean()
-        ... ), 6)
-        1.5
-    """
-    cput0 = (logger.process_clock(), logger.perf_counter())
-    log = logger.Logger(self.stdout, self.verbose)
-
-    rdm1 = []
-
-    # Normalize each sector once before contracting the selected roots.
-    for kpt, kshift in enumerate(K_idx):
-        k = kptlist.index(kshift)
-        U = np.array(self.U[k]).T.copy()
-        U = self.renormalize_eigenvectors(kshift, U, self.U.shape[1])
-        rdm1_k = []
-        for i in root[kpt]:
-            vector = U[:, i]
-            density = self.make_rdm1_eigenvectors(
-                vector, vector, kshift, if_ss)
-            rdm1_k.append(density)
-        rdm1_k = np.stack(rdm1_k, axis=0)
-        rdm1.append(rdm1_k)
-    cput0 = log.timer_debug1('completed OPDM calculation', *cput0)
     return rdm1
 
 
@@ -418,14 +335,22 @@ def make_rdm1(self, kptlist=None, root=None, K_idx=None,
     if any(kshift not in kptlist for kshift in K_idx):
         raise ValueError('Density sectors must be present in kptlist.')
 
-    def invalid(i):
-        return (not isinstance(i, (int, np.integer))
-                or not 0 <= i < self.U.shape[1])
+    start = logger.process_clock(), logger.perf_counter()
+    densities = []
+    for kshift, selected in zip(K_idx, root):
+        if len(selected) == 0 or any(
+                not isinstance(i, (int, np.integer))
+                or not 0 <= i < self.U.shape[1] for i in selected):
+            raise ValueError(
+                'Root lists must contain valid saved root indices.')
+        # Normalize each k point once, leaving the saved roots unchanged.
+        U = self.U[kptlist.index(kshift)].T.copy()
+        self.renormalize_eigenvectors(kshift, U, U.shape[1])
+        densities.append(np.stack([
+            self.make_rdm1_eigenvectors(U[:, i], U[:, i], kshift, if_ss)
+            for i in selected]))
+    logger.timer_debug1(self, 'completed OPDM calculation', *start)
 
-    if any(len(roots) == 0 or any(map(invalid, roots)) for roots in root):
-        raise ValueError(
-            'Root lists must contain valid saved root indices.')
-    densities = self._make_rdm1(root, kptlist, K_idx, if_ss)
     # Restore frozen occupations before transforming to the AO basis.
     if with_frozen and self.frozen is not None:
         nmo = max(len(occ) for occ in self.mo_occ)
@@ -460,3 +385,226 @@ def make_rdm1(self, kptlist=None, root=None, K_idx=None,
     if len({len(dm) for dm in densities}) == 1:
         return np.asarray(densities)
     return densities
+
+
+def add_ip_density(adc, rdm1, kshift, L1, L2, R1, R2, if_ss):
+    """Accumulate the IP density from 1h and 2h1p amplitudes."""
+    nkpts, nocc = adc.nkpts, adc.nocc
+    occ_list = range(nocc)
+    kconserv = adc.khelper.kconserv
+    t2_1 = adc.t2[0]
+
+    # In amplitude subscripts s denotes the fixed external momentum.
+    kj, ka = np.indices((nkpts, nkpts))
+    kb = kconserv[kshift, ka, kj]
+    t2_1_sja = t2_1[kshift]
+    t2_1_sjb = t2_1_sja[kj, kb]
+    t2_1_ijs = t2_1[:, :, kshift]
+    t2_1_isa = t2_1[:, kshift]
+    t2_1_isb = t2_1_isa[kj, kb]
+
+    # Align the exchanged holes of the left and right IP vectors.
+    ka, ki = np.indices((nkpts, nkpts))
+    kj = kconserv[kshift, ki, ka]
+    R2_aji = R2[ka, kj]
+    L2_aji = L2[ka, kj]
+    kj, ki = np.indices((nkpts, nkpts))
+    ka = kconserv[ki, kshift, kj]
+    L2_jia = L2[ka, ki]
+
+    # Occupied-occupied density block.
+    rdm1[:, occ_list, occ_list] += 2 * einsum('m,m->', L1, R1)
+    rdm1[kshift, :nocc, :nocc] -= einsum('i,j->ij', L1, R1)
+    rdm1[:, occ_list, occ_list] += 4 * einsum('kKaij,kKaij->', L2, R2)
+    rdm1[:, occ_list, occ_list] -= 2 * einsum('kKaij,kKaji->', L2, R2_aji)
+    rdm1[:, :nocc, :nocc] -= 2 * einsum('kKaJi,kKaIi->KIJ', L2, R2)
+    rdm1[:, :nocc, :nocc] += einsum('kKaJi,kKaiI->KIJ', L2, R2_aji)
+    rdm1[:, :nocc, :nocc] += einsum('kKaiJ,kKaIi->KIJ', L2_aji, R2)
+    rdm1[:, :nocc, :nocc] -= 2 * einsum('kKaiJ,kKaiI->KIJ', L2_aji, R2_aji)
+    rdm1[kshift, :nocc, :nocc] += einsum(
+        'J,i,kKIjab,kKijab->IJ',
+        L1, R1, t2_1_sja, t2_1_sja.conj())
+    rdm1[kshift, :nocc, :nocc] -= 0.5 * einsum(
+        'J,i,kKIjab,kKijba->IJ',
+        L1, R1, t2_1_sja, t2_1_sjb.conj())
+    rdm1[kshift, :nocc, :nocc] += einsum(
+        'i,I,kKijab,kKJjab->IJ',
+        L1, R1, t2_1_sja, t2_1_sja.conj())
+    rdm1[kshift, :nocc, :nocc] -= 0.5 * einsum(
+        'i,I,kKijab,kKJjba->IJ',
+        L1, R1, t2_1_sja, t2_1_sjb.conj())
+    rdm1[:, :nocc, :nocc] += 2 * einsum(
+        'i,j,KkIiab,KkJjab->KIJ',
+        L1, R1, t2_1_isa, t2_1_isa.conj())
+    rdm1[:, :nocc, :nocc] -= einsum(
+        'i,j,KkIiab,KkJjba->KIJ',
+        L1, R1, t2_1_isa, t2_1_isb.conj())
+
+    # Virtual-virtual density block.
+    rdm1[:, nocc:, nocc:] += 2 * einsum('KkAij,KkBij->KAB', L2, R2)
+    rdm1[:, nocc:, nocc:] -= einsum('KkAij,KkBji->KAB', L2, R2_aji)
+    rdm1[:, nocc:, nocc:] -= 2 * einsum(
+        'i,m,kKijBa,kKmjAa->KAB',
+        L1, R1, t2_1_sja, t2_1_sja.conj())
+    rdm1[:, nocc:, nocc:] += einsum(
+        'i,m,kKijBa,kKmjaA->KAB',
+        L1, R1, t2_1_sja, t2_1_sjb.conj())
+    rdm1[:, nocc:, nocc:] += einsum(
+        'i,m,kKijaB,kKmjAa->KAB',
+        L1, R1, t2_1_sjb, t2_1_sja.conj())
+    rdm1[:, nocc:, nocc:] -= 2 * einsum(
+        'i,m,kKijaB,kKmjaA->KAB',
+        L1, R1, t2_1_sjb, t2_1_sjb.conj())
+
+    # Occupied-virtual density block.
+    rdm1[kshift, :nocc, nocc:] += einsum(
+        'kKaij,I,KkijAa->IA',
+        L2_jia, R1, t2_1_ijs)
+    rdm1[:, :nocc, nocc:] += 2 * einsum('i,KKAIi->KIA', L1, R2)
+    rdm1[:, :nocc, nocc:] -= einsum(
+        'i,KAiI->KIA',
+        L1, R2[:, kshift, :, :, :])
+
+    # Add the common doubles trace before the exchanged pair terms.
+    weight = np.dot(L1, R1)
+    if if_ss:
+        rdm1[:, :nocc, :nocc] += np.eye(nocc)
+        weight += 1
+    t2_exchanged = _add_doubles_density(
+        adc, rdm1, kshift=kshift, weight=weight, L2=L2, R1=R1,
+        add_mixed=_add_ip_mixed_density)
+    rdm1[kshift, :nocc, nocc:] -= 2 * einsum(
+        'kKaij,I,KkijaA->IA',
+        L2_jia, R1, t2_exchanged)
+
+    if not adc.approx_trans_moments or adc.method == 'adc(3)':
+        singles = adc.t1[0]
+        rdm1[kshift, :nocc, nocc:] -= einsum(
+            'i,I,iA->IA', L1, R1, singles[kshift])
+        rdm1[:, :nocc, nocc:] += 2 * weight * singles
+
+
+def _add_ip_mixed_density(ov, ki, kshift, L2, R1, direct):
+    """Accumulate IP occupied-virtual terms for one hole momentum."""
+    L2_asj = L2[:, kshift]
+    ov[ki] -= 2 * einsum(
+        'kaij,i,kIjAa->IA',
+        L2_asj, R1, direct[:, ki])
+    ov[ki] += einsum('kaij,i,kkIjaA->IA', L2_asj, R1, direct)
+    ov[ki] += 4 * einsum(
+        'kkaij,j,kIiAa->IA',
+        L2, R1, direct[:, ki])
+    ov[ki] -= 2 * einsum('kkaij,j,kkIiaA->IA', L2, R1, direct)
+
+
+def add_ea_density(adc, rdm1, kshift, L1, L2, R1, R2, if_ss):
+    """Accumulate the EA density from 1p and 2p1h amplitudes."""
+    nkpts, nocc = adc.nkpts, adc.nocc
+    occ_list = range(nocc)
+    kconserv = adc.khelper.kconserv
+    t2_1 = adc.t2[0]
+
+    # In amplitude subscripts s denotes the fixed external momentum.
+    kj, ka = np.indices((nkpts, nkpts))
+    kb = kconserv[kshift, ka, kj]
+    t2_1_sja = t2_1[kshift]
+    t2_1_sjb = t2_1_sja[kj, kb]
+    t2_1_ijs = t2_1[:, :, kshift]
+
+    # Align the exchanged particles of the left and right EA vectors.
+    ki, ka = np.indices((nkpts, nkpts))
+    kb = kconserv[kshift, ka, ki]
+    R2_iba = R2[ki, kb]
+    L2_iba = L2[ki, kb]
+    R2_isb = R2[:, kshift]
+    L2_isb = L2[:, kshift]
+
+    # Occupied-occupied density block.
+    rdm1[:, occ_list, occ_list] += 2 * einsum('m,m->', L1, R1)
+    rdm1[:, :nocc, :nocc] -= 2 * einsum('KkJab,KkIab->KIJ', L2, R2)
+    rdm1[:, :nocc, :nocc] += einsum('KkJab,KkIba->KIJ', L2, R2_iba)
+    rdm1[:, occ_list, occ_list] += 4 * einsum('Kkiab,Kkiab->', L2, R2)
+    rdm1[:, occ_list, occ_list] -= 2 * einsum('Kkiab,Kkiba->', L2, R2_iba)
+    rdm1[:, :nocc, :nocc] += 2 * einsum(
+        'a,b,KkIiac,KkJibc->KIJ',
+        L1, R1, t2_1_ijs, t2_1_ijs.conj())
+
+    # Virtual-virtual density block.
+    rdm1[kshift, nocc:, nocc:] += einsum('A,B->AB', L1, R1)
+    rdm1[:, nocc:, nocc:] += 2 * einsum('kKiAa,kKiBa->KAB', L2, R2)
+    rdm1[:, nocc:, nocc:] -= einsum('kKiAa,kKiaB->KAB', L2, R2_iba)
+    rdm1[:, nocc:, nocc:] -= einsum('kKiaA,kKiBa->KAB', L2_iba, R2)
+    rdm1[:, nocc:, nocc:] += 2 * einsum('kKiaA,kKiaB->KAB', L2_iba, R2_iba)
+    rdm1[kshift, nocc:, nocc:] -= einsum(
+        'A,a,kKijBb,kKijab->AB',
+        L1, R1, t2_1_ijs, t2_1_ijs.conj())
+    rdm1[kshift, nocc:, nocc:] -= einsum(
+        'a,B,kKijab,kKijAb->AB',
+        L1, R1, t2_1_ijs, t2_1_ijs.conj())
+
+    # Occupied-virtual density block.
+    rdm1[:, :nocc, nocc:] -= einsum('a,KKIAa->KIA', L1, R2)
+    rdm1[:, :nocc, nocc:] += 2 * einsum('a,KIaA->KIA', L1, R2_isb)
+    rdm1[kshift, :nocc, nocc:] -= 2 * einsum(
+        'kKiab,A,kKIiab->IA',
+        L2, R1, t2_1_sja)
+    rdm1[kshift, :nocc, nocc:] += einsum(
+        'kKiab,A,kKIiba->IA',
+        L2, R1, t2_1_sjb)
+    rdm1[:, :nocc, nocc:] += einsum(
+        'kiab,b,KkIiaA->KIA',
+        L2_isb, R1, t2_1_ijs)
+
+    # Add the common doubles trace before the exchanged pair terms.
+    weight = np.dot(L1, R1)
+    if if_ss:
+        rdm1[:, :nocc, :nocc] += np.eye(nocc)
+        weight += 1
+    t2_exchanged = _add_doubles_density(
+        adc, rdm1, kshift=kshift, weight=weight, L2=L2, R1=R1,
+        add_mixed=_add_ea_mixed_density)
+    ki, ka = np.indices((nkpts, nkpts))
+    kj = adc.khelper.kconserv[kshift, ki, ka]
+    t2_1_ijas = t2_exchanged[ki, kj]
+    t2_1_ijsa = t2_1_ijs[ki, kj]
+    # Occupied-occupied density block.
+    rdm1[:, :nocc, :nocc] -= einsum(
+        'a,b,KkIiac,KkJicb->KIJ',
+        L1, R1, t2_1_ijs, t2_exchanged.conj())
+    rdm1[:, :nocc, :nocc] -= einsum(
+        'a,b,KkIica,KkJibc->KIJ',
+        L1, R1, t2_exchanged, t2_1_ijs.conj())
+    rdm1[:, :nocc, :nocc] += 2 * einsum(
+        'a,b,KkIica,KkJicb->KIJ',
+        L1, R1, t2_exchanged, t2_exchanged.conj())
+    # Virtual-virtual density block.
+    rdm1[kshift, nocc:, nocc:] += 0.5 * einsum(
+        'A,a,kKijBb,kKijba->AB',
+        L1, R1, t2_1_ijs, t2_exchanged.conj())
+    rdm1[kshift, nocc:, nocc:] += 0.5 * einsum(
+        'a,B,kKijab,kKijbA->AB',
+        L1, R1, t2_1_ijs, t2_exchanged.conj())
+    rdm1[:, nocc:, nocc:] -= 2 * einsum(
+        'a,b,kKijBa,kKijAb->KAB',
+        L1, R1, t2_1_ijas, t2_1_ijas.conj())
+    rdm1[:, nocc:, nocc:] += einsum(
+        'a,b,kKijBa,kKijbA->KAB',
+        L1, R1, t2_1_ijas, t2_1_ijsa.conj())
+
+    if not adc.approx_trans_moments or adc.method == 'adc(3)':
+        singles = adc.t1[0]
+        rdm1[kshift, :nocc, nocc:] -= einsum(
+            'a,A,Ia->IA', L1, R1, singles[kshift])
+        rdm1[:, :nocc, nocc:] += 2 * weight * singles
+
+
+def _add_ea_mixed_density(ov, ki, kshift, L2, R1, direct):
+    """Accumulate EA occupied-virtual terms for one hole momentum."""
+    L2_isb = L2[:, kshift]
+    ov[ki] += 4 * einsum(
+        'kiab,a,kIiAb->IA',
+        L2_isb, R1, direct[:, ki])
+    ov[ki] -= 2 * einsum('kiab,a,kkIibA->IA', L2_isb, R1, direct)
+    ov[ki] -= 2 * einsum(
+        'kiab,b,kIiAa->IA',
+        L2_isb, R1, direct[:, ki])

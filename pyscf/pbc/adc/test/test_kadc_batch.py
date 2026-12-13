@@ -67,8 +67,8 @@ class BatchTests(unittest.TestCase):
                             stream = model.matvec(1, m, eris)
                             kernels = model._stream
                             with patch.object(
-                                    kernels, 'apply_base',
-                                    wraps=kernels.apply_base) as base:
+                                    kernels, 'apply_adc2_terms',
+                                    wraps=kernels.apply_adc2_terms) as base:
                                 actual = stream(x)
                                 base.assert_called_once()
                             np.testing.assert_allclose(

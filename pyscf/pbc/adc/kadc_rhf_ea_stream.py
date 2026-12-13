@@ -27,10 +27,10 @@ vectors r1 and r2 are read-only, including for complex momenta.
 import numpy as np
 
 from pyscf.pbc.adc.kadc_ao2mo import _ChemistsERIs
-from pyscf.pbc.adc.kadc_tensor import einsum
+from pyscf.pbc.adc.kadc_momentum import einsum
 
 
-def apply_base(adc, eris, kshift, r1, r2, sigma1, sigma2):
+def apply_adc2_terms(adc, eris, kshift, r1, r2, sigma1, sigma2):
     """Add ADC(2) couplings and the independent doubles energies."""
     nkpts = adc.nkpts
     kconserv = adc.khelper.kconserv
@@ -86,7 +86,7 @@ def apply_base(adc, eris, kshift, r1, r2, sigma1, sigma2):
             sigma2[ki, kb] += einsum('c,ibc->ibc', e_vir[kc], r2[ki, kb])
 
 
-def apply_doubles(adc, eris, kshift, r2, sigma2):
+def apply_doubles_interaction(adc, eris, kshift, r2, sigma2):
     """Add the doubles interactions shared by ADC(2)-x and ADC(3)."""
     nkpts = adc.nkpts
     kconserv = adc.khelper.kconserv

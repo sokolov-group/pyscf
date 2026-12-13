@@ -20,13 +20,157 @@
 """Momentum conservation, orbital phases and cached ADC contractions."""
 
 from collections import Counter, OrderedDict
-from functools import lru_cache
+from functools import lru_cache, partial
 from itertools import product
 
 import numpy as np
 
+from pyscf import lib
 from pyscf.pbc.adc.kadc_ao2mo import _ChemistsERIs
-from pyscf.pbc.adc.kadc_tensor import einsum, get_contract
+
+
+# Explicit optimize= arguments override the default for individual calls.
+einsum = partial(lib.einsum, optimize=True)
+
+
+def _numpy_einsum(equation, *arrays):
+    """Plan NumPy contractions with three or more operands."""
+    return np.einsum(equation, *arrays, optimize=len(arrays) > 2)
+
+
+@lru_cache(maxsize=2)
+def get_contract(name):
+    """Select a contraction callable and cache it by backend name.
+
+    Args:
+        name (str): 'numpy' or 'opt_einsum'. The latter is imported on use.
+
+    Returns:
+        callable: Accepts an einsum equation followed by host arrays.
+
+    Raises:
+        ValueError: The backend name is unknown.
+        ImportError: The selected optional package is unavailable.
+    """
+    if name == 'numpy':
+        return _numpy_einsum
+    if name == 'opt_einsum':
+        from opt_einsum import contract
+        return contract
+    raise ValueError("tensor_backend must be 'numpy' or 'opt_einsum'.")
+
+
+def start_sigma(singles, trial, singles_shape, doubles_shape, dtype,
+                *, zero_doubles=False):
+    """Apply the singles block and expose views of a two-block response.
+
+    Args:
+        singles (ndarray): Square singles block at one external momentum
+            or transfer. Its row count determines the packing boundary.
+        trial (ndarray): Flat Davidson trial vector in C order.
+        singles_shape, doubles_shape (tuple): ADC-type-specific tensor axes.
+        dtype: Output dtype, including any required complex promotion.
+        zero_doubles (bool): Clear the doubles output before accumulation.
+            Leave False only when the caller overwrites every doubles row.
+
+    Returns:
+        tuple: Flat sigma, trial singles and doubles, then sigma singles
+        and doubles. The last two arrays share storage with sigma. Treat
+        the trial views as read-only. The caller adds sector-specific
+        couplings and applies any overall sign.
+    """
+    split = singles.shape[0]
+    sigma = np.empty(trial.size, dtype=dtype)
+    r1 = trial[:split].reshape(singles_shape)
+    r2 = trial[split:].reshape(doubles_shape)
+    sigma1 = sigma[:split].reshape(singles_shape)
+    sigma2 = sigma[split:].reshape(doubles_shape)
+    np.matmul(singles, trial[:split], out=sigma[:split])
+    if zero_doubles:
+        sigma2.fill(0)
+    return sigma, r1, r2, sigma1, sigma2
+
+
+def iter_kpoint_batches(nkpts, nindices, batch_size):
+    """Enumerate independent k-point indices without building a full mesh.
+
+    Yield one integer array per index. Entries at the same position form
+    one assignment in C order. The contraction supplies any remaining
+    momenta from momentum conservation. For example, two free indices on
+    two k points give four pairs split across these two batches.
+
+    >>> from pyscf.pbc.adc.kadc_momentum import iter_kpoint_batches
+    >>> for ki, ka in iter_kpoint_batches(2, 2, 3):
+    ...     print(ki.tolist(), ka.tolist())
+    [0, 0, 1] [0, 1, 0]
+    [1] [1]
+    """
+    shape = (nkpts,) * nindices
+    size = nkpts ** nindices
+    for start in range(0, size, batch_size):
+        flat = np.arange(start, min(start + batch_size, size))
+        yield np.unravel_index(flat, shape)
+
+
+def build_sigma_contraction(adc, eris, shift, singles):
+    """Prepare repeated IP or EA contractions at one external momentum.
+
+    Reserve up to 20% of free memory for batches and 10% for cached
+    integrals. Stream individual blocks if even one assignment exceeds
+    the batch budget. The solver supplies the actual contraction kernels.
+
+    The returned callable takes a packed trial vector. It returns the
+    uncorrected product and views of the trial and result doubles so
+    each ADC type can apply its finite-size correction and energy sign.
+    """
+    nkpts, nocc, nvir = adc.nkpts, adc.nocc, adc.nvir
+    method = adc.method
+    # Budget gathered orbital blocks, exchange partners and intermediates.
+    block_size = adc.n_singles**2 * nocc * nvir
+    if method != 'adc(2)':
+        ladder_size = adc.n_singles**4
+        block_size = max(block_size, nocc**2 * nvir**2, ladder_size)
+    if method == 'adc(3)':
+        block_size = max(block_size, nocc**3 * nvir, nocc * nvir**3)
+    available = (adc.max_memory - lib.current_memory()[0]) * 1e6
+    bytes_per_assignment = 512 + 16 * 24 * block_size
+    batch_size = int(min(128e6, available * 0.2) // bytes_per_assignment)
+    streaming = batch_size < 1
+    if streaming:
+        stream = adc._stream
+    else:
+        batch_size = min(batch_size, adc.momentum_chunk_size or batch_size)
+        context = MomentumContractions(
+            adc, eris, shift, t1=adc.t1 or (None, None),
+            t2=adc.t2 or (None, None), cache_bytes=int(available * 0.1))
+    singles_shape = adc.singles_shape
+    doubles_shape = adc.doubles_shape
+
+    def contract(trial):
+        dtype = np.result_type(singles, trial, complex)
+        sigma_vector, r1, r2, sigma1, sigma2 = start_sigma(
+            singles, trial, singles_shape, doubles_shape, dtype,
+            zero_doubles=streaming)
+        if streaming:
+            stream.apply_adc2_terms(adc, eris, shift, r1, r2, sigma1, sigma2)
+            if method != 'adc(2)':
+                stream.apply_doubles_interaction(adc, eris, shift, r2, sigma2)
+            if method == 'adc(3)':
+                stream.apply_third_order_coupling(
+                    adc, eris, shift, r1, r2, sigma1, sigma2)
+        else:
+            for pair in iter_kpoint_batches(nkpts, 2, batch_size):
+                adc._apply_adc2_terms(context, *pair, r1, r2, sigma1, sigma2)
+            if method != 'adc(2)':
+                for triple in iter_kpoint_batches(nkpts, 3, batch_size):
+                    adc._apply_doubles_interaction(
+                        context, *triple, r2, sigma2)
+                    if method == 'adc(3)':
+                        adc._apply_third_order_coupling(
+                            context, *triple, r1, r2, sigma1, sigma2)
+        return sigma_vector, r2, sigma2
+
+    return contract
 
 
 class MomentumContractions:

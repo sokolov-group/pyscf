@@ -23,7 +23,8 @@ from functools import lru_cache
 import numpy as np
 
 from pyscf import lib
-from pyscf.pbc.adc.kadc_momentum import MomentumContractions
+from pyscf.pbc.adc.kadc_momentum import (MomentumContractions,
+                                         iter_kpoint_batches)
 
 
 class EEContractions(MomentumContractions):
@@ -41,7 +42,7 @@ class EEContractions(MomentumContractions):
 
 
 @lru_cache(maxsize=1024)
-def _plan(equation, names, shift):
+def _plan_momenta(equation, names, shift):
     """Eliminate unit coefficients, branching only on free mesh indices.
 
     Args:
@@ -80,7 +81,7 @@ def _plan(equation, names, shift):
     return free, steps, checks
 
 
-def _assignments(context, equation, names, chunk, matrix):
+def _iter_momentum_assignments(context, equation, names, chunk, matrix):
     """Evaluate a symbolic plan on bounded slices of the free-index grid.
 
     Args:
@@ -94,14 +95,11 @@ def _assignments(context, equation, names, chunk, matrix):
         tuple: Output row indices and a mapping from orbital labels to
         momentum arrays. Different internal sums can target the same row.
     """
-    free, steps, checks = _plan(equation, names, context.kshift)
+    free, steps, checks = _plan_momenta(equation, names, context.kshift)
     output = equation.split('->')[1]
     ka_by_ki, _, kconserv_r2 = context.adc._momentum_maps(context.kshift)
     nkpts = context.nkpts
-    size = nkpts**len(free)
-    for start in range(0, size, chunk):
-        flat = np.arange(start, min(start + chunk, size))
-        grid = np.unravel_index(flat, (nkpts,) * len(free))
+    for grid in iter_kpoint_batches(nkpts, len(free), chunk):
         mesh = dict(zip(free, grid))
         if matrix:
             # IL and DA use the same external momentum on both sides.
@@ -118,7 +116,7 @@ def _assignments(context, equation, names, chunk, matrix):
             total = context.sum_momenta((mesh[x], c) for x, c in terms)
             value = context.add[rhs, context.neg[total]]
             mesh[label] = value if sign > 0 else context.neg[value]
-        valid = np.ones(len(flat), dtype=bool)
+        valid = np.ones(len(grid[0]), dtype=bool)
         for coeff, rhs in checks:
             total = context.sum_momenta((mesh[x], c) for x, c in coeff.items())
             valid &= total == rhs
@@ -150,19 +148,6 @@ def _stream(context, term, target, signs):
             target[indices] += value
 
 
-def accumulate(context, terms, target, doubles=False):
-    """Sum response terms, reducing repeated external momenta in place.
-
-    Args:
-        context: Tensor sources and momentum maps for one EE transfer.
-        terms: Iterable of coefficient, equation and operand-name triples.
-        target (ndarray): Singles or doubles sigma block updated in place.
-        doubles (bool): Use two hole and two particle labels if True.
-    """
-    signs = (1, 1, -1, -1) if doubles else (1, -1)
-    _accumulate(context, terms, target, signs, matrix=False)
-
-
 def singles_matrix(context, terms, matrix):
     """Accumulate the full and spectator-diagonal ADC(3) singles terms.
 
@@ -184,7 +169,7 @@ def singles_matrix(context, terms, matrix):
             ('IDLA', matrix, (1, -1, -1, 1)),
             ('IL', occupied, (1, -1)), ('DA', virtual, (-1, 1))):
         group = (t for t in terms if t[1].endswith('->' + output))
-        _accumulate(context, group, dest, signs, matrix=True)
+        accumulate(context, group, dest, signs=signs, matrix=True)
     for ki in range(nkpts):
         block = matrix[ki, ki]
         occ_view = np.einsum('IDLD->ILD', block)
@@ -193,7 +178,7 @@ def singles_matrix(context, terms, matrix):
         vir_view += virtual[ki]
 
 
-def _accumulate(context, terms, target, signs, matrix):
+def accumulate(context, terms, target, *, signs=(1, -1), matrix=False):
     """Contract momentum batches and scatter their contributions in place.
 
     The leading einsum label Z keeps momentum assignments independent.
@@ -225,7 +210,8 @@ def _accumulate(context, terms, target, signs, matrix):
         conjugate = context.conjugation_flags(equation, names, signs)
         inputs, output = equation.split('->')
         batched = 'Z' + inputs.replace(',', ',Z') + '->Z' + output
-        batches = _assignments(context, equation, names, chunk, matrix)
+        batches = _iter_momentum_assignments(
+            context, equation, names, chunk, matrix)
         for rows, momenta in batches:
             operands = []
             for name, labels, conj in zip(names, inputs.split(','), conjugate):

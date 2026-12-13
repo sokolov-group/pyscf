@@ -5,7 +5,7 @@ The public restricted drivers are `KRADCBase`, `KRADCIP`, `KRADCEA` and
 the calculation for any reference family. Periodic unrestricted ADC is
 still to be implemented.
 
-Choose the sector when constructing the solver. For example, given a
+Choose the ADC type when constructing the solver. For example, given a
 converged periodic KRHF reference `kmf`, solve for three ionization roots
 at the first k point with
 
@@ -22,19 +22,17 @@ strengths and transition densities.
 
 ## Read the package by responsibility
 
-Start with [`__init__.py`](__init__.py) for public imports. Choose a sector
-class first, then set `model.method` to `'adc(2)'`, `'adc(2)-x'` or
+Start with [`__init__.py`](__init__.py) for public imports. Choose an ADC
+type first, then set `model.method` to `'adc(2)'`, `'adc(2)-x'` or
 `'adc(3)'`. The first diagram shows inheritance, with each arrow pointing
 from a base class to a more specialized class.
 
 ```mermaid
 flowchart TD
-    driver["KADCBase · kadc_driver.py"] --> base["KRADCBase · kadc_base.py"]
-    base --> sector["_KRADCSector · kadc_sector.py"]
-    sector --> charged["_KRADCCharged · kadc_charged.py"]
-    sector --> ee["KRADCEE · kadc_rhf_ee.py"]
-    charged --> ip["KRADCIP · kadc_rhf_ip.py"]
-    charged --> ea["KRADCEA · kadc_rhf_ea.py"]
+    driver["KADCBase · kadc_driver.py"] --> base["KRADCBase · kadc_rhf.py"]
+    base --> ip["KRADCIP · kadc_rhf_ip.py"]
+    base --> ea["KRADCEA · kadc_rhf_ea.py"]
+    base --> ee["KRADCEE · kadc_rhf_ee.py"]
 ```
 
 ### Where a new operation belongs
@@ -43,15 +41,29 @@ flowchart TD
 | --- | --- | --- |
 | Any spin reference | `KADCBase` | Root requests, guesses and result order |
 | Any KRHF calculation, including the ground state | `KRADCBase` | Orbital padding, integrals and amplitude storage |
-| All restricted excitation sectors | `_KRADCSector` | Vector size, root shape checks and normalization with the sector metric |
-| Both charged sectors | `_KRADCCharged` | Charged diagonal, padding, spin metric, pole strengths and state densities |
-| One sector | `KRADCIP`, `KRADCEA` or `KRADCEE` | Orbital roles, contraction equations, worker inputs and memory requirements |
+| All three ADC types | Functions in `kadc_rhf.py` | Packed vector sizes and normalization using each type's metric |
+| One ADC type | `KRADCIP`, `KRADCEA` or `KRADCEE` | Hamiltonian, spin metric, transition operator and property definitions |
 
-Each charged class supplies the pair and spectator orbital spaces. IP pairs
-two holes with one particle. EA pairs two particles with one hole. The same
-indexing loop can mask padding and build the diagonal in both layouts.
-The two drivers still allocate their own blocks and use different
-contractions. Only EE stores the flattened transition density `T`, the
+The ADC type specifies the physical problem. A momentum sector is one
+entry in `kptlist` for that problem. IP exchanges the two holes in a
+2h1p configuration. EA exchanges the two particles in a 2p1h configuration.
+Each class spells out its own orbital indices, padding and energy sign.
+Each type module follows the numerical-function layout in
+[periodic EOM-CC](../cc/eom_kccsd_rhf.py). Start at the top for the
+equations and at the class near the end for the solver interface.
+The class binds the numerical functions directly. For example,
+`KRADCIP.matvec` is the function `kadc_rhf_ip.matvec`. Calling
+`model.matvec(kshift, imds, eris)` supplies the model as the first argument.
+
+The three modules follow the same reading order.
+
+1. `get_imds` assembles the singles block from the perturbative corrections.
+2. `get_diag` and `matvec` supply the Davidson diagonal and matrix action.
+3. `get_properties` and `get_trans_moments` connect the roots to observables.
+4. The class defines the configuration shapes, worker requirements and
+   bindings to these functions.
+
+Only EE stores the flattened transition density `T`, the
 momentum maps and optical settings. Converting an EE object to another EE
 object copies the optical settings and starts with empty caches.
 
@@ -66,58 +78,55 @@ correlation energy.
 
 ```mermaid
 flowchart TD
-    start["kadc_driver.py · kernel"] --> ref["kadc_base.py · _compute_reference"]
+    start["kadc_driver.py · kernel"] --> ref["kadc_rhf.py · _compute_reference"]
     ref --> eri["kadc_ao2mo.py · AO2MO"]
     eri --> amp["kadc_amplitudes.py · amplitudes and correlation_energy"]
-    amp -->|positive root count| jobs["kadc_solver.py · solve_sectors"]
+    amp -->|positive root count| jobs["kadc_driver.py · solve_kpoints"]
     jobs -->|pending sectors| common["Build shared intermediates"]
-    common -->|serial| one["kadc_solver.py · solve_one"]
+    common -->|serial| one["kadc_driver.py · solve_kpoint"]
     common -->|parallel| workers["kadc_parallel.py · workers"]
     workers --> one
-    one --> action["Sector driver · gen_matvec"]
-    action --> davidson["kadc_solver.py · solve_sector"]
-    davidson -->|trial vector| sigma["Sector action · matvec"]
+    one --> action["ADC driver · gen_matvec"]
+    action --> davidson["lib.linalg_helper · davidson_nosym1"]
+    davidson -->|trial vector| sigma["Apply matrix to vector"]
     sigma -->|matrix product| davidson
     davidson --> roots["Normalize roots and evaluate requested properties"]
-    roots --> output["kadc_driver.py · save results"]
+    roots --> output["kadc_driver.py · _set_results"]
     jobs -->|all rows restored| output
     output --> log["kadc_logging.py · log_roots"]
 ```
 
 | File | Where to look |
 | --- | --- |
-| [kadc_driver.py](kadc_driver.py) | Validates method names on assignment. `kernel` controls the run. `_init_guess` builds unit vectors or projects supplied vectors into the active space. |
-| [kadc_base.py](kadc_base.py) | `KRADCBase` prepares KRHF orbitals, frozen masks, padding and reference data. |
-| [kadc_sector.py](kadc_sector.py) | `_KRADCSector` defines the restricted excitation layout, property checks and hooks for sector workers. |
+| [kadc_driver.py](kadc_driver.py) | `kernel` controls the run. `solve_kpoints` restores checkpoints and schedules momenta. `solve_kpoint` prepares the action, calls Davidson and evaluates properties. |
+| [kadc_rhf.py](kadc_rhf.py) | `KRADCBase` prepares KRHF orbitals, frozen masks, padding and reference data. |
 | [kadc_ao2mo.py](kadc_ao2mo.py) | `AO2MO` transforms integrals in memory, on disk or by density fitting. `_ChemistsERIs` owns the resulting blocks. |
 | [kadc_amplitudes.py](kadc_amplitudes.py) | Ground-state singles and doubles, including `SINGLES_AMPLITUDES_3`, the virtual ladder, scratch storage and correlation energy. |
-| [kadc_solver.py](kadc_solver.py) | Restores checkpoint rows and schedules pending sectors. `solve_sector` needs only a prepared action, diagonal, guesses and solver options. |
 | [kadc_parallel.py](kadc_parallel.py) | Estimates worker memory, shares arrays and launches independent sector jobs. A single sector runs in the main process. |
 | [kadc_logging.py](kadc_logging.py) | Formats orbital information and root summaries as aligned tables or CSV. |
 
 ### Follow a tensor contraction
 
 Arrows point from the code performing a calculation to the helpers or
-data it uses. To trace a third-order EE term, start with `SIGMA_3`, find
-`_add_sigma_terms` and follow the calls to `accumulate`.
+data it uses. To trace a third-order EE term, find `SIGMA_3` in the term
+tables and follow its use in `matvec` through `kadc_ee_batch.accumulate`.
 
 ```mermaid
 flowchart TD
-    ip["kadc_rhf_ip.py"] --> charged["kadc_charged.py"]
-    ea["kadc_rhf_ea.py"] --> charged
+    ip["kadc_rhf_ip.py"] --> contract["build_sigma_contraction"]
+    ea["kadc_rhf_ea.py"] --> contract
     ip --> ipStream["kadc_rhf_ip_stream.py"]
     ea --> eaStream["kadc_rhf_ea_stream.py"]
     ee["kadc_rhf_ee.py"] --> batch["kadc_ee_batch.py · EEContractions"]
     ee --> terms["kadc_ee_terms.py"]
-    charged --> tensor["kadc_tensor.py"]
+    contract --> tensor["kadc_momentum.py · start_sigma"]
     ee --> tensor
-    charged --> context["kadc_momentum.py · MomentumContractions"]
+    contract --> context["kadc_momentum.py · MomentumContractions"]
     batch --> context
 ```
 
 | File | Where to look |
 | --- | --- |
-| [kadc_charged.py](kadc_charged.py) | IP and EA share the diagonal, frozen-space mask, singles assembly, action loop, spin metric, state-density interface and treatment of degenerate poles. |
 | [kadc_rhf_ip.py](kadc_rhf_ip.py) | Ionization blocks, hole exchange, removal sign, matrix contractions and orbital transition moments. |
 | [kadc_rhf_ea.py](kadc_rhf_ea.py) | Attachment blocks, particle exchange, virtual ladders, matrix contractions and orbital transition moments. |
 | [kadc_rhf_ip_stream.py](kadc_rhf_ip_stream.py) | Low-memory IP couplings and doubles interactions. |
@@ -125,8 +134,7 @@ flowchart TD
 | [kadc_rhf_ee.py](kadc_rhf_ee.py) | Neutral singlet momentum maps, particle–hole matrix, couplings, transition densities and oscillator strengths. |
 | [kadc_ee_terms.py](kadc_ee_terms.py) | Coefficients, index strings and operand names for neutral singles, matrix products and transition densities. |
 | [kadc_ee_batch.py](kadc_ee_batch.py) | Adds the neutral response momentum signs and evaluates EE terms in batches or by streaming. |
-| [kadc_momentum.py](kadc_momentum.py) | `MomentumContractions` resolves momentum constraints and caches plans and tensor blocks. Its `gather` method reads batches for all sectors. |
-| [kadc_tensor.py](kadc_tensor.py) | Provides optimized `einsum` and selects the batch backend. `start_sigma` forms shaped views of packed vectors and applies the singles block. |
+| [kadc_momentum.py](kadc_momentum.py) | `MomentumContractions` resolves momentum constraints and caches plans and tensor blocks. `get_contract` selects the backend. `start_sigma` applies the singles block and returns views of the packed tensors. |
 
 ### Trace a worker request
 
@@ -135,29 +143,31 @@ estimates extra memory in `_worker_extra_bytes`. The scheduler accounts
 for the shared arrays and Davidson vectors separately. Only EE adds
 `density_gv` and `oscillator_strength_mode` to `_worker_options` and may
 pack small density-fitted `ovvv` blocks before export. The worker reopens
-the arrays, reconstructs the public driver and calls `solve_one` directly.
+the arrays, reconstructs the public driver and calls `solve_kpoint` directly.
 
-For IP or EA, `make_action` in `kadc_charged.py` selects a momentum
-batch size. If a single assignment exceeds the budget, the sector's
+For IP or EA, `build_sigma_contraction` in `kadc_momentum.py` selects a
+size for `iter_kpoint_batches`. If one assignment exceeds the budget, the
 `_stream` module reads orbital slices. Both paths first apply the ADC(2)
 terms, then the doubles interactions for ADC(2)-x and ADC(3), and
 finally the ADC(3) corrections to the singles–doubles couplings.
-The charged driver applies the finite-size correction and pole sign once.
+Each driver applies the finite-size correction and pole sign once.
 
 ### Follow the density and frozen natural orbital workflow
 
 Frozen natural orbitals (FNOs) reduce the virtual space. Choose
 `KRADCIPFNO`, `KRADCEAFNO` or `KRADCEEFNO` explicitly. Each combines the
-shared FNO workflow with its sector class. Supply truncation controls as
+shared FNO workflow with its ADC class. Supply truncation controls as
 keywords, for example `model.kernel(2, pct_occ=0.95, kptlist=[0])`.
-FNO calculations rebuild integrals as the orbital space changes.
+FNO calculations rebuild integrals as the orbital space changes. In a
+cutoff scan, scalar settings apply to every run. Supply nonempty lists
+of equal length for settings that vary together.
 
 ```mermaid
 flowchart TD
     ref["kadc_fno.py · make_ss_rdm1"] -->|ground density| gs["kadc_rdm.py · make_ref_rdm1"]
     ref -->|selected charged roots| states["kadc_rdm.py · make_rdm1"]
-    states --> ip["kadc_ip_rdm.py · IP density"]
-    states --> ea["kadc_ea_rdm.py · EA density"]
+    states --> ip["add_ip_density"]
+    states --> ea["add_ea_density"]
     ip --> avg["Average selected densities"]
     ea --> avg
     gs --> fno["kadc_fno.py · make_fno"]
@@ -168,9 +178,7 @@ flowchart TD
 
 | File | Where to look |
 | --- | --- |
-| [kadc_rdm.py](kadc_rdm.py) | Shares doubles traces across reference and charged densities. Unpacks charged roots, restores frozen orbitals and optionally transforms to the AO basis. |
-| [kadc_ip_rdm.py](kadc_ip_rdm.py) | Contracts IP eigenvectors in the one-hole and two-hole–one-particle spaces. |
-| [kadc_ea_rdm.py](kadc_ea_rdm.py) | Contracts EA eigenvectors in the one-particle and two-particle–one-hole spaces. |
+| [kadc_rdm.py](kadc_rdm.py) | `make_rdm1` selects saved roots and restores frozen orbitals. `add_ip_density` and `add_ea_density` contract the respective state vectors. Both share the reference doubles trace. |
 | [kadc_fno.py](kadc_fno.py) | Selects densities, diagonalizes the virtual density block, truncates and semicanonicalizes orbitals, and calls `compute_correction` for each cutoff. |
 
 `_KRADCFNO._scan_thresholds` reuses a canonical density across cutoffs.
@@ -272,9 +280,32 @@ driver's output stream. To obtain just a table as a list of strings, use
 `pyscf.pbc.adc.kadc_logging.table_lines(data, table_format='csv')`.
 Short columns are padded with empty fields.
 
+## Find a physical quantity
+
+| Quantity at one momentum | IP or EA | Singlet EE |
+| --- | --- | --- |
+| Singles block of the effective Hamiltonian | `get_imds(eris)[kshift]` | `get_imds(eris, kshift)` |
+| Transition operator | `get_trans_moments(kshift)` gives one row per MO | `get_trans_moments(kshift, U)` gives transition densities for the supplied roots |
+| Properties `P, X` | Spectroscopic factors and amplitudes | Oscillator strengths and transition densities |
+| Saved root vectors as columns | `model.U[row].T` | `model.U[row].T` |
+
+For example, after the IP calculation above, recompute the properties
+without modifying the saved roots. The row is a position in `kptlist`,
+while `kshift` is an index into the original mesh.
+
+```python
+row, kshift = 0, 0
+U = model.U[row].T.copy()
+P, X = model.get_properties(kshift, U, nroots=U.shape[1], energies=model.E[row])
+```
+
+IP and EA normalize the supplied columns in place and can rotate
+degenerate roots when energies are supplied. EE needs matching positive
+excitation energies for new vectors.
+
 ## Calling the low-level interfaces
 
-All sectors accept `imds=` in `get_diag` and `matvec`. For IP and EA,
+All three ADC types accept `imds=` in `get_diag` and `matvec`. For IP and EA,
 pass all singles blocks from `get_imds`. For EE, supply the particle–hole
 matrix for the selected momentum transfer. Use `gen_matvec` to prepare
 both the callable and the diagonal from the same intermediates.
@@ -296,7 +327,7 @@ restricted reference.
    `_init_solver('adc_kadc_UADC_')` for a fresh object. Implement
    `_compute_reference(eris)` to populate amplitudes and `e_corr` and return
    the integral owner. Verify `kernel(0)` first.
-2. Define a packing order for each sector, including mixed-spin blocks,
+2. Define a packing order for each ADC type, including mixed-spin blocks,
    and document the momentum implied by every omitted index. Implement
    `vector_size()`, `_result_dtype()` and `_transition_shape(nroots)`.
    The solver allocates one common vector length across requested sectors.
@@ -305,14 +336,14 @@ restricted reference.
 3. Set `_strength_label` on each concrete excitation driver. Implement
    `gen_matvec(kshift, imds, eris)` returning an action and diagonal in
    identical packing order. Override `_shared_imds` for reusable tensors
-   and `_reset_sector_cache` for any cached maps. The two-block helper is
+   and `_reset_momentum_cache` for any cached maps. The two-block helper is
    optional. The molecular `pyscf.adc.uadc_ip` packs two singles and four
    doubles spin blocks, for example.
 4. Validate the metric in `_prepare_root_vectors` and implement
    `get_properties(kshift, U, nroots, *, energies)`. Evaluate spin channels
    explicitly. The factor of two in restricted charged pole strengths
    assumes equivalent channels.
-5. The default `_sector_backend()` selects serial execution. A family
+5. The default `_parallel_backend()` selects serial execution. A family
    enabling workers or checkpoints must supply `settings`,
    `reference_arrays`, `worker_arrays`, `worker_count` and `solve`.
    Include every spin block and packing convention in the checkpoint

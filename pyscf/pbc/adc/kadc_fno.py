@@ -30,86 +30,11 @@ import numpy as np
 
 from pyscf import lib
 from pyscf.lib import logger
-from pyscf.pbc.adc.kadc_base import KRADCBase, mo_splitter
+from pyscf.pbc.adc.kadc_rhf import KRADCBase, mo_splitter
 from pyscf.pbc.adc.kadc_rhf_ip import KRADCIP
 from pyscf.pbc.adc.kadc_rhf_ea import KRADCEA
 from pyscf.pbc.adc.kadc_rhf_ee import KRADCEE
 from pyscf.pbc.mp.kmp2 import padding_k_idx
-
-
-def _count_thresholds(thresh, pct_occ, nvir_act):
-    r"""Determine how many independent FNO truncation runs were requested.
-
-    Args:
-        thresh: Occupation cutoff, scalar, sequence or None.
-        pct_occ: Cumulative-occupation fraction, scalar, sequence or None.
-        nvir_act: Retained virtual count, scalar, sequence or None.
-
-    Returns:
-        int: Maximum sequence length, with a minimum of one. Scalars are
-        reused by _pick() for every run. Sequence lengths are not validated
-        here; callers should supply equally long sequences for all varying
-        parameters so later indexed selections are defined.
-
-    Examples:
-        >>> from pyscf.pbc.adc.kadc_fno import _count_thresholds
-        >>> _count_thresholds([0.0001, 1e-05], None, None)
-        2
-        >>> _count_thresholds(0.0001, None, 3)
-        1
-    """
-    n = 1
-    for val in (thresh, pct_occ, nvir_act):
-        if val is not None and isinstance(val, (list, tuple, np.ndarray)):
-            n = max(n, len(val))
-    return n
-
-
-def _pick(param, i):
-    r"""Select a per-run FNO parameter while broadcasting scalar settings.
-
-    Args:
-        param: Scalar, list, tuple, NumPy array or None.
-        i (int): Zero-based run index; used only for sequence parameters.
-
-    Returns:
-        object: param[i] for a sequence, otherwise param itself. None remains
-        None. Ordinary indexing errors propagate if a sequence is too short.
-
-    Examples:
-        >>> from pyscf.pbc.adc.kadc_fno import _pick
-        >>> _pick([0.2, 0.4], 1), _pick(0.2, 1), _pick(None, 0) is None
-        (0.4, 0.2, True)
-    """
-    if param is not None and isinstance(param, (list, tuple, np.ndarray)):
-        return param[i]
-    return param
-
-
-def _selected_states(ref_state, kptlist):
-    """Return one list of zero-based roots per selected charged sector.
-
-    A flat root list applies to every requested sector. Nested lists specify
-    a different set of roots for each sector, in the supplied sector order.
-    """
-    def valid_indices(values):
-        return (isinstance(values, list) and len(values) > 0
-                and all(isinstance(i, (int, np.integer)) and i >= 0
-                        for i in values))
-
-    if not isinstance(ref_state, (tuple, list)) or len(ref_state) != 2:
-        raise ValueError('Use ref_state=(roots, sectors) with zero-based '
-                         'lists, or None for the ground state.')
-    roots, sectors = ref_state
-    if not valid_indices(sectors) or any(k not in kptlist for k in sectors):
-        raise ValueError('Select a nonempty list of sectors from kptlist.')
-    if valid_indices(roots):
-        roots = [roots] * len(sectors)
-    if (not isinstance(roots, list) or len(roots) != len(sectors)
-            or not all(valid_indices(group) for group in roots)):
-        raise ValueError('Supply a nonempty list of zero-based roots '
-                         'or one such list per sector.')
-    return list(roots), sectors
 
 
 class _KRADCFNO(KRADCBase):
@@ -224,21 +149,6 @@ class _KRADCFNO(KRADCBase):
         self.mode = "min"
         self.ref_state = None
         self.e_corr_fno = None
-
-    def _reset_adc_state(self):
-        r"""Clear reference/solver caches before recalculating in a changed FNO
-        space.
-
-        Returns:
-            None: Drop t1, t2 and the virtual-ladder intermediate. Clear
-            cached orbital padding and any automatic chunk estimate. Canonical
-            energies, FNO densities and correction results remain available.
-            The next amplitude calculation replaces the previous scratch owner.
-        """
-        self.t1 = None
-        self.t2 = None
-        self._invalidate_orbitals()
-        self.imds.t2_1_vvvv = None
 
     def ground_state_energy(self, *, thresh=1e-4,
                             pct_occ=None, nvir_act=None):
@@ -369,7 +279,7 @@ class _KRADCFNO(KRADCBase):
         if nroots < 1:
             energy = self.ground_state_energy(
                 thresh=thresh, pct_occ=pct_occ, nvir_act=nvir_act)
-            self._clear_excitations()
+            self._set_results()
             logger.info(self, f'nroots = {nroots}; only the FNO ground state '
                         'was calculated.')
             return energy
@@ -392,7 +302,15 @@ class _KRADCFNO(KRADCBase):
         attributes. Multiple runs add an outer threshold axis to orbitals,
         energies, and the corrections defined by the sector.
         """
-        count = _count_thresholds(thresh, pct_occ, nvir_act)
+        # Broadcast scalar settings over a scan of equally sized lists.
+        settings = (thresh, pct_occ, nvir_act)
+        sequence = (list, tuple, np.ndarray)
+        lengths = [len(x) for x in settings if isinstance(x, sequence)]
+        count = max([1] + lengths)
+        if any(length != count for length in lengths):
+            raise ValueError('FNO cutoff lists must have the same length.')
+        scans = [x if isinstance(x, sequence) else [x] * count
+                 for x in settings]
         canonical = self.mo_coeff, self.mo_energy, self.frozen
         fields = ('mo_coeff', 'mo_energy', 'frozen', 'delta_e_corr',
                   'e_corr_fno')
@@ -400,13 +318,15 @@ class _KRADCFNO(KRADCBase):
             fields += self._excitation_fields
         results = {name: [] for name in fields}
         log = logger.new_logger(self)
-        for i in range(count):
+        for i, (cutoff, percent, active) in enumerate(zip(*scans)):
             start = logger.process_clock(), logger.perf_counter()
             self.mo_coeff, self.mo_energy, self.frozen = canonical
-            self.make_fno(self.rdm1_ss, log, thresh=_pick(thresh, i),
-                          pct_occ=_pick(pct_occ, i),
-                          nvir_act=_pick(nvir_act, i))
-            self._reset_adc_state()
+            self.make_fno(self.rdm1_ss, log, thresh=cutoff,
+                          pct_occ=percent, nvir_act=active)
+            # A different virtual space invalidates the previous amplitudes.
+            self.t1 = self.t2 = None
+            self._invalidate_orbitals()
+            self.imds.t2_1_vvvv = None
             self.compute_correction(kptlist, nroots, guess, if_gs=if_gs)
             self.e_corr_fno = self.e_corr
             if count > 1:
@@ -426,7 +346,7 @@ class _KRADCFNO(KRADCBase):
         method.
 
         The canonical energies must already be stored by make_ss_rdm1(). Solve
-        the truncated space with the underlying sector driver. Default
+        the truncated space with the underlying ADC driver. Default
         ADC(2) gives MP2/ADC(2) correction data; other method settings use
         their own equations.
 
@@ -754,8 +674,31 @@ class _ChargedFNO(_KRADCFNO):
     _keys = _KRADCFNO._keys | {'if_ref_qp', 'is_qp', 'delta_e_qp'}
 
     def _select_states(self, kptlist):
-        """Validate root lists before starting the canonical calculation."""
-        return _selected_states(self.ref_state, kptlist)
+        """Return one list of zero-based roots per selected charged sector.
+
+        A flat list selects the same roots at every requested k point.
+        Nested lists select roots separately in the supplied k-point order.
+        """
+        def valid_indices(values):
+            return (isinstance(values, list) and len(values) > 0
+                    and all(isinstance(i, (int, np.integer)) and i >= 0
+                            for i in values))
+
+        ref_state = self.ref_state
+        if not isinstance(ref_state, (tuple, list)) or len(ref_state) != 2:
+            raise ValueError('Use ref_state=(roots, sectors) with zero-based '
+                             'lists, or None for the ground state.')
+        roots, sectors = ref_state
+        if not valid_indices(sectors) or any(
+                k not in kptlist for k in sectors):
+            raise ValueError('Select a nonempty list of sectors from kptlist.')
+        if valid_indices(roots):
+            roots = [roots] * len(sectors)
+        if (not isinstance(roots, list) or len(roots) != len(sectors)
+                or not all(valid_indices(group) for group in roots)):
+            raise ValueError('Supply a nonempty list of zero-based roots '
+                             'or one such list per sector.')
+        return list(roots), sectors
 
     def _selected_density(self, roots, sectors):
         """Average the selected charged densities with equal weight."""

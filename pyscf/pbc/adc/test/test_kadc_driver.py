@@ -22,7 +22,7 @@ import unittest
 import numpy as np
 
 from pyscf.pbc import adc
-from pyscf.pbc.adc.kadc_tensor import start_sigma
+from pyscf.pbc.adc.kadc_momentum import start_sigma
 
 
 class _TwoBlockModel(adc.KADCBase):
@@ -87,29 +87,28 @@ class DriverTests(unittest.TestCase):
                 with self.assertRaisesRegex(NotImplementedError, 'backend'):
                     _TwoBlockModel().set(**option).kernel()
 
-    def test_restricted_sectors(self):
-        """Keep charged and neutral actions separate in the shared driver."""
-        self.assertTrue(issubclass(adc.KRADCBase, adc.KADCBase))
-        self.assertIs(adc.KRADCIP.get_imds, adc.KRADCEA.get_imds)
-        self.assertIsNot(adc.KRADCEE.get_imds, adc.KRADCIP.get_imds)
-        for name in ('_get_adc0_ham', 'get_diag', 'matvec', '_mask_frozen',
-                     'make_rdm1'):
-            self.assertIs(getattr(adc.KRADCIP, name),
-                          getattr(adc.KRADCEA, name))
-        for cls in (adc.KRADCEA, adc.KRADCEE):
-            for name in ('vector_size', 'get_properties',
-                         '_normalize_columns'):
-                self.assertIs(getattr(cls, name), getattr(adc.KRADCIP, name))
+    def test_restricted_adc_types(self):
+        """Each ADC type owns its Hamiltonian and transition operators."""
         for cls in (adc.KRADCIP, adc.KRADCEA, adc.KRADCEE):
+            self.assertEqual(cls.__bases__, (adc.KRADCBase,))
             self.assertIs(cls.kernel, adc.KADCBase.kernel)
+            for name in ('get_imds', 'get_diag', 'matvec', 'get_properties',
+                         'get_trans_moments', '_metric_overlap'):
+                self.assertIn(name, vars(cls))
 
     def test_restricted_imports(self):
-        """Public drivers come from their restricted sector modules."""
+        """Public drivers bind the numerical routines of their ADC type."""
         from pyscf.pbc.adc import kadc_rhf_ip, kadc_rhf_ea, kadc_rhf_ee
 
         self.assertIs(adc.KRADCIP, kadc_rhf_ip.KRADCIP)
         self.assertIs(adc.KRADCEA, kadc_rhf_ea.KRADCEA)
         self.assertIs(adc.KRADCEE, kadc_rhf_ee.KRADCEE)
+        for cls, module in ((adc.KRADCIP, kadc_rhf_ip),
+                            (adc.KRADCEA, kadc_rhf_ea),
+                            (adc.KRADCEE, kadc_rhf_ee)):
+            for name in ('get_imds', 'get_diag', 'matvec', 'get_properties',
+                         'get_trans_moments'):
+                self.assertIs(getattr(cls, name), getattr(module, name))
 
     def test_csv_tables(self):
         """Escape CSV fields, respect verbosity and omit disabled columns."""

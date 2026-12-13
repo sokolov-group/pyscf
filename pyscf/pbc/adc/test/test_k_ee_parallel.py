@@ -25,7 +25,7 @@ import numpy as np
 from pyscf import lib
 from pyscf.pbc import adc, gto, scf
 from pyscf.pbc.adc.kadc_ao2mo import _ChemistsERIs
-from pyscf.pbc.adc import kadc_parallel, kadc_rhf_ee, kadc_solver
+from pyscf.pbc.adc import kadc_parallel, kadc_rhf_ee, kadc_driver
 
 
 @contextmanager
@@ -213,8 +213,8 @@ class SectorTests(unittest.TestCase):
             self.assertEqual(len(files), len(order))
             files[0].write_bytes(b'incomplete')
             model.nworkers = 1
-            with patch.object(kadc_solver, 'solve_one',
-                              wraps=kadc_solver.solve_one) as solve:
+            with patch.object(kadc_driver, 'solve_kpoint',
+                              wraps=kadc_driver.solve_kpoint) as solve:
                 resumed = model.kernel(1, kptlist=order, eris=eris)
                 solve.assert_called_once()
                 for x, y in zip(full, resumed):

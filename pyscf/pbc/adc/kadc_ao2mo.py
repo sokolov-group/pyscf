@@ -35,7 +35,6 @@ import numpy as np
 from pyscf import lib
 from pyscf.ao2mo import _ao2mo
 from pyscf.lib import logger
-from pyscf.pbc.adc.kadc_tensor import einsum
 from pyscf.pbc.df import FFTDF, df
 
 
@@ -294,7 +293,8 @@ class _ChemistsERIs:
             ((1, 4, 4, 4), 2.0)
         """
         stop = Lov.shape[1] if chunk_size is None else start + chunk_size
-        return einsum('Lpq,Lrs->pqrs', Lov[:, start:stop], Lvv)
+        return lib.einsum('Lpq,Lrs->pqrs', Lov[:, start:stop], Lvv,
+                          optimize=True)
 
     @staticmethod
     def vvvv_df(vv1, vv2, start=0, chunk_size=None):
@@ -323,7 +323,8 @@ class _ChemistsERIs:
             ((1, 3, 3, 3), 2.0)
         """
         stop = vv1.shape[1] if chunk_size is None else start + chunk_size
-        return einsum('Lpq,Lrs->prqs', vv1[:, start:stop], vv2)
+        return lib.einsum('Lpq,Lrs->prqs', vv1[:, start:stop], vv2,
+                          optimize=True)
 
     @property
     def ovvv_kpoint_normalized(self):
@@ -804,7 +805,8 @@ class AO2MO:
                 left = pairs[name[:2]][kp, kq]
                 right = pairs[name[2:]][kr, ks]
                 getattr(eris, name)[triple] = (
-                    einsum('Lpq,Lrs->pqrs', left, right) / self.nkpts)
+                    lib.einsum('Lpq,Lrs->pqrs', left, right, optimize=True)
+                    / self.nkpts)
 
         return eris
 
@@ -830,7 +832,8 @@ class AO2MO:
         self.log.info('NAF reduced %d auxiliary functions to %d',
                       naux, self.adc.naux)
         for key, factors in pairs.items():
-            pairs[key] = einsum('rL,mnLsj->mnrsj', projection, factors)
+            pairs[key] = lib.einsum('rL,mnLsj->mnrsj', projection, factors,
+                                    optimize=True)
 
 
 def chunk_size(adc):
