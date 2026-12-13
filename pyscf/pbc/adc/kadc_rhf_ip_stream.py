@@ -40,7 +40,6 @@ def apply_base(adc, eris, kshift, r1, r2, sigma1, sigma2):
     for kj in range(nkpts):
         for kk in range(nkpts):
             ka = kconserv[kk, kshift, kj]
-            ki = kconserv[kj, kk, ka]
 
             sigma1 += 2. * einsum(
                 'jaki,ajk->i',

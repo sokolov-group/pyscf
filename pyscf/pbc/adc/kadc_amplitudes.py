@@ -673,15 +673,13 @@ def _contract_ladder(self, t_amp, vvvv, ka, kb, kc):
         vvvv (ndarray or indexable dataset): An ndarray is interpreted as
             five-axis Lvv factors, shape (nkpts, nkpts, naux, nvir, nvir).
             Otherwise use stored normalized four-virtual blocks with three
-            leading k axes. Stored dense NumPy ERIs use the caller's
-            separate
+            leading k axes. Stored dense NumPy ERIs use the caller's separate
             incore contraction path rather than this factor-based branch.
         ka, kb, kc (int): Particle momenta; kd = kconserv[ka, kc, kb].
 
     Returns:
         ndarray: Ladder contribution of shape (nocc, nocc, nvir, nvir).
-        Reconstructed DF integrals are divided by nkpts; stored blocks
-        already
+        Reconstructed DF integrals are divided by nkpts; stored blocks already
         have that normalization. The input amplitude is not modified.
     """
 

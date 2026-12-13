@@ -427,17 +427,15 @@ class KRADCBase(KADCBase):
 
         Args:
             eris (_ChemistsERIs, optional): Existing active-space integrals.
-                With
-                None, transform using ao2mo() after invalidating cached
+                With None, transform using ao2mo() after invalidating cached
                 padding.
 
         Returns:
             _ChemistsERIs: Integral container used for the amplitude and energy
             calculation. Store amplitudes in t1/t2 and the per-cell Hartree
-            energy
-            in e_corr. If if_heri_eris is True, also retain the container as
-            eris.
-            This helper logs orbital information and finalizes the run.
+            energy in e_corr. If if_heri_eris is True, also retain the
+            container as eris. This helper logs orbital information and
+            finalizes the run.
         """
         self._ensure_reference()
         self._invalidate_orbitals()
@@ -462,11 +460,9 @@ class KRADCBase(KADCBase):
         Returns:
             None: The next orbital-property access rebuilds active padding, and
             the next automatic chunk_size access estimates memory again. A
-            manual
-            chunk choice is retained. This helper does not recompute
-            amplitudes,
-            invalidate an external integral container, or clear solver momentum
-            maps.
+            manual chunk choice is retained. This helper does not recompute
+            amplitudes, invalidate an external integral container, or clear
+            solver momentum maps.
         """
         self._padded_orbitals = None
         if not self._chunk_size_manual:
@@ -553,10 +549,8 @@ class KRADCBase(KADCBase):
         Returns:
             None: Write a common INFO table using orbital_number_lists() and
             log_table(). Also log explicit per-k frozen-index lists when
-            present.
-            The table reports removed FNO orbitals separately from frozen
-            virtuals
-            and follows the driver's stdout/verbosity settings.
+            present. The table reports removed FNO orbitals separately from
+            frozen virtuals and follows the driver's stdout/verbosity settings.
         """
         frozen_occ, active_occ, active_vir, frozen_vir, removed = (
             orbital_number_lists(self))
@@ -592,12 +586,9 @@ class KRADCBase(KADCBase):
         Returns:
             tuple[ndarray, ndarray, ndarray]: Cached (coefficients, occupied
             energies, virtual energies), shaped (nkpts, nao, nmo), (nkpts,
-            nocc)
-            and (nkpts, nvir). Energies are in Hartree. Arrays are shared
-            cached
-            objects; changing reference orbitals requires
-            _invalidate_orbitals()
-            before a fresh padding pass.
+            nocc) and (nkpts, nvir). Energies are in Hartree. Arrays are shared
+            cached objects; changing reference orbitals requires
+            _invalidate_orbitals() before a fresh padding pass.
         """
         self._ensure_reference()
         if self._padded_orbitals is None:

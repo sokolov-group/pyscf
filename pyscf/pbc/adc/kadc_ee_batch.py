@@ -96,7 +96,7 @@ def _assignments(context, equation, names, chunk, matrix):
     """
     free, steps, checks = _plan(equation, names, context.kshift)
     output = equation.split('->')[1]
-    ka_by_ki, _, fourth = context.adc._momentum_maps(context.kshift)
+    ka_by_ki, _, kconserv_r2 = context.adc._momentum_maps(context.kshift)
     nkpts = context.nkpts
     size = nkpts**len(free)
     for start in range(0, size, chunk):
@@ -113,7 +113,7 @@ def _assignments(context, equation, names, chunk, matrix):
         elif len(output) == 2:
             mesh[output[-1]] = ka_by_ki[grid[0]]
         else:
-            mesh[output[-1]] = fourth[grid[0], grid[2], grid[1]]
+            mesh[output[-1]] = kconserv_r2[grid[0], grid[2], grid[1]]
         for label, sign, rhs, terms in steps:
             total = context.sum_momenta((mesh[x], c) for x, c in terms)
             value = context.add[rhs, context.neg[total]]
@@ -136,14 +136,14 @@ def _assignments(context, equation, names, chunk, matrix):
 
 def _stream(context, term, target, signs):
     """Use the scalar momentum planner when a batch cannot fit."""
-    ka_by_ki, _, fourth = context.adc._momentum_maps(context.kshift)
+    ka_by_ki, _, kconserv_r2 = context.adc._momentum_maps(context.kshift)
     output = term[1].split('->')[1]
     for indices in np.ndindex((context.nkpts,) * (len(output) - 1)):
         if len(indices) == 1:
             last = ka_by_ki[indices[0]]
         else:
             ki, kj, kc = indices
-            last = fourth[ki, kc, kj]
+            last = kconserv_r2[ki, kc, kj]
         fixed = dict(zip(output, (*indices, last)))
         value = context.contract(term, fixed, signs)
         if value is not None:

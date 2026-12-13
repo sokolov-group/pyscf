@@ -257,22 +257,17 @@ class _KRADCFNO(KRADCBase):
                 retain occupations strictly greater than this cutoff when no
                 higher-priority selection is given.
             pct_occ (float or sequence, optional): Fraction in [0,1] used by
-                the
-                cumulative-occupation rule documented in make_fno().
+                the cumulative-occupation rule documented in make_fno().
             nvir_act (int or sequence, optional): Explicit virtual count,
-                taking
-                precedence over both pct_occ and thresh.
+                taking precedence over both pct_occ and thresh.
 
         Returns:
             float or list[float]: Active-space correlation energy in Hartree
-            per
-            primitive cell for each run. Store it as e_corr_fno; delta_e_corr
-            is
-            separate. With multiple runs, MO coefficients, energies,
-            occupations
-            and frozen lists become per-run collections. Amplitudes remain
-            those
-            of the last run. correct_corr() adds the corresponding correction.
+            per primitive cell for each run. Store it as e_corr_fno;
+            delta_e_corr is separate. With multiple runs, MO coefficients,
+            energies, occupations and frozen lists become per-run collections.
+            Amplitudes remain those of the last run. correct_corr() adds the
+            corresponding correction.
 
         Examples:
             >>> import numpy as np
@@ -336,10 +331,9 @@ class _KRADCFNO(KRADCBase):
         Returns:
             None or float or list[float]: Positive-root runs store results in
             e_ssfno/v_ssfno/p_ssfno, e_corr_fno and correction attributes and
-            return
-            None. Multiple settings produce per-run lists. Nonpositive-root
-            runs
-            return the scalar/list from ground_state_energy() instead.
+            return None. Multiple settings produce per-run lists.
+            Nonpositive-root runs return the scalar/list from
+            ground_state_energy() instead.
 
         Raises:
             TypeError: nroots is not an integer.
@@ -611,11 +605,10 @@ class _KRADCFNO(KRADCBase):
         subspaces.
 
         Diagonalize each correlated virtual density, sort natural occupations
-        in
-        descending order, select leading vectors and diagonalize the canonical
-        Fock matrix projected into the retained space. Frozen occupied and
-        virtual
-        MOs are retained; discarded natural orbitals become frozen virtuals.
+        in descending order, select leading vectors and diagonalize the
+        canonical Fock matrix projected into the retained space. Frozen
+        occupied and virtual MOs are retained; discarded natural orbitals
+        become frozen virtuals.
 
         Args:
             rdm1_ss (ndarray): Density with frozen MOs restored, shape
@@ -624,29 +617,23 @@ class _KRADCFNO(KRADCBase):
             log (logger.Logger): Logger for automatic one-orbital retention
                 messages.
             thresh (float, optional): Keep natural occupations strictly above
-                this
-                value, if neither higher-priority criterion is supplied.
+                this value, if neither higher-priority criterion is supplied.
             pct_occ (float, optional): Keep entries whose normalized cumulative
                 occupation is <= pct_occ, including np.isclose boundary values.
                 This is the implemented prefix rule; it does not add the next
                 orbital when that would exceed the requested fraction.
             nvir_act (int, optional): Keep this many leading natural orbitals,
                 taking precedence over pct_occ and thresh. At least one
-                selection
-                criterion must be supplied to this low-level method.
+                selection criterion must be supplied to this low-level method.
 
         Returns:
             None: Replace mo_coeff, mo_energy and frozen with one entry per k
-            point.
-            MO order becomes frozen occupied, active occupied, retained
-            virtual,
-            discarded virtual, earlier frozen virtual. mode='min' keeps the
-            largest
-            per-k requested count everywhere; other modes use individual
-            counts.
-            At least one virtual is retained. The driver clears
-            amplitude/orbital
-            caches before using the changed space for a new ADC calculation.
+            point. MO order becomes frozen occupied, active occupied, retained
+            virtual, discarded virtual, earlier frozen virtual. mode='min'
+            keeps the largest per-k requested count everywhere; other modes use
+            individual counts. At least one virtual is retained. The driver
+            clears amplitude/orbital caches before using the changed space for
+            a new ADC calculation.
 
         Examples:
             >>> import numpy as np

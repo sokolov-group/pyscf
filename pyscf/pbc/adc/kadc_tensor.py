@@ -34,8 +34,7 @@ def einsum(subscripts, *operands, **kwargs):
 
 
 def _numpy(equation, *arrays):
-    """Contract host arrays, planning the path for three or more operands.
-    """
+    """Plan NumPy contractions with three or more operands."""
     return np.einsum(equation, *arrays, optimize=len(arrays) > 2)
 
 

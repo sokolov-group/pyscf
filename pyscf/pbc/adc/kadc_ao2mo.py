@@ -367,10 +367,8 @@ class _ChemistsERIs:
 
         Returns:
             ndarray: Block of shape (nvir,)*4. Return stored data when
-            available;
-            otherwise contract the Lvv[kp, kr] and Lvv[kq, ks] factors and
-            divide
-            by nkpts.
+            available; otherwise contract the Lvv[kp, kr] and Lvv[kq, ks]
+            factors and divide by nkpts.
         """
         if self.vvvv is not None:
             return self.vvvv[kp, kq, kr]
@@ -382,9 +380,9 @@ class _ChemistsERIs:
 
         Returns:
             None: Repeated calls are harmless. NumPy arrays and DF factors
-            remain
-            available, but HDF5 datasets belonging to the closed file must no
-            longer be accessed. Containers do not own the ADC amplitude files.
+            remain available, but HDF5 datasets belonging to the closed file
+            must no longer be accessed. Containers do not own the ADC amplitude
+            files.
 
         Examples:
             Call ``eris.close()`` after the final disk-backed integral read.
@@ -577,8 +575,8 @@ class AO2MO:
 
         Returns:
             _ChemistsERIs: Active integrals normalized by nkpts, with no
-            integral
-            scratch file. Memory use scales with the stored three-k tensors.
+            integral scratch file. Memory use scales with the stored three-k
+            tensors.
 
         Examples:
             >>> import numpy as np
@@ -627,9 +625,8 @@ class AO2MO:
         r"""Transform four-index blocks into a single owned HDF5 scratch file.
 
         Build occupied and mixed blocks for each independent k triple, then
-        form
-        vvvv in virtual chunks if required. The temporary orbital blocks are
-        smaller than the full three-k tensor, although each block remains
+        form vvvv in virtual chunks if required. The temporary orbital blocks
+        are smaller than the full three-k tensor, although each block remains
         dense.
 
         Returns:
@@ -723,11 +720,9 @@ class AO2MO:
 
         Returns:
             _ChemistsERIs: Stored blocks normalized by nkpts and unnormalized
-            DF
-            factors. Raw ovvv/vvvv are None; their block accessors reconstruct
-            normalized data on demand. The backend requires a periodic GDF
-            object
-            with three-center integral storage.
+            DF factors. Raw ovvv/vvvv are None; their block accessors
+            reconstruct normalized data on demand. The backend requires a
+            periodic GDF object with three-center integral storage.
 
         Examples:
             >>> import numpy as np

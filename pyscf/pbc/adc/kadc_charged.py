@@ -13,7 +13,7 @@
 # limitations under the License.
 #
 
-"""Batched matrix actions for periodic electron removal and attachment.
+"""Matrix actions for periodic electron removal and attachment.
 
 IP removes an electron (1h and 2h1p). EA adds one (1p and 2p1h).
 Both actions split one Davidson vector into r1 and r2, form sigma1 and
@@ -43,11 +43,11 @@ from pyscf import lib
 from pyscf.lib import logger
 from pyscf.lib.parameters import LARGE_DENOM
 from pyscf.pbc import tools
-from pyscf.pbc.mp.kmp2 import padding_k_idx
 from pyscf.pbc.adc import kadc_rdm
+from pyscf.pbc.adc.kadc_momentum import MomentumContractions
 from pyscf.pbc.adc.kadc_sector import _KRADCSector
 from pyscf.pbc.adc.kadc_tensor import einsum, start_sigma
-from pyscf.pbc.adc.kadc_momentum import MomentumContractions
+from pyscf.pbc.mp.kmp2 import padding_k_idx
 
 
 def _grids(n, rank, chunk):

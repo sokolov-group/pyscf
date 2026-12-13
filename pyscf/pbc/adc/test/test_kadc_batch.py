@@ -122,6 +122,11 @@ class BatchTests(unittest.TestCase):
             term = (1., 'I->I', ('eo',))
             energy = context.contract(term, {'I': 1}, (0,))
             np.testing.assert_array_equal(energy, model.e_occ[1])
+            # Inconsistent momenta produce an empty, zero-cost plan.
+            # A disabled cache must skip that case too.
+            values = context.contract(
+                (1., 'Ia->Ia', ('t1_2',)), {'I': 0, 'a': 1}, (1, -1))
+            self.assertIsNone(values)
             self.assertFalse(context._cache)
             self.assertFalse(context._plans)
             with self.assertRaises(ValueError):

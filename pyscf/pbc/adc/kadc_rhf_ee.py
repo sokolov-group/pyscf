@@ -286,8 +286,7 @@ class KRADCEE(_KRADCSector):
                 The hole-exchange implementation itself does not need this
                 index.
             U (ndarray): Columns of shape (vector_size(), nroots). Integer
-                input
-                is promoted to floating point. The original array is not
+                input is promoted to floating point. The original array is not
                 modified.
             nroots (int): Number of columns to normalize; must match U's shape.
 
@@ -762,8 +761,8 @@ class KRADCEE(_KRADCSector):
         Returns:
             callable: Function accepting a flat vector of length vector_size()
             and returning a new sigma vector of the same length. Integral
-            scratch
-            files supplied by the caller must remain open while it is used.
+            scratch files supplied by the caller must remain open while it is
+            used.
 
         Examples:
             >>> import numpy as np
@@ -847,8 +846,7 @@ class KRADCEE(_KRADCSector):
         r"""Evaluate spin-free EE transition densities, flattened by root.
 
         Instead of constructing the full transition-operator matrix, contract
-        the
-        normalized response amplitudes with the ADC-order transition terms.
+        the normalized response amplitudes with the ADC-order transition terms.
         Each pair connects hole momentum k to particle momentum ka_by_ki[k].
         The resulting T is the flattened density X for these particular roots.
 
@@ -861,12 +859,10 @@ class KRADCEE(_KRADCSector):
                 kernel run for this sector.
 
         Returns:
-            ndarray: Complex/real transition densities of shape
-            (nroots, nkpts*nmo*nmo), in k,p,q C order. The returned array is a
-            view
-            of the cached density tensor; treat it as read-only when reusing
-            caches.
-            Higher-order terms follow method and approx_trans_moments.
+            ndarray: Complex/real transition densities of shape (nroots,
+            nkpts*nmo*nmo), in k,p,q C order. The returned array is a view of
+            the cached density tensor; treat it as read-only when reusing
+            caches. Higher-order terms follow method and approx_trans_moments.
 
         Raises:
             ValueError: U is absent and a saved solver run/cached sector is
@@ -1022,9 +1018,9 @@ class KRADCEE(_KRADCSector):
 
         Returns:
             ndarray: Shape doubles_shape, ordered as (k_i,k_j,k_a,i,j,a,b),
-            with
-            entries epsilon_a(k_a)+epsilon_b(k_b)-epsilon_i(k_i)-epsilon_j(k_j)
-            in Hartree. With out omitted, allocate in the orbital energy dtype.
+            with entries
+            epsilon_a(k_a)+epsilon_b(k_b)-epsilon_i(k_i)-epsilon_j(k_j) in
+            Hartree. With out omitted, allocate in the orbital energy dtype.
         """
         e_occ, e_vir = self.e_occ, self.e_vir
         _, _, kconserv = self._momentum_maps(kshift)
@@ -1057,8 +1053,8 @@ class KRADCEE(_KRADCSector):
 
         Returns:
             None: Update s1/s2 and the response entries of context.data. Each
-            term
-            sums only the momentum assignments allowed by the conserved sector.
+            term sums only the momentum assignments allowed by the conserved
+            sector.
         """
         context.data.update(r1=r1, r2=r2)
         kadc_ee_batch.accumulate(context, table.get('s1', ()), s1)
@@ -1071,9 +1067,9 @@ class KRADCEE(_KRADCSector):
 
         Returns:
             tuple[int]: (nkpts, nocc, nvir), with axes (k_i, i, a). The
-            selected
-            kshift fixes k_a from k_i-k_a=kshift; it is not another independent
-            tensor axis. See _momentum_maps() for the explicit lookup.
+            selected kshift fixes k_a from k_i-k_a=kshift; it is not another
+            independent tensor axis. See _momentum_maps() for the explicit
+            lookup.
 
         Examples:
             Reshape the singles part of a sector vector with
@@ -1087,11 +1083,9 @@ class KRADCEE(_KRADCSector):
 
         Returns:
             tuple[int]: (nkpts, nkpts, nkpts, nocc, nocc, nvir, nvir), with
-            axes
-            (k_i, k_j, k_a, i, j, a, b). The k_b momentum follows conservation
-            in the selected sector. No orbital-pair permutation symmetry is
-            used
-            to compress this tensor.
+            axes (k_i, k_j, k_a, i, j, a, b). The k_b momentum follows
+            conservation in the selected sector. No orbital-pair permutation
+            symmetry is used to compress this tensor.
 
         Examples:
             Reshape ``vector[solver.n_singles:]`` to ``solver.doubles_shape``

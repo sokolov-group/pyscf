@@ -228,20 +228,10 @@ class MomentumContractions:
         return np.stack([self.get_block(name, k) for k in zip(*indices)])
 
     def sum_momenta(self, terms):
-        r"""Evaluate an integer linear combination of k indices modulo the
-        mesh.
+        """Sum (k index, integer coefficient) pairs on the mesh.
 
-        Args:
-            terms (iterable[tuple[int, int]]): Pairs (k_index, coefficient),
-                with
-                integer coefficients. Negative coefficients use the inversion
-                table.
-
-        Returns:
-            int: Mesh index of the sum, starting from origin index zero.
-            Repeated
-            table addition supports coefficients with magnitude greater than
-            one.
+        Indices may be scalars or arrays. Negative coefficients use the
+        inversion table, and repeated additions handle larger magnitudes.
         """
         value = 0
         for index, coefficient in terms:
@@ -251,24 +241,12 @@ class MomentumContractions:
         return value
 
     def _plan_momenta(self, equation, names, fixed):
-        r"""Enumerate allowed operand momenta for fixed external orbital
-        labels.
+        """Enumerate allowed momenta given fixed external orbital labels.
 
-        For each tensor, its signed k sum equals zero for ground operands or
-        kshift for response operands. Propagate constraints with a single
-        unknown
-        label, then enumerate remaining independent k indices recursively.
-
-        Args:
-            equation (str): Orbital einsum expression with explicit output
-                labels.
-            names (tuple[str]): Operand names defining conservation signatures.
-            fixed (dict[str, int]): Known orbital-label to k-index assignments.
-
-        Returns:
-            list[tuple[tuple[int]]]: Allowed plans, each holding one complete k
-            tuple per operand in input-label order. Contradictory fixed indices
-            give an empty list. Plans are cached when they fit the plan budget.
+        The signed sum is zero for ground tensors and kshift for responses.
+        Solve single unknowns first, then branch over the remaining mesh
+        indices. Each plan contains one k tuple per operand in input order.
+        Inconsistent assignments give an empty list.
         """
         key = equation, names, tuple(sorted(fixed.items()))
         if key in self._plans:
@@ -281,30 +259,15 @@ class MomentumContractions:
         plans = []
 
         def solve(known):
-            r"""Propagate one partial k assignment and append its consistent
-            completions.
-
-            Args:
-                known (dict[str, int]): Current orbital-label assignments.
-                    Constraint
-                    propagation updates this mapping; recursive branches
-                    receive copies.
-
-            Returns:
-                None: Append complete operand assignments to the enclosing
-                plans list.
-                Return immediately if a fully assigned conservation equation
-                fails.
-                The enclosing scope supplies equations, labels and tensor
-                signatures.
-            """
+            """Append consistent completions, copying known at each branch."""
             # Solve single unknowns before branching over coupled indices.
             while True:
                 changed = False
                 for coefficients, rhs in equations:
                     missing = [x for x in coefficients if x not in known]
-                    total = self.sum_momenta((known[x], n) for x, n in
-                                      coefficients.items() if x in known)
+                    total = self.sum_momenta(
+                        (known[x], n) for x, n in coefficients.items()
+                        if x in known)
                     if not missing:
                         if total != rhs:
                             return
@@ -334,7 +297,7 @@ class MomentumContractions:
         cost = sum(
             80 + sum((80 + 8 * len(ks) for ks in plan)) for plan in plans)
         limit = self._cache_limit // 4
-        if cost <= limit:
+        if limit > 0 and cost <= limit:
             while self._plans and self._plans_bytes + cost > limit:
                 _, (_, old_cost) = self._plans.popitem(last=False)
                 self._plans_bytes -= old_cost
@@ -343,28 +306,19 @@ class MomentumContractions:
         return plans
 
     def _get_or_build(self, key, build):
-        r"""Read or construct a tensor using the bounded least-recently-used
-        cache.
+        """Cache tensors by recency, skipping missing and oversized values.
 
-        Args:
-            key (hashable): Tensor/intermediate identity within this context.
-            build (callable): Zero-argument constructor returning an ndarray or
-                None.
-
-        Returns:
-            ndarray or None: Cached or newly built result. None and arrays
-            larger
-            than the cache budget are returned without caching. Otherwise evict
-            oldest entries as needed. Returned cached arrays are shared
-            references
-            and should be treated as read-only by callers.
+        The caller must treat cached arrays as read-only. Evict the least
+        recently used entries until the new array fits.
         """
         if key in self._cache:
             value = self._cache.pop(key)
             self._cache[key] = value
             return value
         value = build()
-        if value is None or value.nbytes > self._cache_limit:
+        if not self._cache_limit or value is None:
+            return value
+        if value.nbytes > self._cache_limit:
             return value
         # Release older blocks until the new tensor fits the memory budget.
         while (self._cache and
@@ -376,18 +330,11 @@ class MomentumContractions:
         return value
 
     def get_block(self, name, kpts):
-        r"""Obtain one orbital block, caching only response-independent
-        operands.
+        """Read one orbital block for the given tuple of k indices.
 
-        Args:
-            name (str): Tensor key in data or an ERI block name.
-            kpts (tuple[int]): One k index per orbital label of the operand.
-
-        Returns:
-            ndarray or None: Selected orbital data. Response names beginning
-            with
-            r bypass the cache so a later Davidson vector is read immediately;
-            missing perturbative amplitudes remain None.
+        Cache reference data only. Each Davidson iteration replaces the
+        response tensors, so r1 and r2 must be read from the current vector.
+        A missing perturbative amplitude returns None.
         """
         if name.startswith('r'):
             return self._read_block(name, kpts)
@@ -395,22 +342,11 @@ class MomentumContractions:
         return self._get_or_build(key, lambda: self._read_block(name, kpts))
 
     def _read_block(self, name, kpts):
-        r"""Select an energy, amplitude, response or integral orbital block.
+        """Read an uncached block from the reference or the current trial.
 
-        Args:
-            name (str): eo/ev, r1/r2, t1_2/t1_3/t2_1/t2_2, or an integral name.
-            kpts (tuple[int]): Operand k assignments. Energies and singles use
-                the first index; doubles and ERIs use the first three
-                independent
-                indices. Any fourth index is fixed by the caller's momentum
-                plan.
-
-        Returns:
-            ndarray or None: Orbital tensor without leading k axes. ovvv/vvvv
-            use
-            the owning ERI container's lazy block accessors. None propagates an
-            absent perturbative amplitude. This reader does not cache its
-            result.
+        Energies and singles have one independent momentum. Doubles and
+        integrals have three. The integral container handles normalization
+        and reconstructs missing virtual blocks from DF factors.
         """
         if name in self.data:
             tensor = self.data[name]
@@ -440,13 +376,10 @@ class MomentumContractions:
                 equation's output order. These select complex conjugations.
 
         Returns:
-            ndarray or scalar or None: Coefficient-weighted orbital
-            contraction,
-            with axes in output-label order and internal k indices summed.
-            Return
-            None if no allowed plan contributes or a required tensor is absent.
-            Terms linear in one response operand reuse ground-only
-            intermediates.
+            ndarray, scalar or None: Weighted sum over the allowed internal
+            momenta in output-label order. Return None if no assignment
+            contributes. Terms linear in a response tensor reuse cached
+            ground-state intermediates.
 
         Examples:
             >>> import numpy as np
@@ -493,29 +426,12 @@ class MomentumContractions:
 
     def _contract_linear_response(self, term, fixed, conjugate, plans,
                                   response):
-        r"""Reuse a ground-only intermediate for a term linear in one response
-        tensor.
+        """Contract a trial block with the cached ground-state intermediate.
 
-        First sum ground contractions over momenta not carried by the response
-        operand, then contract that intermediate with the current response
-        block.
-        Cache keys include the equation, conjugations, fixed external momenta
-        and
-        response k tuple, so repeated Davidson vectors can reuse the ground
-        work.
-
-        Args:
-            term (tuple): Coefficient, einsum equation and operand-name tuple.
-            fixed (dict[str, int]): Fixed external momentum assignments.
-            conjugate (sequence[bool]): Precomputed operand conjugation flags.
-            plans (list[tuple]): Allowed momentum assignments.
-            response (int): Position of the sole r-prefixed operand in term.
-
-        Returns:
-            ndarray or scalar or None: Coefficient-weighted linear action with
-            output-label axes, or None when no nonmissing intermediate
-            contributes.
-            Ground intermediates obey the same bounded cache policy as blocks.
+        Group assignments by the momenta of the sole response operand.
+        Sum internal ground momenta once per group. Cache the result using
+        the equation, operand names, phases and external momenta so that
+        subsequent Davidson vectors reuse only response-independent data.
         """
         coefficient, equation, names = term
         inputs, output = equation.split('->')
@@ -537,19 +453,7 @@ class MomentumContractions:
                    tuple(sorted(fixed.items())), response_kpts)
 
             def build():
-                r"""Sum the captured ground-operand assignments for one
-                response k tuple.
-
-                Returns:
-                    ndarray or None: Ground-only intermediate over the captured
-                    surviving
-                    labels. Skip assignments with absent perturbative operands
-                    and return
-                    None if all are absent. Enclosing variables supply
-                    equations, signs,
-                    operand positions and allowed momentum assignments.
-                """
-                # Sum the ground factors for this response momentum tuple.
+                """Sum ground factors for one response momentum tuple."""
                 intermediate = None
                 for momenta in assignments:
                     operands = [self.get_block(
