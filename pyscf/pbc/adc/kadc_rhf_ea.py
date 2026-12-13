@@ -104,6 +104,7 @@ class KRADCEA(_KRADCCharged):
 
     # Supply the one-particle and two-particle/one-hole blocks to the driver.
 
+    _density = kadc_ea_rdm
     _stream = kadc_rhf_ea_stream
     _pole_sign = 1
 
@@ -891,8 +892,6 @@ class KRADCEA(_KRADCCharged):
                         'lkac,lkc->a',
                         t2_1[kl, kk, ka].conj(),
                         t2_2[kl, kk, kshift][:, :, orb - nocc, :])
-
-    make_rdm1_eigenvectors = kadc_ea_rdm.make_rdm1_eigenvectors
 
     @property
     def singles_shape(self):

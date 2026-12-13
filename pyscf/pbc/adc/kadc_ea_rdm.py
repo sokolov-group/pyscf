@@ -23,240 +23,109 @@ import numpy as np
 from pyscf.pbc.adc.kadc_tensor import einsum
 
 
-def make_rdm1_eigenvectors(self, L, R, kshift, if_ss):
-    r"""Contract left/right charged vectors into an active MO density.
+# Contraction of the two singles vectors with the reference t1_2 block.
+SINGLES_EQUATION = 'a,A,Ia->IA'
 
-    The blocked contractions retain three independent ground-amplitude
-    k axes and the sector-conserving doubles layout. Occupied-virtual
-    ground-state terms follow approx_trans_moments and the ADC order.
 
-    Args:
-        L, R (array_like): Metric-normalized state vectors of length
-            vector_size(). Each is copied; L is conjugated internally.
-            For an ordinary state density, pass the same ket vector twice.
-        kshift (int): Charged momentum sector.
-        if_ss (bool): Add the reference-density contribution used in
-            state-specific FNO generation; False gives the charged density.
-
-    Returns:
-        ndarray: Complex active MO density of shape (nkpts, nmo, nmo).
-        The routine neither restores frozen orbitals nor transforms to AOs.
-
-    Examples:
-        >>> import numpy as np
-        >>> from pyscf.pbc import gto, scf
-        >>> from pyscf.pbc.adc import KRADCEA
-        >>> cell = gto.M(
-        ...     atom='He 0 0 0',
-        ...     a=np.eye(3) * 3,
-        ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
-        ...     verbose=0)
-        >>> kmf = scf.KRHF(
-        ...     cell, cell.make_kpts([1, 1, 2]),
-        ...     exxdiv=None).density_fit().run()
-        >>> mykradcea = KRADCEA(kmf).run(0)
-        >>> excitation_results = mykradcea.kernel(1, kptlist=[0])
-        >>> ket = mykradcea.renormalize_eigenvectors(
-        ...     0, mykradcea.U[0].T.copy(), 1)
-        >>> density = mykradcea.make_rdm1_eigenvectors(
-        ...     ket[:, 0], ket[:, 0], 0, False)
-        >>> density.shape
-        (2, 2, 2)
-    """
-    L = np.array(L).ravel().conj()
-    R = np.array(R).ravel()
-
-    t2_ov = self.t1[0]
-    t1_oovv = self.t2[0]
-
-    kconserv = self.khelper.kconserv
-    kconserv_s = kconserv[kshift, :, :]
-
-    nocc = self.nocc
-    nmo = self.nmo
-    nvir = nmo - nocc
-    nkpts = self.nkpts
+def add_vector_terms(adc, rdm1, kshift, L1, L2, R1, R2):
+    """Add EA vector products and return t2 with ka fixed to kshift."""
+    nkpts, nocc = adc.nkpts, adc.nocc
     occ_list = range(nocc)
+    kconserv = adc.khelper.kconserv
+    t2_1 = adc.t2[0]
 
-    # Gather the exchanged virtual momenta of the ground-state doubles.
-    t1_oovv_sjb = np.zeros_like(t1_oovv[0])
-    t1_oovv_sja = t1_oovv[kshift]
-    t1_oovv_ijs = t1_oovv[:, :, kshift, :, :, :]
-
+    # In amplitude subscripts s denotes the fixed external momentum.
     kj, ka = np.indices((nkpts, nkpts))
-    kb = self.khelper.kconserv[kshift, ka, kj]
-    t1_oovv_sjb[kj, ka] = t1_oovv_sja[kj, kb]
+    kb = kconserv[kshift, ka, kj]
+    t2_1_sja = t2_1[kshift]
+    t2_1_sjb = t2_1_sja[kj, kb]
+    t2_1_ijs = t2_1[:, :, kshift]
 
-    n_singles = nvir
-    n_doubles = nkpts * nkpts * nocc * nvir * nvir
+    # Align the exchanged particles of the left and right EA vectors.
+    ki, ka = np.indices((nkpts, nkpts))
+    kb = kconserv[kshift, ka, ki]
+    R2_iba = R2[ki, kb]
+    L2_iba = L2[ki, kb]
+    R2_isb = R2[:, kshift]
+    L2_isb = L2[:, kshift]
 
-    s1 = 0
-    f1 = n_singles
-    s2 = f1
-    f2 = s2 + n_doubles
-
-    rdm1 = np.zeros((nkpts, nmo, nmo), dtype=np.complex128)
-
-    L1 = L[s1:f1]
-    L2 = L[s2:f2]
-    R1 = R[s1:f1]
-    R2 = R[s2:f2]
-
-    L2 = L2.reshape(nkpts, nkpts, nocc, nvir, nvir)
-    R2 = R2.reshape(nkpts, nkpts, nocc, nvir, nvir)
-    R2_iba = np.zeros_like(R2)
-    L2_iba = np.zeros_like(L2)
-
-    # Align exchanged particle pairs in the EA vectors.
-    ka, ki = np.indices((nkpts, nkpts))
-    kb = kconserv_s[ka, ki]
-    R2_iba[ki, ka] = R2[ki, kb]
-    L2_iba[ki, ka] = L2[ki, kb]
-    R2_isb = R2[:, kshift, :, :, :]
-    L2_isb = L2[:, kshift, :, :, :]
     # Occupied-occupied density block.
-    # 000
     rdm1[:, occ_list, occ_list] += 2 * einsum('m,m->', L1, R1)
-    # 101
     rdm1[:, :nocc, :nocc] -= 2 * einsum('KkJab,KkIab->KIJ', L2, R2)
     rdm1[:, :nocc, :nocc] += einsum('KkJab,KkIba->KIJ', L2, R2_iba)
     rdm1[:, occ_list, occ_list] += 4 * einsum('Kkiab,Kkiab->', L2, R2)
     rdm1[:, occ_list, occ_list] -= 2 * einsum('Kkiab,Kkiba->', L2, R2_iba)
-    # 020
     rdm1[:, :nocc, :nocc] += 2 * einsum(
         'a,b,KkIiac,KkJibc->KIJ',
-        L1, R1, t1_oovv_ijs, t1_oovv_ijs.conj())
+        L1, R1, t2_1_ijs, t2_1_ijs.conj())
 
     # Virtual-virtual density block.
-    # 000
     rdm1[kshift, nocc:, nocc:] += einsum('A,B->AB', L1, R1)
-    # 101
     rdm1[:, nocc:, nocc:] += 2 * einsum('kKiAa,kKiBa->KAB', L2, R2)
     rdm1[:, nocc:, nocc:] -= einsum('kKiAa,kKiaB->KAB', L2, R2_iba)
     rdm1[:, nocc:, nocc:] -= einsum('kKiaA,kKiBa->KAB', L2_iba, R2)
     rdm1[:, nocc:, nocc:] += 2 * einsum('kKiaA,kKiaB->KAB', L2_iba, R2_iba)
-    # 020
     rdm1[kshift, nocc:, nocc:] -= einsum(
         'A,a,kKijBb,kKijab->AB',
-        L1, R1, t1_oovv_ijs, t1_oovv_ijs.conj())
+        L1, R1, t2_1_ijs, t2_1_ijs.conj())
     rdm1[kshift, nocc:, nocc:] -= einsum(
         'a,B,kKijab,kKijAb->AB',
-        L1, R1, t1_oovv_ijs, t1_oovv_ijs.conj())
+        L1, R1, t2_1_ijs, t2_1_ijs.conj())
 
     # Occupied-virtual density block.
-    # 100
     rdm1[:, :nocc, nocc:] -= einsum('a,KKIAa->KIA', L1, R2)
     rdm1[:, :nocc, nocc:] += 2 * einsum('a,KIaA->KIA', L1, R2_isb)
-    # 110
     rdm1[kshift, :nocc, nocc:] -= 2 * einsum(
         'kKiab,A,kKIiab->IA',
-        L2, R1, t1_oovv_sja)
+        L2, R1, t2_1_sja)
     rdm1[kshift, :nocc, nocc:] += einsum(
         'kKiab,A,kKIiba->IA',
-        L2, R1, t1_oovv_sjb)
+        L2, R1, t2_1_sjb)
     rdm1[:, :nocc, nocc:] += einsum(
         'kiab,b,KkIiaA->KIA',
-        L2_isb, R1, t1_oovv_ijs)
+        L2_isb, R1, t2_1_ijs)
+    return t2_1_ijs
 
-    del (R2_iba)
-    del (L2_iba)
-    del (R2_isb)
-    del (t1_oovv_sjb)
-    del (t1_oovv_sja)
 
-    kj, ka = np.indices((nkpts, nkpts))
-    idx0 = np.arange(nkpts)[:, None]
-    LR = np.dot(L1, R1)
-    # Include the reference density when building a state-specific density.
-    if if_ss:
-        rdm1[:, :nocc, :nocc] += np.identity(nocc)
-        LR += 1.
-    t1_oovv_ijs_b = np.zeros_like(t1_oovv[0])
-    oo = np.zeros((nkpts, nocc, nocc), dtype=np.complex128)
-    vv = np.zeros((nkpts, nvir, nvir), dtype=np.complex128)
-    ov = np.zeros((nkpts, nocc, nvir), dtype=np.complex128)
-    for ki in range(nkpts):
-        kb = self.khelper.kconserv[ki, ka, kj]
-        t1_oovv_np = np.array(t1_oovv[ki])
-        t1_oovv_ijb = t1_oovv_np[idx0, kb]
-        t1_oovv_ijs_b[ki] = t1_oovv_ijb[:, kshift].copy()
-        # Occupied-occupied density block.
-        oo[ki] -= 4 * einsum(
-            'KkIibc,KkJibc->IJ',
-            t1_oovv_np, t1_oovv_np.conj())
-        oo[ki] += 2 * einsum(
-            'KkIibc,KkJicb->IJ',
-            t1_oovv_np, t1_oovv_ijb.conj())
-        # Virtual-virtual density block.
-        vv += 4 * einsum(
-            'kKijBb,kKijAb->KAB',
-            t1_oovv_np, t1_oovv_np.conj())
-        vv -= 2 * einsum(
-            'kKijBb,kKijbA->KAB',
-            t1_oovv_np, t1_oovv_ijb.conj())
-        # Occupied-virtual density block.
-        ov[ki] += 4 * einsum(
-            'kiab,a,kIiAb->IA',
-            L2_isb, R1, t1_oovv_np[:, ki])
-        ov[ki] -= 2 * einsum('kiab,a,kkIibA->IA', L2_isb, R1, t1_oovv_np)
-        ov[ki] -= 2 * einsum(
-            'kiab,b,kIiAa->IA',
-            L2_isb, R1, t1_oovv_np[:, ki])
-        del (t1_oovv_ijb)
-        del (t1_oovv_np)
+def add_mixed_block(ov, ki, kshift, L2, R1, direct):
+    """Accumulate EA occupied-virtual terms for one hole momentum."""
+    L2_isb = L2[:, kshift]
+    ov[ki] += 4 * einsum(
+        'kiab,a,kIiAb->IA',
+        L2_isb, R1, direct[:, ki])
+    ov[ki] -= 2 * einsum('kiab,a,kkIibA->IA', L2_isb, R1, direct)
+    ov[ki] -= 2 * einsum(
+        'kiab,b,kIiAa->IA',
+        L2_isb, R1, direct[:, ki])
 
-    oo *= LR
-    vv *= LR
-    rdm1[:, :nocc, :nocc] += oo
-    rdm1[:, nocc:, nocc:] += vv
-    rdm1[:, :nocc, nocc:] += ov
-    del (oo)
-    del (vv)
-    del (ov)
-    del (L2_isb)
 
+def add_exchange_terms(adc, rdm1, kshift, L1, R1, t2_1_ijs, t2_exchanged):
+    """Trace exchanged particle pairs into both diagonal blocks."""
+    nkpts, nocc = adc.nkpts, adc.nocc
     ki, ka = np.indices((nkpts, nkpts))
-    kj = kconserv_s[ki, ka]
-    t1_oovv_ijas = t1_oovv_ijs_b[idx0, kj]
-    t1_oovv_ijsa = t1_oovv_ijs[idx0, kj]
+    kj = adc.khelper.kconserv[kshift, ki, ka]
+    t2_1_ijas = t2_exchanged[ki, kj]
+    t2_1_ijsa = t2_1_ijs[ki, kj]
     # Occupied-occupied density block.
     rdm1[:, :nocc, :nocc] -= einsum(
         'a,b,KkIiac,KkJicb->KIJ',
-        L1, R1, t1_oovv_ijs, t1_oovv_ijs_b.conj())
+        L1, R1, t2_1_ijs, t2_exchanged.conj())
     rdm1[:, :nocc, :nocc] -= einsum(
         'a,b,KkIica,KkJibc->KIJ',
-        L1, R1, t1_oovv_ijs_b, t1_oovv_ijs.conj())
+        L1, R1, t2_exchanged, t2_1_ijs.conj())
     rdm1[:, :nocc, :nocc] += 2 * einsum(
         'a,b,KkIica,KkJicb->KIJ',
-        L1, R1, t1_oovv_ijs_b, t1_oovv_ijs_b.conj())
+        L1, R1, t2_exchanged, t2_exchanged.conj())
     # Virtual-virtual density block.
-    rdm1[kshift, nocc:, nocc:] += 1 / 2 * einsum(
+    rdm1[kshift, nocc:, nocc:] += 0.5 * einsum(
         'A,a,kKijBb,kKijba->AB',
-        L1, R1, t1_oovv_ijs, t1_oovv_ijs_b.conj())
-    rdm1[kshift, nocc:, nocc:] += 1 / 2 * einsum(
+        L1, R1, t2_1_ijs, t2_exchanged.conj())
+    rdm1[kshift, nocc:, nocc:] += 0.5 * einsum(
         'a,B,kKijab,kKijbA->AB',
-        L1, R1, t1_oovv_ijs, t1_oovv_ijs_b.conj())
+        L1, R1, t2_1_ijs, t2_exchanged.conj())
     rdm1[:, nocc:, nocc:] -= 2 * einsum(
         'a,b,kKijBa,kKijAb->KAB',
-        L1, R1, t1_oovv_ijas, t1_oovv_ijas.conj())
+        L1, R1, t2_1_ijas, t2_1_ijas.conj())
     rdm1[:, nocc:, nocc:] += einsum(
         'a,b,kKijBa,kKijbA->KAB',
-        L1, R1, t1_oovv_ijas, t1_oovv_ijsa.conj())
-    del (t1_oovv_ijas)
-    del (t1_oovv_ijsa)
-    del (t1_oovv_ijs)
-    del (t1_oovv_ijs_b)
-
-    # Virtual-occupied density block.
-    rdm1[:, nocc:, :nocc] = rdm1[:, :nocc, nocc:].conj().transpose(0, 2, 1)
-
-    if self.approx_trans_moments is False or self.method == "adc(3)":
-        rdm1[kshift, :nocc, nocc:] -= einsum(
-            'a,A,Ia->IA',
-            L1, R1, t2_ov[kshift])
-        rdm1[:, :nocc, nocc:] += 2 * LR * t2_ov
-        # Virtual-occupied density block.
-        rdm1[:, nocc:, :nocc] = rdm1[:, :nocc, nocc:].conj().transpose(
-            0, 2, 1)
-
-    return rdm1
+        L1, R1, t2_1_ijas, t2_1_ijsa.conj())

@@ -72,101 +72,21 @@ def make_ref_rdm1(adc, with_frozen=True, ao_repr=False):
         (2, 2, 2)
     """
 
-    t1 = adc.t1
-    t2 = adc.t2
-    t2_ov = t1[0]
-    t1_oovv = t2[0]
+    nkpts, nocc, nmo = adc.nkpts, adc.nocc, adc.nmo
+    rdm1 = np.zeros((nkpts, nmo, nmo), dtype=np.complex128)
+    rdm1[:, :nocc, :nocc] = np.eye(nocc)
+    _add_doubles_density(adc, rdm1)
 
-    nocc = adc.nocc
-    nmo = adc.nmo
-    nvir = nmo - nocc
-    nkpts = adc.nkpts
+    if not adc.approx_trans_moments or adc.method == 'adc(3)':
+        rdm1[:, :nocc, nocc:] += adc.t1[0]
+    if adc.method == 'adc(3)':
+        _add_third_order_density(adc, rdm1)
 
-    # Start from the closed-shell reference occupation.
-    OPDM = np.zeros((nkpts, nmo, nmo), dtype=np.complex128)
-    OPDM[:, :nocc, :nocc] += np.identity(nocc)
-
-    # Contract first-order doubles into the ADC(2) reference density.
-    kj, ka = np.indices((nkpts, nkpts))
-    idx0 = np.arange(nkpts)[:, None]
-    oo = np.zeros((nkpts, nocc, nocc), dtype=np.complex128)
-    vv = np.zeros((nkpts, nvir, nvir), dtype=np.complex128)
-    for ki in range(nkpts):
-        kb = adc.khelper.kconserv[ki, ka, kj]
-        t1_oovv_np = np.array(t1_oovv[ki])
-        t1_oovv_ijb = t1_oovv_np[idx0, kb]
-
-        oo[ki] -= 2 * einsum(
-            'KkIiab,KkJiab->IJ',
-            t1_oovv_np, t1_oovv_np.conj())
-        oo[ki] += einsum('KkIiab,KkJiba->IJ', t1_oovv_np, t1_oovv_ijb.conj())
-        vv += 2 * einsum('kKijBa,kKijAa->KAB', t1_oovv_np, t1_oovv_np.conj())
-        vv -= einsum('kKijBa,kKijaA->KAB', t1_oovv_np, t1_oovv_ijb.conj())
-        del (t1_oovv_np)
-        del (t1_oovv_ijb)
-
-    OPDM[:, :nocc, :nocc] += oo
-    OPDM[:, nocc:, nocc:] += vv
-    del (oo)
-    del (vv)
-
-    if adc.approx_trans_moments is False or adc.method == "adc(3)":
-        # Add the singles contribution to the occupied-virtual block.
-        OPDM[:, :nocc, nocc:] += t2_ov
-        # Recover the virtual-occupied block by Hermitian symmetry.
-        OPDM[:, nocc:, :nocc] = OPDM[:, :nocc, nocc:].conj().transpose(0, 2, 1)
-
-    # Include third-order corrections to the reference density.
-    if adc.method == "adc(3)":
-        t2_oovv = t2[1]
-
-        for ki in range(nkpts):
-            for kj in range(nkpts):
-                for ka in range(nkpts):
-                    kb = adc.khelper.kconserv[ki, ka, kj]
-                    # Contract first- and second-order doubles over virtual
-                    # pairs.
-                    OPDM[ki][:nocc, :nocc] -= 2 * einsum(
-                        'Iiab,Jiab->IJ',
-                        t1_oovv[ki][kj][ka], t2_oovv[ki][kj][ka].conj())
-                    OPDM[ki][:nocc, :nocc] += einsum(
-                        'Iiab,Jiba->IJ',
-                        t1_oovv[ki][kj][ka], t2_oovv[ki][kj][kb].conj())
-                    OPDM[ki][:nocc, :nocc] -= 2 * einsum(
-                        'Jiab,Iiab->IJ',
-                        t1_oovv[ki][kj][ka].conj(), t2_oovv[ki][kj][ka])
-                    OPDM[ki][:nocc, :nocc] += einsum(
-                        'Jiab,Iiba->IJ',
-                        t1_oovv[ki][kj][ka].conj(), t2_oovv[ki][kj][kb])
-                    # Trace the same amplitude products over occupied pairs.
-                    OPDM[ka][nocc:, nocc:] += 2 * einsum(
-                        'ijBa,ijAa->AB',
-                        t1_oovv[ki][kj][ka], t2_oovv[ki][kj][ka].conj())
-                    OPDM[ka][nocc:, nocc:] -= einsum(
-                        'ijBa,ijaA->AB',
-                        t1_oovv[ki][kj][ka], t2_oovv[ki][kj][kb].conj())
-                    OPDM[ka][nocc:, nocc:] += 2 * einsum(
-                        'ijAa,ijBa->AB',
-                        t1_oovv[ki][kj][ka].conj(), t2_oovv[ki][kj][ka])
-                    OPDM[ka][nocc:, nocc:] -= einsum(
-                        'ijAa,ijaB->AB',
-                        t1_oovv[ki][kj][ka].conj(), t2_oovv[ki][kj][kb])
-
-                ka = ki
-                kb = kj
-                # Mix doubles and singles in the occupied-virtual block.
-                OPDM[ki][:nocc, nocc:] += einsum(
-                    'IiAa,ia->IA',
-                    t1_oovv[ki][kj][ka], t2_ov[kj].conj())
-                OPDM[ki][:nocc, nocc:] -= 1 / 2 * einsum(
-                    'IiaA,ia->IA',
-                    t1_oovv[ki][kj][kb], t2_ov[kj].conj())
-            # Complete the Hermitian pair of off-diagonal blocks.
-            OPDM[ki][nocc:, :nocc] = OPDM[ki][:nocc, nocc:].conj().T
+    rdm1[:, nocc:, :nocc] = rdm1[:, :nocc, nocc:].conj().transpose(0, 2, 1)
 
     # Combine each half-density with its adjoint for the spin sum.
     for ki in range(nkpts):
-        OPDM[ki] += OPDM[ki].conj().T
+        rdm1[ki] += rdm1[ki].conj().T
 
     # Embed the active density in the original MO space at each k point.
     if with_frozen and adc.frozen is not None:
@@ -181,8 +101,8 @@ def make_ref_rdm1(adc, with_frozen=True, ao_repr=False):
         for k in k_idx:
             moidx = np.where(mask[k])[0]
             active = p_k_idx[k]
-            dm[k][np.ix_(moidx, moidx)] = OPDM[k][np.ix_(active, active)]
-        OPDM = dm
+            dm[k][np.ix_(moidx, moidx)] = rdm1[k][np.ix_(active, active)]
+        rdm1 = dm
 
     if ao_repr:
         if with_frozen and adc.frozen is not None:
@@ -191,11 +111,182 @@ def make_ref_rdm1(adc, with_frozen=True, ao_repr=False):
         else:
             mo = padded_mo_coeff(adc, adc.mo_coeff)
         # AO and active MO dimensions may differ after freezing or FNO.
-        OPDM = np.asarray([
-            einsum('pI,IJ,qJ->pq', c, OPDM[k], c.conj())
+        rdm1 = np.asarray([
+            einsum('pI,IJ,qJ->pq', c, rdm1[k], c.conj())
             for k, c in enumerate(mo)])
 
-    return OPDM
+    return rdm1
+
+
+def _add_third_order_density(adc, rdm1):
+    """Mix first-order doubles with second-order singles and doubles."""
+    nkpts, nocc = adc.nkpts, adc.nocc
+    t1_2 = adc.t1[0]
+    t2_1, t2_2 = adc.t2[:2]
+    for ki in range(nkpts):
+        for kj in range(nkpts):
+            for ka in range(nkpts):
+                kb = adc.khelper.kconserv[ki, ka, kj]
+                # Index all momentum axes at once for disk-backed doubles.
+                first = t2_1[ki, kj, ka]
+                second = t2_2[ki, kj, ka]
+                exchange = second if ka == kb else t2_2[ki, kj, kb]
+                # Contract first- and second-order doubles over virtual
+                # pairs.
+                rdm1[ki, :nocc, :nocc] -= 2 * einsum(
+                    'Iiab,Jiab->IJ',
+                    first, second.conj())
+                rdm1[ki, :nocc, :nocc] += einsum(
+                    'Iiab,Jiba->IJ',
+                    first, exchange.conj())
+                rdm1[ki, :nocc, :nocc] -= 2 * einsum(
+                    'Jiab,Iiab->IJ',
+                    first.conj(), second)
+                rdm1[ki, :nocc, :nocc] += einsum(
+                    'Jiab,Iiba->IJ',
+                    first.conj(), exchange)
+                # Trace the same amplitude products over occupied pairs.
+                rdm1[ka, nocc:, nocc:] += 2 * einsum(
+                    'ijBa,ijAa->AB',
+                    first, second.conj())
+                rdm1[ka, nocc:, nocc:] -= einsum(
+                    'ijBa,ijaA->AB',
+                    first, exchange.conj())
+                rdm1[ka, nocc:, nocc:] += 2 * einsum(
+                    'ijAa,ijBa->AB',
+                    first.conj(), second)
+                rdm1[ka, nocc:, nocc:] -= einsum(
+                    'ijAa,ijaB->AB',
+                    first.conj(), exchange)
+                del first, second, exchange
+
+            ka = ki
+            kb = kj
+            # Mix doubles and singles in the occupied-virtual block.
+            rdm1[ki, :nocc, nocc:] += einsum(
+                'IiAa,ia->IA',
+                t2_1[ki, kj, ka], t1_2[kj].conj())
+            rdm1[ki, :nocc, nocc:] -= 0.5 * einsum(
+                'IiaA,ia->IA',
+                t2_1[ki, kj, kb], t1_2[kj].conj())
+
+
+def _add_doubles_density(adc, rdm1, *, kshift=None, weight=1, L2=None,
+                         R1=None):
+    """Trace first-order doubles once per occupied momentum.
+
+    The reference uses a half-density and adds its adjoint later.
+    Charged densities use both spins here and also require mixed
+    left-doubles/right-singles terms. Save only the exchanged slice
+    at the external momentum for the final sector contractions.
+    """
+    nkpts, nocc, nvir = adc.nkpts, adc.nocc, adc.nvir
+    charged = kshift is not None
+    spin = 2 if charged else 1
+    t2_1 = adc.t2[0]
+    oo = np.zeros((nkpts, nocc, nocc), dtype=rdm1.dtype)
+    vv = np.zeros((nkpts, nvir, nvir), dtype=rdm1.dtype)
+    exchanged = None
+    if charged:
+        ov = np.zeros((nkpts, nocc, nvir), dtype=rdm1.dtype)
+        exchanged = np.empty(t2_1.shape[1:], dtype=t2_1.dtype)
+
+    kj, ka = np.indices((nkpts, nkpts))
+    for ki in range(nkpts):
+        kb = adc.khelper.kconserv[ki, ka, kj]
+        direct = np.asarray(t2_1[ki])
+        exchange = direct[kj, kb]
+        oo[ki] -= 2 * spin * einsum(
+            'KkIiab,KkJiab->IJ', direct, direct.conj())
+        oo[ki] += spin * einsum(
+            'KkIiab,KkJiba->IJ', direct, exchange.conj())
+        vv += 2 * spin * einsum(
+            'kKijBa,kKijAa->KAB', direct, direct.conj())
+        vv -= spin * einsum(
+            'kKijBa,kKijaA->KAB', direct, exchange.conj())
+        if charged:
+            exchanged[ki] = exchange[:, kshift]
+            adc._density.add_mixed_block(ov, ki, kshift, L2, R1, direct)
+        del direct, exchange
+
+    if charged:
+        oo *= weight
+        vv *= weight
+        rdm1[:, :nocc, nocc:] += ov
+    rdm1[:, :nocc, :nocc] += oo
+    rdm1[:, nocc:, nocc:] += vv
+    return exchanged
+
+
+def make_rdm1_eigenvectors(self, L, R, kshift, if_ss):
+    r"""Contract left/right charged vectors into an active MO density.
+
+    The blocked contractions retain three independent ground-amplitude
+    k axes and the sector-conserving doubles layout. Occupied-virtual
+    ground-state terms follow approx_trans_moments and the ADC order.
+
+    Args:
+        L, R (array_like): Metric-normalized state vectors of length
+            vector_size(). Each is copied; L is conjugated internally.
+            For an ordinary state density, pass the same ket vector twice.
+        kshift (int): Charged momentum sector.
+        if_ss (bool): Add the reference-density contribution used in
+            state-specific FNO generation; False gives the charged density.
+
+    Returns:
+        ndarray: Complex active MO density of shape (nkpts, nmo, nmo).
+        The routine neither restores frozen orbitals nor transforms to AOs.
+
+    Examples:
+        >>> import numpy as np
+        >>> from pyscf.pbc import gto, scf
+        >>> from pyscf.pbc.adc import KRADCIP
+        >>> cell = gto.M(
+        ...     atom='He 0 0 0',
+        ...     a=np.eye(3) * 3,
+        ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
+        ...     verbose=0)
+        >>> kmf = scf.KRHF(
+        ...     cell, cell.make_kpts([1, 1, 2]),
+        ...     exxdiv=None).density_fit().run()
+        >>> mykradcip = KRADCIP(kmf).run(0)
+        >>> excitation_results = mykradcip.kernel(1, kptlist=[0])
+        >>> ket = mykradcip.renormalize_eigenvectors(
+        ...     0, mykradcip.U[0].T.copy(), 1)
+        >>> density = mykradcip.make_rdm1_eigenvectors(
+        ...     ket[:, 0], ket[:, 0], 0, False)
+        >>> density.shape
+        (2, 2, 2)
+    """
+    nocc, nmo = self.nocc, self.nmo
+    split = self.n_singles
+    shape = self.doubles_shape
+    left = np.array(L).ravel().conj()
+    right = np.array(R).ravel()
+    L1, L2 = left[:split], left[split:].reshape(shape)
+    R1, R2 = right[:split], right[split:].reshape(shape)
+
+    rdm1 = np.zeros((self.nkpts, nmo, nmo), dtype=np.complex128)
+    # IP retains the reordered left doubles, EA a fixed amplitude slice.
+    partner = self._density.add_vector_terms(
+        self, rdm1, kshift, L1, L2, R1, R2)
+    weight = np.dot(L1, R1)
+    if if_ss:
+        rdm1[:, :nocc, :nocc] += np.eye(nocc)
+        weight += 1
+
+    exchanged = _add_doubles_density(
+        self, rdm1, kshift=kshift, weight=weight, L2=L2, R1=R1)
+    self._density.add_exchange_terms(
+        self, rdm1, kshift, L1, R1, partner, exchanged)
+    if not self.approx_trans_moments or self.method == 'adc(3)':
+        # Each sector contracts the fixed orbital with its own index order.
+        singles = self.t1[0]
+        rdm1[kshift, :nocc, nocc:] -= einsum(
+            self._density.SINGLES_EQUATION, L1, R1, singles[kshift])
+        rdm1[:, :nocc, nocc:] += 2 * weight * singles
+    rdm1[:, nocc:, :nocc] = rdm1[:, :nocc, nocc:].conj().transpose(0, 2, 1)
+    return rdm1
 
 
 def _make_rdm1(self, root=None, kptlist=None, K_idx=None, if_ss=False):
@@ -279,7 +370,9 @@ def make_rdm1(self, kptlist=None, root=None, K_idx=None,
         with_frozen (bool): Restore frozen MOs and their occupied density.
         ao_repr (bool): Return AO matrices instead of padded active MO
             matrices (or full MO matrices when frozen MOs are restored).
-        if_ss (bool): Include an additional reference-density contribution.
+        if_ss (bool): Add the state-specific FNO contribution. This
+            adds one occupied identity and increases the reference
+            correlation weight by one. FNO uses the virtual block.
 
     Returns:
         list[ndarray] or ndarray: Densities with axes (sector, root, k, p,

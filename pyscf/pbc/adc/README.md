@@ -137,6 +137,13 @@ for the shared arrays and Davidson vectors separately. Only EE adds
 pack small density-fitted `ovvv` blocks before export. The worker reopens
 the arrays, reconstructs the public driver and calls `solve_one` directly.
 
+For IP or EA, `make_action` in `kadc_charged.py` selects a momentum
+batch size. If a single assignment exceeds the budget, the sector's
+`_stream` module reads orbital slices. Both paths first apply the ADC(2)
+terms, then the doubles interactions for ADC(2)-x and ADC(3), and
+finally the ADC(3) corrections to the singles–doubles couplings.
+The charged driver applies the finite-size correction and pole sign once.
+
 ### Follow the density and frozen natural orbital workflow
 
 Frozen natural orbitals (FNOs) reduce the virtual space. Choose
@@ -161,7 +168,7 @@ flowchart TD
 
 | File | Where to look |
 | --- | --- |
-| [kadc_rdm.py](kadc_rdm.py) | Builds the reference one-particle density. Dispatches charged root densities, restores frozen orbitals and optionally transforms to the AO basis. |
+| [kadc_rdm.py](kadc_rdm.py) | Shares doubles traces across reference and charged densities. Unpacks charged roots, restores frozen orbitals and optionally transforms to the AO basis. |
 | [kadc_ip_rdm.py](kadc_ip_rdm.py) | Contracts IP eigenvectors in the one-hole and two-hole–one-particle spaces. |
 | [kadc_ea_rdm.py](kadc_ea_rdm.py) | Contracts EA eigenvectors in the one-particle and two-particle–one-hole spaces. |
 | [kadc_fno.py](kadc_fno.py) | Selects densities, diagonalizes the virtual density block, truncates and semicanonicalizes orbitals, and calls `compute_correction` for each cutoff. |
@@ -267,8 +274,11 @@ Short columns are padded with empty fields.
 
 ## Calling the low-level interfaces
 
-For charged solvers, pass the singles blocks with `imds=` to both
-`get_diag` and `matvec`. Use `gen_matvec` to prepare both together.
+All sectors accept `imds=` in `get_diag` and `matvec`. For IP and EA,
+pass all singles blocks from `get_imds`. For EE, supply the particle–hole
+matrix for the selected momentum transfer. Use `gen_matvec` to prepare
+both the callable and the diagonal from the same intermediates.
+
 The charged `_mask_frozen` helper takes a replacement value through
 `const`. Use zero for trial vectors and a large positive energy for a
 Davidson diagonal. `make_ref_rdm1` is available on all KRHF drivers.

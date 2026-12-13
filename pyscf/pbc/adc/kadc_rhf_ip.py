@@ -101,6 +101,7 @@ class KRADCIP(_KRADCCharged):
 
     # Supply the one-hole and two-hole/one-particle blocks to the driver.
 
+    _density = kadc_ip_rdm
     _stream = kadc_rhf_ip_stream
     _pole_sign = -1
 
@@ -808,8 +809,6 @@ class KRADCIP(_KRADCCharged):
                 T1 -= 0.5 * einsum(
                     'ikc,kc->i',
                     t2_1[kshift, kk, kk][:, :, :, virtual], singles)
-
-    make_rdm1_eigenvectors = kadc_ip_rdm.make_rdm1_eigenvectors
 
     @property
     def singles_shape(self):

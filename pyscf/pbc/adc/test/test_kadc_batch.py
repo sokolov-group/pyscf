@@ -78,6 +78,27 @@ class BatchTests(unittest.TestCase):
                                 atol=2e-12, rtol=0)
                             np.testing.assert_array_equal(x, original)
 
+    def test_state_specific_density(self):
+        """Check the reference contribution to the ADC(2) FNO block."""
+        for cls in (adc.KRADCIP, adc.KRADCEA):
+            model = self._model(cls).set(method='adc(2)')
+            with self.subTest(cls=cls):
+                model.kernel(1, kptlist=[1])
+                ket = model.U[0, 0].copy()
+                original = ket.copy()
+                density = model.make_rdm1_eigenvectors
+                difference = (density(ket, ket, 1, True)
+                              - density(ket, ket, 1, False))
+                reference = model.make_ref_rdm1(with_frozen=False)
+                # if_ss adds the correlation correction and one occupied
+                # identity. The spin-summed reference has two identities.
+                occupied = slice(model.nocc)
+                expected = reference.copy()
+                expected[:, occupied, occupied] -= np.eye(model.nocc)
+                np.testing.assert_allclose(
+                    difference, expected, atol=2e-12, rtol=0)
+                np.testing.assert_array_equal(ket, original)
+
     def test_third_order_singles(self):
         model = self._model(adc.KRADCEE)
         with model.ao2mo() as eris:

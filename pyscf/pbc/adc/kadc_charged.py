@@ -189,6 +189,7 @@ class _KRADCCharged(_KRADCSector):
 
     _strength_label = 'Spec factor'
 
+    make_rdm1_eigenvectors = kadc_rdm.make_rdm1_eigenvectors
     _make_rdm1 = kadc_rdm._make_rdm1
     make_rdm1 = kadc_rdm.make_rdm1
 
