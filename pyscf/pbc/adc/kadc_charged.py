@@ -121,12 +121,12 @@ def make_action(adc, eris, shift, singles, madelung):
     if batch_size < 1:
         return None
     batch_size = min(batch_size, adc.momentum_chunk_size or batch_size)
-    ctx = MomentumContractions(
+    context = MomentumContractions(
         adc, eris, shift, t1=adc.t1 or (None, None),
         t2=adc.t2 or (None, None), cache_bytes=int(available * 0.1))
     apply_base = adc._apply_base
     apply_doubles = adc._apply_doubles
-    apply_coupling = adc._apply_third
+    apply_coupling = adc._apply_third_order_coupling
     pole_sign = adc._pole_sign
     singles_shape = adc.singles_shape
     doubles_shape = adc.doubles_shape
@@ -145,12 +145,12 @@ def make_action(adc, eris, shift, singles, madelung):
         sigma_vector, r1, r2, sigma1, sigma2 = start_sigma(
             singles, trial, singles_shape, doubles_shape, dtype)
         for first, second in _grids(nkpts, 2, batch_size):
-            apply_base(ctx, first, second, r1, r2, sigma1, sigma2)
+            apply_base(context, first, second, r1, r2, sigma1, sigma2)
         if method != 'adc(2)':
             for indices in _grids(nkpts, 3, batch_size):
-                apply_doubles(ctx, *indices, r2, sigma2)
+                apply_doubles(context, *indices, r2, sigma2)
                 if method == 'adc(3)':
-                    apply_coupling(ctx, *indices, r1, r2, sigma1, sigma2)
+                    apply_coupling(context, *indices, r1, r2, sigma1, sigma2)
             if madelung is not None:
                 sigma2 -= pole_sign * madelung * r2
         if pole_sign < 0:

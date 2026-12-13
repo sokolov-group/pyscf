@@ -503,11 +503,11 @@ class KRADCIP(_KRADCCharged):
         return M_ij
 
     @staticmethod
-    def _apply_base(ctx, kj, kk, r1, r2, sigma1, sigma2):
+    def _apply_base(context, kj, kk, r1, r2, sigma1, sigma2):
         """Couple a hole to two holes and one particle.
 
         Args:
-            ctx (MomentumContractions): Integrals, energies and mesh maps.
+            context (MomentumContractions): Integrals, energies and mesh maps.
             kj, kk (ndarray): Equal-length vectors of free mesh indices.
             r1 (ndarray): Trial singles of length nocc.
             r2 (ndarray): Trial doubles (nkpts, nkpts, nvir, nocc, nocc).
@@ -517,24 +517,24 @@ class KRADCIP(_KRADCCharged):
         Returns:
             None: Initialize each selected doubles row exactly once.
         """
-        contract = ctx.contract_batch
-        ka = ctx.kconserv[kk, ctx.kshift, kj]
-        direct = ctx.gather('ovoo', (kj, ka, kk))
-        exchange = ctx.gather('ovoo', (kk, ka, kj)).swapaxes(1, 3)
+        contract = context.contract_batch
+        ka = context.kconserv[kk, context.kshift, kj]
+        direct = context.gather('ovoo', (kj, ka, kk))
+        exchange = context.gather('ovoo', (kk, ka, kj)).swapaxes(1, 3)
         sigma1 += contract(
             'tjaki,tajk->i', (2 * direct - exchange).conj(), r2[ka, kj])
-        e_occ, e_vir = ctx.data['eo'], ctx.data['ev']
+        e_occ, e_vir = context.data['eo'], context.data['ev']
         energy_gap = (e_occ[kj, None, :, None] + e_occ[kk, None, None, :]
                 - e_vir[ka, :, None, None])
         sigma2[ka, kj] = energy_gap * r2[ka, kj] + contract(
             'tjaki,i->tajk', direct, r1)
 
     @staticmethod
-    def _apply_doubles(ctx, kj, kk, kh, r2, sigma2):
+    def _apply_doubles(context, kj, kk, kh, r2, sigma2):
         """First-order doubles interaction shared by IP-ADC(2)-x and IP-ADC(3).
 
         Args:
-            ctx (MomentumContractions): Integrals, energies and mesh maps.
+            context (MomentumContractions): Integrals, energies and mesh maps.
             kj, kk, kh (ndarray): Equal-length vectors of free mesh indices.
             r2 (ndarray): Trial doubles (nkpts, nkpts, nvir, nocc, nocc).
             sigma2 (ndarray): Writable doubles with the same axes as r2.
@@ -542,31 +542,36 @@ class KRADCIP(_KRADCCharged):
         Returns:
             None: Sum repeated rows over the internal momentum.
         """
-        contract, conserve = ctx.contract_batch, ctx.kconserv
-        ka = conserve[kk, ctx.kshift, kj]
+        contract, conserve = context.contract_batch, context.kconserv
+        ka = conserve[kk, context.kshift, kj]
         ki = conserve[kj, kh, kk]
         block = -0.5 * contract(
-            'tkijh,tahi->tajk', ctx.gather('oooo', (kk, ki, kj)), r2[ka, kh])
+            'tkijh,tahi->tajk',
+            context.gather('oooo', (kk, ki, kj)), r2[ka, kh])
         block -= 0.5 * contract(
-            'tkhji,taih->tajk', ctx.gather('oooo', (kk, kh, kj)), r2[ka, ki])
+            'tkhji,taih->tajk',
+            context.gather('oooo', (kk, kh, kj)), r2[ka, ki])
         # The two equivalent internal-hole sums have identical dummy indices.
         kb = conserve[ka, kk, kh]
         block += contract(
-            'tkhba,tbjh->tajk', ctx.gather('oovv', (kk, kh, kb)), r2[kb, kj])
+            'tkhba,tbjh->tajk',
+            context.gather('oovv', (kk, kh, kb)), r2[kb, kj])
         kb = conserve[ka, kj, kh]
         block += contract(
-            'tjhba,tbhk->tajk', ctx.gather('oovv', (kj, kh, kb)), r2[kb, kh])
-        ovvo = ctx.gather('ovvo', (kj, ka, kb))
+            'tjhba,tbhk->tajk',
+            context.gather('oovv', (kj, kh, kb)), r2[kb, kh])
+        ovvo = context.gather('ovvo', (kj, ka, kb))
         block += contract('tjabh,tbkh->tajk', ovvo, r2[kb, kk])
         block -= 2 * contract('tjabh,tbhk->tajk', ovvo, r2[kb, kh])
         np.add.at(sigma2, (ka, kj), block)
 
     @staticmethod
-    def _apply_third(ctx, kj, kk, kb, r1, r2, sigma1, sigma2):
+    def _apply_third_order_coupling(context, kj, kk, kb,
+                                    r1, r2, sigma1, sigma2):
         """Second-order singles-doubles couplings for IP-ADC(3).
 
         Args:
-            ctx (MomentumContractions): Integrals, energies and mesh maps.
+            context (MomentumContractions): Integrals, energies and mesh maps.
             kj, kk, kb (ndarray): Equal-length vectors of free mesh indices.
             r1 (ndarray): Trial singles of length nocc.
             r2 (ndarray): Trial doubles (nkpts, nkpts, nvir, nocc, nocc).
@@ -576,60 +581,63 @@ class KRADCIP(_KRADCCharged):
         Returns:
             None: Add both directions of the dressed coupling.
         """
-        contract, conserve = ctx.contract_batch, ctx.kconserv
-        ka = conserve[kj, ctx.kshift, kk]
+        contract, conserve = context.contract_batch, context.kconserv
+        ka = conserve[kj, context.kshift, kk]
         kd = conserve[kj, kb, kk]
         ki = conserve[kd, ka, kb]
-        direct = ctx.gather('t2_1', (kj, kk, kb))
-        exchange = ctx.gather('t2_1', (kk, kj, kb)).swapaxes(1, 2)
+        direct = context.gather('t2_1', (kj, kk, kb))
+        exchange = context.gather('t2_1', (kk, kj, kb)).swapaxes(1, 2)
         r2_diff = r2[ka, kj] - r2[ka, kk].swapaxes(2, 3)
         pair = contract('tjkbd,tajk->tabd', direct, r2[ka, kj])
         antisym = 0.25 * contract(
             'tjkbd,tajk->tabd', direct - exchange, r2_diff)
-        ovvv = ctx.gather('ovvv', (ki, kd, ka))
+        ovvv = context.gather('ovvv', (ki, kd, ka))
         sigma1 += contract('tabd,tidab->i', pair + antisym, ovvv)
         sigma1 -= contract(
-            'tabd,tibad->i', antisym, ctx.gather('ovvv', (ki, kb, ka)))
+            'tabd,tibad->i', antisym, context.gather('ovvv', (ki, kb, ka)))
         virtual = contract('i,tidab->tdba', r1, ovvv.conj())
         block = contract('tdba,tjkbd->tajk', virtual, direct.conj())
 
         # The two occupied contractions coincide after interchanging j and k.
         kh = conserve[ka, kj, kb]
         ki = conserve[kk, kh, kb]
-        t2_block = ctx.gather('t2_1', (kj, kh, ka))
-        t2_diff = t2_block - ctx.gather('t2_1', (kh, kj, ka)).swapaxes(1, 2)
+        t2_block = context.gather('t2_1', (kj, kh, ka))
+        exchange = context.gather('t2_1', (kh, kj, ka)).swapaxes(1, 2)
+        t2_diff = t2_block - exchange
         mixed = contract(
-            'thjba,tajk->tbhk', ctx.gather('t2_1', (kh, kj, kb)), r2[ka, kj])
+            'thjba,tajk->tbhk',
+            context.gather('t2_1', (kh, kj, kb)), r2[ka, kj])
         mixed += contract('tjhab,tajk->tbhk', t2_diff, r2_diff)
         forward = contract('tjhab,tajk->tbhk', t2_diff, r2[ka, kj])
         forward += contract('tjhab,tajk->tbhk', t2_block, r2_diff)
         reverse = contract(
-            'tjhba,takj->tbhk', ctx.gather('t2_1', (kj, kh, kb)), r2[ka, kk])
+            'tjhba,takj->tbhk',
+            context.gather('t2_1', (kj, kh, kb)), r2[ka, kk])
         sigma1 += contract(
             'tbhk,thbik->i', mixed + forward,
-            ctx.gather('ovoo', (kh, kb, ki)))
+            context.gather('ovoo', (kh, kb, ki)))
         sigma1 -= contract(
             'tbhk,tibhk->i', mixed + reverse,
-            ctx.gather('ovoo', (ki, kb, kh)))
+            context.gather('ovoo', (ki, kb, kh)))
 
         # Reverse coupling. Here the third free momentum is an occupied line.
         kh = kb
         kb = conserve[kj, ka, kh]
         ki = conserve[kk, kh, kb]
         left = contract(
-            'i,thbik->tkbh', r1, ctx.gather('ovoo', (kh, kb, ki)).conj())
+            'i,thbik->tkbh', r1, context.gather('ovoo', (kh, kb, ki)).conj())
         right = contract(
-            'i,tibhk->tkbh', r1, ctx.gather('ovoo', (ki, kb, kh)).conj())
-        t2_block = ctx.gather('t2_1', (kh, kj, kb))
+            'i,tibhk->tkbh', r1, context.gather('ovoo', (ki, kb, kh)).conj())
+        t2_block = context.gather('t2_1', (kh, kj, kb))
         block += contract('tkbh,thjba->tajk', left - right, t2_block.conj())
-        t2_diff = (ctx.gather('t2_1', (kj, kh, ka))
-                - ctx.gather('t2_1', (kh, kj, ka)).swapaxes(1, 2))
+        t2_diff = (context.gather('t2_1', (kj, kh, ka))
+                - context.gather('t2_1', (kh, kj, ka)).swapaxes(1, 2))
         block += contract('tkbh,tjhab->tajk', left, t2_diff.conj())
         kb = conserve[kk, ka, kh]
         ki = conserve[kj, kh, kb]
         right = contract(
-            'i,tibhj->tjbh', r1, ctx.gather('ovoo', (ki, kb, kh)).conj())
-        t2_block = ctx.gather('t2_1', (kk, kh, kb))
+            'i,tibhj->tjbh', r1, context.gather('ovoo', (ki, kb, kh)).conj())
+        t2_block = context.gather('t2_1', (kk, kh, kb))
         block -= contract('tjbh,tkhba->tajk', right, t2_block.conj())
         np.add.at(sigma2, (ka, kj), block)
 
