@@ -51,7 +51,7 @@ class KADCBase(lib.StreamObject, ABC):
         'method', 'nroots', 'nworkers', 'momentum_chunk_size', 'table_format',
         'checkpoint_dir', 'tensor_backend', 'max_space', 'max_cycle',
         'conv_tol', 'tol_residual', 'compute_properties',
-        'E', 'T', 'U', 'X', 'P', 'converged', 'e_corr', 'cell', 'kpts',
+        'E', 'U', 'X', 'P', 'converged', 'e_corr', 'cell', 'kpts',
     }
     nroots = 1
     nworkers = None
@@ -250,10 +250,10 @@ class KADCBase(lib.StreamObject, ABC):
         r"""Clear saved excited-state data after a reference-only calculation.
 
         Returns:
-            None: Set E, U, P, X, T and converged to None.
+            None: Set E, U, P, X and converged to None.
             Ground-state amplitudes, energy and orbitals remain available.
         """
-        self.E = self.U = self.P = self.X = self.T = None
+        self.E = self.U = self.P = self.X = None
         self.converged = None
         self._kptlist = None
 

@@ -108,15 +108,18 @@ class DriverAPI(unittest.TestCase):
             source = source_type(mf).set(method='adc(3)',
                                          approx_trans_moments=False)
             source.chunk_size = 2
-            source.density_gv = np.array([0.1, 0.2, 0.3])
             source.ground_state_energy()
             amplitude = np.asarray(source.t2[0]).copy()
             # Populate sector caches to detect accidental result sharing.
             source.E = source.P = np.ones((1, 1))
-            source.U = source.X = source.T = np.ones((1, 1, 1))
+            source.U = source.X = np.ones((1, 1, 1))
             source.converged = np.ones((1, 1), dtype=bool)
-            source._ee_momentum[0] = 'old momentum map'
-            source._transition_cache[0] = 'old transition density'
+            if source_type is adc.KRADCEE:
+                source.density_gv = np.array([0.1, 0.2, 0.3])
+                source.oscillator_strength_mode = 'periodic'
+                source.T = source.X
+                source._ee_momentum[0] = 'old momentum map'
+                source._transition_cache[0] = 'old transition density'
             source.sector_specific_result = 'do not copy'
             converted = []
             for target_type in classes:
@@ -137,12 +140,28 @@ class DriverAPI(unittest.TestCase):
                     self.assertFalse(hasattr(target, 'type_'))
                     self.assertFalse(hasattr(target, 'sector_specific_result'))
                     self.assertNotIn('_amp_h5file', target.__dict__)
-                    for name in ('E', 'U', 'P', 'X', 'T', 'converged'):
+                    for name in ('E', 'U', 'P', 'X', 'converged'):
                         self.assertIsNone(getattr(target, name))
-                    self.assertEqual(target._ee_momentum, {})
-                    self.assertEqual(target._transition_cache, {})
-                    target.density_gv[0] = 1.0
-                    self.assertEqual(source.density_gv[0], 0.1)
+                    if target_type is adc.KRADCEE:
+                        self.assertIsNone(target.T)
+                        self.assertEqual(target._ee_momentum, {})
+                        self.assertEqual(target._transition_cache, {})
+                        if source_type is adc.KRADCEE:
+                            self.assertEqual(target.oscillator_strength_mode,
+                                             'periodic')
+                            np.testing.assert_array_equal(
+                                target.density_gv, source.density_gv)
+                            target.density_gv[0] = 1.0
+                            self.assertEqual(source.density_gv[0], 0.1)
+                        else:
+                            self.assertEqual(target.oscillator_strength_mode,
+                                             'supercell')
+                            np.testing.assert_array_equal(target.density_gv, 0)
+                    else:
+                        for field in ('T', 'oscillator_strength_mode',
+                                      'density_gv', '_ee_momentum',
+                                      '_transition_cache'):
+                            self.assertFalse(hasattr(target, field), field)
             # Recomputing the source must leave old amplitudes readable.
             source.ground_state_energy()
             for target in converted:
@@ -231,6 +250,46 @@ class DriverAPI(unittest.TestCase):
             self.assertIsNone(converted.e_can)
         with self.assertRaisesRegex(NotImplementedError, 'ref_state=None'):
             adc.KRADCEEFNO(mf).set(ref_state=[[0], [0]]).kernel(1)
+
+    def test_sector_ownership(self):
+        """Only charged drivers have state densities and pole corrections."""
+        reference = adc.KRADCBase(mf)
+        self.assertFalse(hasattr(reference, 'vector_size'))
+        self.assertFalse(hasattr(reference, 'make_rdm1'))
+        for cls in (adc.KRADCIPFNO, adc.KRADCEAFNO, adc.KRADCEEFNO):
+            solver = cls(mf)
+            charged = cls is not adc.KRADCEEFNO
+            with self.subTest(driver=cls.__name__):
+                for attr in ('make_rdm1', '_mask_frozen', 'if_ref_qp',
+                             'is_qp', 'delta_e_qp'):
+                    self.assertEqual(hasattr(solver, attr), charged, attr)
+                self.assertTrue(hasattr(solver, 'make_ref_rdm1'))
+                solver.kernel(1, nvir_act=[1, 1], kptlist=[1])
+                self.assertEqual(len(solver.e_ssfno), 2)
+                self.assertEqual(len(solver.delta_e), 2)
+                np.testing.assert_allclose(
+                    solver.e_ssfno[0], solver.e_ssfno[1], atol=1e-10, rtol=0)
+                if charged:
+                    self.assertEqual(len(solver.delta_e_qp), 2)
+                else:
+                    self.assertFalse(hasattr(solver, 'delta_e_qp'))
+
+    def test_sector_requirements(self):
+        """Verify amplitude and virtual-integral needs for every order."""
+        for cls in (adc.KRADCBase, adc.KRADCIP, adc.KRADCEA, adc.KRADCEE):
+            solver = cls(mf)
+            for method in ('adc(2)', 'adc(2)-x', 'adc(3)'):
+                for full in (False, True):
+                    solver.method = method
+                    solver.approx_trans_moments = not full
+                    doubles = (method == 'adc(3)' or
+                               (full and (method == 'adc(2)-x' or
+                                          cls is adc.KRADCEE)))
+                    ladder = (method == 'adc(2)-x' and
+                              cls in (adc.KRADCEA, adc.KRADCEE))
+                    with self.subTest(cls=cls, method=method, full=full):
+                        self.assertEqual(solver._needs_t2_2, doubles)
+                        self.assertEqual(solver._needs_vvvv, doubles or ladder)
 
     def test_fno_state_selection(self):
         """Reject ambiguous inputs and use the requested k-point order."""
@@ -366,6 +425,8 @@ class DriverAPI(unittest.TestCase):
                     method='ADC(2)', verbose=0, stdout=None, nkpts=nkpts,
                     n_singles=n_singles, doubles_shape=shape,
                     vector_size=lambda: vector_size,
+                    _pair_and_spectator=solver_type._pair_and_spectator,
+                    _pole_sign=solver_type._pole_sign,
                     e_occ=e_occ, e_vir=e_vir,
                     khelper=SimpleNamespace(kconserv=kconserv),
                     nmo=nocc+nvir, frozen=None,
@@ -523,8 +584,10 @@ class DriverAPI(unittest.TestCase):
                     actual = mykradc.kernel(0, kptlist=[])
                 self.assertAlmostEqual(actual, expected, 12)
                 self.assertEqual(mykradc.nroots, 2)
-                for field in ('E', 'U', 'P', 'X', 'T', 'converged'):
+                for field in ('E', 'U', 'P', 'X', 'converged'):
                     self.assertIsNone(getattr(mykradc, field))
+                if isinstance(mykradc, adc.KRADCEE):
+                    self.assertIsNone(mykradc.T)
                 self.assertIsNotNone(mykradc.t2[0])
                 self.assertAlmostEqual(mykradc.kernel(-2), expected, 12)
 

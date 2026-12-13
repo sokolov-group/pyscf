@@ -136,18 +136,13 @@ class _KRADCFNO(KRADCBase):
             (roots, sectors) with zero-based lists. For example, ([0], [1])
             selects the first root in sector 1. Supply one root list per
             sector to average different roots at different momenta.
-        if_ref_qp (bool): Filter explicit selected roots and correction lists
-            by the quasiparticle threshold is_qp (default True).
-        is_qp (float): Minimum spectroscopic factor for quasiparticle
-            selection, default 0.5.
         rdm1_ss (ndarray): Ground/state-averaged density defining the FNOs.
-        e_can, v_can, p_can: Canonical charged energies, vectors and strengths.
+        e_can, v_can, p_can: Canonical energies, vectors and strengths.
         e_corr_can (float): Canonical reference correlation energy per cell.
-        e_ssfno, v_ssfno, p_ssfno: Corresponding charged results in FNO spaces.
+        e_ssfno, v_ssfno, p_ssfno: Corresponding results in FNO spaces.
         e_corr_fno: Active-space correlation energy, scalar or per-run list.
         delta_e, delta_e_corr: Canonical-minus-FNO excitation/correlation
             corrections, in Hartree. Use correct()/correct_corr() to add them.
-        delta_e_qp: Canonical-minus-FNO differences for matched selected poles.
 
     nvir_act takes precedence over pct_occ, which takes precedence over thresh.
     Sequence-valued settings request independent truncations from one canonical
@@ -192,12 +187,10 @@ class _KRADCFNO(KRADCBase):
         >>> int(mykradc_fno.nvir), len(mykradc_fno.mo_coeff)
         (1, 2)
     """
-    if_ref_qp = True
-
-    _keys = KRADCBase._keys | {
-        'delta_e', 'e_can', 'v_can', 'e_corr_can', 'rdm1_ss', 'mode',
-        'ref_state', 'delta_e_corr', 'p_can', 'if_ref_qp', 'delta_e_qp',
-        'is_qp', 'e_corr_fno',
+    _excitation_fields = ('delta_e', 'e_ssfno', 'v_ssfno', 'p_ssfno')
+    _keys = KRADCBase._keys | set(_excitation_fields) | {
+        'e_can', 'v_can', 'e_corr_can', 'rdm1_ss', 'mode', 'ref_state',
+        'delta_e_corr', 'p_can', 'e_corr_fno',
     }
 
     def __init__(self, mf, frozen=None, mo_coeff=None, mo_occ=None,
@@ -215,8 +208,7 @@ class _KRADCFNO(KRADCBase):
             kpts (array_like, optional): Mesh for Cell inputs, default Gamma.
 
         Returns:
-            None: Choose common-count mode, ground-density FNOs and
-            quasiparticle filtering with threshold 0.5. No canonical ADC
+            None: Choose common-count mode and ground-density FNOs. No ADC
             calculation or natural orbital transformation is performed during
             construction.
         """
@@ -224,8 +216,6 @@ class _KRADCFNO(KRADCBase):
         # Keep canonical results alongside each truncation correction.
         self.delta_e = None
         self.delta_e_corr = None
-        self.delta_e_qp = None
-        self.is_qp = 0.5
         self.e_can = None
         self.v_can = None
         self.p_can = None
@@ -311,69 +301,13 @@ class _KRADCFNO(KRADCBase):
         # Build the reference density once for the entire threshold scan.
         self.make_ss_rdm1(log, cput0, if_gs=True)
 
-        # Save the canonical orbitals used to construct each FNO space.
-        _can_frozen = self.frozen
-        _can_mo_coeff = self.mo_coeff
-        _can_mo_energy = self.mo_energy
-        _can_mo_occ = [np.copy(oc) for oc in self.mo_occ]
-
-        n_thresh = _count_thresholds(thresh, pct_occ, nvir_act)
-
-        all_mo_coeff, all_mo_energy, all_frozen = [], [], []
-        all_delta_e_corr, all_e_corr_fno = [], []
-
-        for i in range(n_thresh):
-            # Start each independent truncation from the full space.
-            self.frozen = _can_frozen
-            self.mo_coeff = _can_mo_coeff
-            self.mo_energy = _can_mo_energy
-
-            t = _pick(thresh, i)
-            p = _pick(pct_occ, i)
-            v = _pick(nvir_act, i)
-
-            self.make_fno(
-                self.rdm1_ss, log, thresh=t, pct_occ=p, nvir_act=v)
-
-            # Retain this orbital layout across the correction calculation.
-            fno_mo_coeff = list(self.mo_coeff)
-            fno_mo_energy = list(self.mo_energy)
-            fno_frozen = list(self.frozen)
-
-            self._reset_adc_state()
-            self.compute_correction(if_gs=True)
-
-            all_mo_coeff.append(fno_mo_coeff)
-            all_mo_energy.append(fno_mo_energy)
-            all_frozen.append(fno_frozen)
-            all_delta_e_corr.append(self.delta_e_corr)
-            all_e_corr_fno.append(self.e_corr)
-
-            log.timer(f'get frozen info ({i + 1}/{n_thresh})', *cput0)
-
+        self._scan_thresholds(thresh, pct_occ, nvir_act, if_gs=True)
         log.timer('gs FNO', *cput0)
-
-        # Keep a scalar energy for a single threshold.
-        if n_thresh == 1:
-            self.mo_coeff = all_mo_coeff[0]
-            self.mo_energy = all_mo_energy[0]
-            self.frozen = all_frozen[0]
-            self.delta_e_corr = all_delta_e_corr[0]
-            self.e_corr_fno = all_e_corr_fno[0]
-        else:
-            self.mo_coeff = all_mo_coeff
-            self.mo_energy = all_mo_energy
-            self.frozen = all_frozen
-            self.mo_occ = [[np.copy(oc) for oc in _can_mo_occ]
-                           for _ in range(n_thresh)]
-            self.delta_e_corr = all_delta_e_corr
-            self.e_corr_fno = all_e_corr_fno
-
         return self.e_corr_fno
 
     def kernel(self, nroots=None, guess=None, *, thresh=1e-4,
                pct_occ=None, nvir_act=None, kptlist=None):
-        r"""Generate ground/state-specific FNO spaces and charged excitation
+        r"""Generate ground/state-specific FNO spaces and excitation
         corrections.
 
         Compute canonical results, form the reference density selected by
@@ -396,7 +330,7 @@ class _KRADCFNO(KRADCBase):
                 criterion.
             nvir_act (int or sequence, optional): Active virtual count.
                 This takes precedence over pct_occ and then thresh.
-            kptlist (sequence[int], optional): Charged sectors, default all k
+            kptlist (sequence[int], optional): Momentum sectors, default all k
                 points.
 
         Returns:
@@ -452,86 +386,53 @@ class _KRADCFNO(KRADCBase):
         # Use the same canonical density for every virtual-space cutoff.
         self.make_ss_rdm1(log, cput0, kptlist, nroots, guess)
 
-        # Save the canonical orbitals used to construct each FNO space.
-        _can_frozen = self.frozen
-        _can_mo_coeff = self.mo_coeff
-        _can_mo_energy = self.mo_energy
-        _can_mo_occ = [np.copy(oc) for oc in self.mo_occ]
-
-        n_thresh = _count_thresholds(thresh, pct_occ, nvir_act)
-
-        all_mo_coeff, all_mo_energy, all_frozen = [], [], []
-        all_delta_e_corr, all_e_corr_fno = [], []
-        all_delta_e, all_delta_e_qp = [], []
-        all_e_ssfno, all_v_ssfno, all_p_ssfno = [], [], []
-
-        # Build each truncated space from the original canonical orbitals.
-        for i in range(n_thresh):
-            self.frozen = _can_frozen
-            self.mo_coeff = _can_mo_coeff
-            self.mo_energy = _can_mo_energy
-
-            t = _pick(thresh, i)
-            p = _pick(pct_occ, i)
-            v = _pick(nvir_act, i)
-
-            self.make_fno(
-                self.rdm1_ss, log, thresh=t, pct_occ=p, nvir_act=v)
-
-            fno_mo_coeff = list(self.mo_coeff)
-            fno_mo_energy = list(self.mo_energy)
-            fno_frozen = list(self.frozen)
-
-            self._reset_adc_state()
-            # Compare roots in this truncated space with the canonical roots.
-            self.compute_correction(kptlist, nroots, guess)
-
-            all_mo_coeff.append(fno_mo_coeff)
-            all_mo_energy.append(fno_mo_energy)
-            all_frozen.append(fno_frozen)
-            all_delta_e_corr.append(self.delta_e_corr)
-            all_e_corr_fno.append(self.e_corr)
-            all_delta_e.append(self.delta_e)
-            all_delta_e_qp.append(self.delta_e_qp)
-            all_e_ssfno.append(self.e_ssfno)
-            all_v_ssfno.append(self.v_ssfno)
-            all_p_ssfno.append(self.p_ssfno)
-
-            log.timer(f'es FNO ({i + 1}/{n_thresh})', *cput0)
-
+        self._scan_thresholds(thresh, pct_occ, nvir_act, kptlist=kptlist,
+                              nroots=nroots, guess=guess)
         log.timer('es FNO', *cput0)
 
-        # Keep the threshold axis only when returning multiple truncations.
-        if n_thresh == 1:
-            self.mo_coeff = all_mo_coeff[0]
-            self.mo_energy = all_mo_energy[0]
-            self.frozen = all_frozen[0]
-            self.delta_e_corr = all_delta_e_corr[0]
-            self.e_corr_fno = all_e_corr_fno[0]
-            self.delta_e = all_delta_e[0]
-            self.delta_e_qp = all_delta_e_qp[0]
-        else:
-            self.mo_coeff = all_mo_coeff
-            self.mo_energy = all_mo_energy
-            self.frozen = all_frozen
-            self.mo_occ = [[np.copy(oc) for oc in _can_mo_occ]
-                           for _ in range(n_thresh)]
-            self.delta_e_corr = all_delta_e_corr
-            self.e_corr_fno = all_e_corr_fno
-            self.delta_e = all_delta_e
-            self.delta_e_qp = all_delta_e_qp
-            self.e_ssfno = all_e_ssfno
-            self.v_ssfno = all_v_ssfno
-            self.p_ssfno = all_p_ssfno
+    def _scan_thresholds(self, thresh, pct_occ, nvir_act, *, if_gs=False,
+                         kptlist=None, nroots=None, guess=None):
+        """Apply each cutoff independently to the same canonical orbitals.
+
+        Reuse one density for the entire scan. A single run keeps the usual
+        attributes. Multiple runs add an outer threshold axis to orbitals,
+        energies, and the corrections defined by the sector.
+        """
+        count = _count_thresholds(thresh, pct_occ, nvir_act)
+        canonical = self.mo_coeff, self.mo_energy, self.frozen
+        fields = ('mo_coeff', 'mo_energy', 'frozen', 'delta_e_corr',
+                  'e_corr_fno')
+        if not if_gs:
+            fields += self._excitation_fields
+        results = {name: [] for name in fields}
+        log = logger.new_logger(self)
+        for i in range(count):
+            start = logger.process_clock(), logger.perf_counter()
+            self.mo_coeff, self.mo_energy, self.frozen = canonical
+            self.make_fno(self.rdm1_ss, log, thresh=_pick(thresh, i),
+                          pct_occ=_pick(pct_occ, i),
+                          nvir_act=_pick(nvir_act, i))
+            self._reset_adc_state()
+            self.compute_correction(kptlist, nroots, guess, if_gs=if_gs)
+            self.e_corr_fno = self.e_corr
+            if count > 1:
+                for name in fields:
+                    results[name].append(getattr(self, name))
+            log.timer(f'FNO cutoff {i + 1}/{count}', *start)
+
+        if count > 1:
+            self.mo_occ = [[np.copy(occ) for occ in self.mo_occ]
+                           for _ in range(count)]
+            for name, values in results.items():
+                setattr(self, name, values)
 
     def compute_correction(self, kptlist=None, nroots=None, guess=None,
-        if_gs=False):
+                           if_gs=False):
         r"""Calculate canonical-minus-FNO corrections with the current ADC
         method.
 
         The canonical energies must already be stored by make_ss_rdm1(). Solve
-        the current FNO orbital space using the base KRADCBase implementation,
-        so this method does not recursively enter the FNO driver. Default
+        the truncated space with the underlying sector driver. Default
         ADC(2) gives MP2/ADC(2) correction data; other method settings use
         their own equations.
 
@@ -539,38 +440,26 @@ class _KRADCFNO(KRADCBase):
             kptlist (sequence[int], optional): Use the same sectors in the
                 same order as the canonical calculation. Corrections follow
                 the requested row order, including subsets of the mesh.
-            nroots (int, optional): Roots per sector, required for charged
-                runs.
+            nroots (int, optional): Roots per sector for excitation runs.
             guess (array_like, optional): Trial vectors in the current FNO
                 layout.
             if_gs (bool): Compute only the FNO reference correlation when True.
 
         Returns:
-            None: Update e_corr and delta_e_corr=e_corr_can-e_corr. Charged
+            None: Update e_corr and delta_e_corr=e_corr_can-e_corr. Excitation
             runs also update e_ssfno/v_ssfno/p_ssfno and delta_e=e_can-e_ssfno,
-            plus matched quasiparticle differences when if_ref_qp=True.
+            with additional corrections supplied by the sector.
 
         Examples:
             After preparing canonical energies and FNO orbitals, call
             ``solver.compute_correction(if_gs=True)`` for the energy offset.
         """
         if if_gs:
-            KRADCBase.ground_state_energy(self)
+            super().ground_state_energy()
         else:
-            self.e_ssfno, self.v_ssfno, self.p_ssfno, _ = KRADCBase.kernel(
-                self, nroots, guess=guess, kptlist=kptlist)
+            self.e_ssfno, self.v_ssfno, self.p_ssfno, _ = super().kernel(
+                nroots, guess=guess, kptlist=kptlist)
             self.delta_e = self.e_can - self.e_ssfno
-            # Match quasiparticle energies by rank within each sector.
-            if self.if_ref_qp:
-                self.delta_e_qp = []
-                mask_fno = self.p_ssfno > self.is_qp
-                mask_can = self.p_can > self.is_qp
-                for row in range(len(self.e_can)):
-                    canonical = self.e_can[row, mask_can[row]]
-                    truncated = self.e_ssfno[row, mask_fno[row]]
-                    count = min(len(canonical), len(truncated))
-                    self.delta_e_qp.append(
-                        canonical[:count] - truncated[:count])
         self.delta_e_corr = self.e_corr_can - self.e_corr
 
     def correct(self, e, i=None):
@@ -650,9 +539,9 @@ class _KRADCFNO(KRADCBase):
             log (logger.Logger): Logger for memory, selection and timing
                 messages.
             cput0 (tuple[float, float]): Initial CPU/wall timer pair.
-            kptlist (sequence[int], optional): Canonical charged sectors when
+            kptlist (sequence[int], optional): Canonical sectors when
                 if_gs=False; their order determines stored excitation arrays.
-            nroots (int, optional): Charged roots per sector for the canonical
+            nroots (int, optional): Roots per sector for the canonical
                 run.
             guess (array_like, optional): Canonical-layout initial root
                 vectors.
@@ -662,15 +551,10 @@ class _KRADCFNO(KRADCBase):
         Returns:
             None: Store e_corr_can and rdm1_ss, shaped (nkpts, nmo_full,
             nmo_full),
-            with frozen MOs restored by the density API. Charged runs
+            with frozen MOs restored by the density API. Excitation runs
             additionally
             store e_can/v_can/p_can. Discard canonical amplitudes after
             building the density and keep the results for correction.
-
-        Notes:
-            With if_ref_qp=True, the zero-based root indices refer to poles
-            with P > is_qp within each selected sector. Otherwise they refer
-            to the full set of computed roots in that sector.
 
         Raises:
             ValueError: The root and sector lists in ref_state have
@@ -696,40 +580,23 @@ class _KRADCFNO(KRADCBase):
             >>> mykradc_fno.rdm1_ss.shape, mykradc_fno.t2 is None
             ((2, 2, 2), True)
         """
+        selection = None
         if self.ref_state is not None:
-            if self._neutral:
-                raise NotImplementedError(
-                    'EE FNO calculations require ref_state=None.')
             if if_gs:
                 raise ValueError('Ground-state FNOs require ref_state=None.')
             kptlist = list(range(self.nkpts) if kptlist is None else kptlist)
-            roots, sectors = _selected_states(self.ref_state, kptlist)
+            selection = self._select_states(kptlist)
 
         if if_gs:
-            KRADCBase.ground_state_energy(self)
+            super().ground_state_energy()
         else:
-            self.e_can, self.v_can, self.p_can, _ = KRADCBase.kernel(
-                self, nroots, guess=guess, kptlist=kptlist)
+            self.e_can, self.v_can, self.p_can, _ = super().kernel(
+                nroots, guess=guess, kptlist=kptlist)
         self.e_corr_can = self.e_corr
-        if self.ref_state is None:
+        if selection is None:
             self.rdm1_ss = self.make_ref_rdm1()
         else:
-            if self.if_ref_qp:
-                # Map quasiparticle ranks to the saved Davidson roots.
-                for i, sector in enumerate(sectors):
-                    row = self._kptlist.index(sector)
-                    poles = np.flatnonzero(self.p_can[row] > self.is_qp)
-                    if max(roots[i]) >= len(poles):
-                        raise ValueError(
-                            f'Too few quasiparticle roots in sector {sector}.')
-                    roots[i] = poles[roots[i]].tolist()
-            log.info('Averaging roots %s in sectors %s', roots, sectors)
-            densities = self.make_rdm1(root=roots, K_idx=sectors, if_ss=True)
-            self.rdm1_ss = np.zeros_like(densities[0][0])
-            nstates = sum(map(len, roots))
-            for group in densities:
-                for density in group:
-                    self.rdm1_ss += density / nstates
+            self.rdm1_ss = self._selected_density(*selection)
         log.info(f'Current memory use: {lib.current_memory()[0]:.0f} MB')
         log.timer('FNO reference density', *cput0)
 
@@ -885,7 +752,59 @@ class _KRADCFNO(KRADCBase):
             no_coeff, no_energy, no_frozen)
 
 
-class KRADCIPFNO(_KRADCFNO, KRADCIP):
+class _ChargedFNO(_KRADCFNO):
+    """IP and EA can select charged densities and match quasiparticle poles.
+
+    With if_ref_qp enabled, each root index counts only poles with strength
+    above is_qp in the requested sector. Otherwise it indexes all roots.
+    delta_e_qp stores canonical minus truncated energies for matching poles.
+    """
+
+    if_ref_qp = True
+    is_qp = 0.5
+    delta_e_qp = None
+    _excitation_fields = _KRADCFNO._excitation_fields + ('delta_e_qp',)
+    _keys = _KRADCFNO._keys | {'if_ref_qp', 'is_qp', 'delta_e_qp'}
+
+    def _select_states(self, kptlist):
+        """Validate root lists before starting the canonical calculation."""
+        return _selected_states(self.ref_state, kptlist)
+
+    def _selected_density(self, roots, sectors):
+        """Average the selected charged densities with equal weight."""
+        if self.if_ref_qp:
+            for i, sector in enumerate(sectors):
+                row = self._kptlist.index(sector)
+                poles = np.flatnonzero(self.p_can[row] > self.is_qp)
+                if max(roots[i]) >= len(poles):
+                    raise ValueError(
+                        f'Too few quasiparticle roots in sector {sector}.')
+                roots[i] = poles[roots[i]].tolist()
+        logger.info(self, 'Averaging roots %s in sectors %s', roots, sectors)
+        densities = self.make_rdm1(root=roots, K_idx=sectors, if_ss=True)
+        average = np.zeros_like(densities[0][0])
+        nstates = sum(map(len, roots))
+        for group in densities:
+            for density in group:
+                average += density / nstates
+        return average
+
+    def compute_correction(self, kptlist=None, nroots=None, guess=None,
+                           if_gs=False):
+        """Match quasiparticle energies by rank within each saved row."""
+        super().compute_correction(kptlist, nroots, guess, if_gs)
+        self.delta_e_qp = None
+        if if_gs or not self.if_ref_qp:
+            return
+        self.delta_e_qp = []
+        for row in range(len(self.e_can)):
+            canonical = self.e_can[row, self.p_can[row] > self.is_qp]
+            truncated = self.e_ssfno[row, self.p_ssfno[row] > self.is_qp]
+            count = min(len(canonical), len(truncated))
+            self.delta_e_qp.append(canonical[:count] - truncated[:count])
+
+
+class KRADCIPFNO(_ChargedFNO, KRADCIP):
     r"""IP-ADC with frozen natural orbitals and optional state-specific
     densities.
 
@@ -898,7 +817,7 @@ class KRADCIPFNO(_KRADCFNO, KRADCIP):
     """
 
 
-class KRADCEAFNO(_KRADCFNO, KRADCEA):
+class KRADCEAFNO(_ChargedFNO, KRADCEA):
     r"""EA-ADC with frozen natural orbitals and optional state-specific
     densities.
 
@@ -921,3 +840,10 @@ class KRADCEEFNO(_KRADCFNO, KRADCEE):
         Inherits kernel, ground_state_energy, make_fno and correction methods
             from _KRADCFNO.
     """
+
+    _keys = _KRADCFNO._keys | KRADCEE._keys
+
+    def _select_states(self, kptlist):
+        """EE transition densities cannot define state-specific FNOs."""
+        raise NotImplementedError(
+            'EE FNO calculations require ref_state=None.')

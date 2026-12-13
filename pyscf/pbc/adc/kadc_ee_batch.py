@@ -16,39 +16,28 @@
 #         Alexander Sokolov <alexander.y.sokolov@gmail.com>
 #
 
-"""Memory-bounded contractions over batches of momentum assignments."""
+"""Batched and streaming contractions for neutral particle-hole transfers."""
 
 from functools import lru_cache
 
 import numpy as np
 
 from pyscf import lib
-from pyscf.pbc.adc.lib import _conjugations, _constraints, _SIGNATURES
+from pyscf.pbc.adc.lib import MomentumContractions
 
 
-def gather(context, name, indices):
-    """Read a batch from memory, a disk dataset or lazy DF blocks.
+class EEContractions(MomentumContractions):
+    """Extend the ground tensors with neutral 1h1p and 2h2p responses.
 
-    Args:
-        context: MomentumContractions holding amplitudes and MO integrals.
-        name (str): Tensor key such as 'ovov'.
-        indices (tuple): One index array per independent momentum axis.
-            Entries at the same position select one block together.
-
-    Returns:
-        ndarray: Blocks in request order with a leading batch axis.
+    Holes carry positive momentum signs and particles negative signs.
+    Both response blocks have the same external momentum transfer.
     """
-    if name in context.data:
-        array = context.data[name]
-    else:
-        array = getattr(context.eris, name, None)
-    if array is not None:
-        if isinstance(array, np.ndarray):
-            return array[indices]
-        if array.nbytes <= context._cache_limit // 3:
-            dense = context._cached(('dense', name), lambda: np.asarray(array))
-            return dense[indices]
-    return np.stack([context._block(name, k) for k in zip(*indices)])
+
+    signatures = {
+        **MomentumContractions.signatures,
+        'r1': (1, -1),
+        'r2': (1, 1, -1, -1),
+    }
 
 
 @lru_cache(maxsize=1024)
@@ -65,7 +54,7 @@ def _plan(equation, names, shift):
         residual conservation checks, in evaluation order.
     """
     inputs, output = equation.split('->')
-    constraints = _constraints(equation, names, shift)
+    constraints = EEContractions.constraints(equation, names, shift)
     unknown = set(inputs.replace(',', '')) - set(output)
     # The third-order singles matrix has two independent particle-hole
     # pairs. Its two-index terms are diagonal in the spectator momentum.
@@ -226,14 +215,14 @@ def _accumulate(context, terms, target, signs, matrix):
         if any(context.data.get(name, True) is None for name in names):
             continue
         # Allow for complex conjugates, intermediates and mesh indices.
-        rank = max(len(_SIGNATURES[name]) for name in names)
+        rank = max(len(context.signatures[name]) for name in names)
         cost = 512 + 16 * (2 * len(names) + 4) * max(adc.nocc, adc.nvir)**rank
         chunk = int(available // cost)
         if chunk < 1 and not matrix:
             _stream(context, term, target, signs)
             continue
         chunk = max(1, min(chunk, adc.momentum_chunk_size or chunk))
-        conjugate = _conjugations(equation, names, signs)
+        conjugate = context.conjugations(equation, names, signs)
         inputs, output = equation.split('->')
         batched = 'Z' + inputs.replace(',', ',Z') + '->Z' + output
         batches = _assignments(context, equation, names, chunk, matrix)
@@ -242,7 +231,7 @@ def _accumulate(context, terms, target, signs, matrix):
             for name, labels, conj in zip(names, inputs.split(','), conjugate):
                 axes = 3 if len(labels) == 4 else 1
                 indices = tuple(momenta[x] for x in labels[:axes])
-                value = gather(context, name, indices)
+                value = context.gather(name, indices)
                 operands.append(value.conj() if conj else value)
             values = contract(batched, *operands)
             np.add.at(target, rows, coefficient * values)

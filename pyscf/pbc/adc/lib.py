@@ -124,83 +124,8 @@ def validate(adc):
         adc.check_sanity()
 
 
-_SIGNATURES = {
-    't2_1': (1, 1, -1, -1), 't2_2': (1, 1, -1, -1),
-    't1_2': (1, -1), 't1_3': (1, -1),
-    'r1': (1, -1), 'r2': (1, 1, -1, -1),
-    'eo': (0,), 'ev': (0,),
-    'oooo': (-1, 1, -1, 1), 'oovv': (-1, 1, -1, 1),
-    'ovov': (-1, 1, -1, 1),
-    'ovoo': (-1, 1, -1, 1), 'ovvo': (-1, 1, -1, 1),
-    'ovvv': (-1, 1, -1, 1), 'vvvv': (-1, -1, 1, 1),
-}
-
-
-@lru_cache(maxsize=1024)
-def _constraints(equation, names, shift):
-    """Collect signed momentum coefficients and sector offsets."""
-    # Combine repeated orbital labels into one mesh equation per operand.
-    inputs = equation.split('->')[0].split(',')
-    equations = []
-    for indices, name in zip(inputs, names):
-        coefficients = Counter()
-        for label, sign in zip(indices, _SIGNATURES[name]):
-            coefficients[label] += sign
-        coefficients = {x: n for x, n in coefficients.items() if n}
-        if coefficients:
-            rhs = shift if name.startswith('r') else 0
-            equations.append((coefficients, rhs))
-    return equations
-
-
-@lru_cache(maxsize=None)
-def _conjugations(equation, names, output_signs):
-    r"""Choose operand conjugations consistent with the desired external
-    phases.
-
-    Each tensor name has signed orbital phases in _SIGNATURES. Enumerate
-    conjugations of ground tensors until every internal label has net phase
-    zero and each output label has its requested sign. Response tensors and
-    orbital energies retain their orientation. Successful results are cached.
-
-    Args:
-        equation (str): Explicit-output orbital einsum equation, with one
-            input string per operand and unique external labels.
-        names (tuple[str]): Tensor names represented by those inputs.
-        output_signs (tuple[int]): Required phase sign for each output label.
-            Inputs must be hashable because this function uses lru_cache.
-
-    Returns:
-        tuple[bool]: One conjugation flag per operand; True means conjugate.
-        The first valid orientation is returned when several are possible.
-
-    Raises:
-        ValueError: No permitted conjugation pattern satisfies phase balance.
-
-    Examples:
-        >>> from pyscf.pbc.adc.lib import _conjugations
-        >>> _conjugations('Ia,La->IL', ('t1_2', 't1_2'), (1, -1))
-        (False, True)
-    """
-    inputs, output = equation.split('->')
-    inputs = inputs.split(',')
-    labels = set(''.join(inputs))
-    choices = [(1,) if name.startswith('r') or name in ('eo', 'ev')
-               else (1, -1) for name in names]
-    # Internal orbital phases must cancel in a valid contraction.
-    for flips in product(*choices):
-        weights = Counter()
-        for indices, name, flip in zip(inputs, names, flips):
-            for label, sign in zip(indices, _SIGNATURES[name]):
-                weights[label] += flip * sign
-        expected = dict(zip(output, output_signs))
-        if all(weights[x] == expected.get(x, 0) for x in labels):
-            return tuple(flip < 0 for flip in flips)
-    raise ValueError(f'Cannot orient EE contraction {equation}: {names}')
-
-
 class MomentumContractions:
-    r"""Evaluate spin-free EE equations while keeping momentum axes
+    r"""Evaluate spin-free tensor contractions while keeping momentum axes
     independent.
 
     The context maps each orbital label to a k index, solves the conservation
@@ -215,13 +140,15 @@ class MomentumContractions:
             assumed by the addition/negation tables.
         eris (_ChemistsERIs, optional): Integral blocks or DF factors. It can
             be omitted for contractions involving amplitudes and energies only.
-        kshift (int): External EE momentum sector, default zero.
+        kshift (int): External momentum sector, default zero.
         t1, t2 (tuple, optional): Amplitude overrides. None uses adc.t1/adc.t2.
 
     Attributes:
+        signatures (dict): Signed orbital phases of ground-state tensors.
+            Response contexts extend these for their own excitation layout.
         data (dict): eo/ev energies and t1_2/t1_3/t2_1/t2_2 amplitudes. Sigma
-            callers add r1/r2 tensors for the current trial vector. A missing
-            perturbative order is represented by None.
+            callers add response tensors for the trial vector. Missing orders
+            are represented by None.
         kconserv, add, neg (ndarray): Momentum conservation, addition and
             inversion lookup tables over mesh indices.
         eris: Shared integral container; this context does not own its files.
@@ -232,6 +159,7 @@ class MomentumContractions:
     The context must be rebuilt after changing its reference orbitals or mesh.
 
     Methods:
+        gather: Read a momentum batch from memory, disk or DF factors.
         contract: Evaluate a term with fixed external momenta and sum allowed
             internal k's.
 
@@ -255,6 +183,79 @@ class MomentumContractions:
         >>> value.shape, bool(np.allclose(value, mykradcbase.e_occ[0]))
         ((1,), True)
     """
+
+    signatures = {
+        't2_1': (1, 1, -1, -1), 't2_2': (1, 1, -1, -1),
+        't1_2': (1, -1), 't1_3': (1, -1),
+        'eo': (0,), 'ev': (0,),
+        'oooo': (-1, 1, -1, 1), 'oovv': (-1, 1, -1, 1),
+        'ovov': (-1, 1, -1, 1),
+        'ovoo': (-1, 1, -1, 1), 'ovvo': (-1, 1, -1, 1),
+        'ovvv': (-1, 1, -1, 1), 'vvvv': (-1, -1, 1, 1),
+    }
+
+    @classmethod
+    @lru_cache(maxsize=1024)
+    def constraints(cls, equation, names, shift):
+        """Collect signed momentum coefficients and sector offsets."""
+        # Combine repeated orbital labels into one mesh equation per operand.
+        inputs = equation.split('->')[0].split(',')
+        equations = []
+        for indices, name in zip(inputs, names):
+            coefficients = Counter()
+            for label, sign in zip(indices, cls.signatures[name]):
+                coefficients[label] += sign
+            coefficients = {x: n for x, n in coefficients.items() if n}
+            if coefficients:
+                rhs = shift if name.startswith('r') else 0
+                equations.append((coefficients, rhs))
+        return equations
+
+    @classmethod
+    @lru_cache(maxsize=None)
+    def conjugations(cls, equation, names, output_signs):
+        r"""Choose operand conjugations consistent with the desired external
+        phases.
+
+        Each tensor has signed orbital phases in signatures. Enumerate
+        conjugations of ground tensors until every internal label has net phase
+        zero and each output label has its requested sign. Response tensors and
+        orbital energies retain their orientation. Cache successful results.
+
+        Args:
+            equation (str): Explicit-output orbital einsum equation, with one
+                input string per operand and unique external labels.
+            names (tuple[str]): Tensor names represented by those inputs.
+            output_signs (tuple[int]): Phase sign for each output label.
+                Inputs must be hashable because this function uses lru_cache.
+
+        Returns:
+            tuple[bool]: True for each operand requiring conjugation.
+            The first valid orientation is returned when several are possible.
+
+        Raises:
+            ValueError: No conjugation pattern satisfies phase balance.
+
+        Examples:
+            >>> from pyscf.pbc.adc.lib import MomentumContractions as Context
+            >>> Context.conjugations('Ia,La->IL', ('t1_2', 't1_2'), (1, -1))
+            (False, True)
+        """
+        inputs, output = equation.split('->')
+        inputs = inputs.split(',')
+        labels = set(''.join(inputs))
+        choices = [(1,) if name.startswith('r') or name in ('eo', 'ev')
+                   else (1, -1) for name in names]
+        # Internal orbital phases must cancel in a valid contraction.
+        for flips in product(*choices):
+            weights = Counter()
+            for indices, name, flip in zip(inputs, names, flips):
+                for label, sign in zip(indices, cls.signatures[name]):
+                    weights[label] += flip * sign
+            expected = dict(zip(output, output_signs))
+            if all(weights[x] == expected.get(x, 0) for x in labels):
+                return tuple(flip < 0 for flip in flips)
+        raise ValueError(f'Cannot orient contraction {equation}: {names}')
 
     def __init__(self, adc, eris=None, kshift=0, t1=None, t2=None):
         r"""Bind reference tensors and initialize bounded momentum/tensor
@@ -301,6 +302,30 @@ class MomentumContractions:
         self._cache_bytes = 0
         self._cache_limit = int(
             min(128, max(1, adc.max_memory * 0.1)) * 1000000.0)
+
+    def gather(self, name, indices):
+        """Read a batch from memory, a disk dataset or lazy DF blocks.
+
+        Args:
+            name (str): Tensor key such as 'ovov'.
+            indices (tuple): One index array per independent momentum axis.
+                Entries at the same position select one block together.
+
+        Returns:
+            ndarray: Blocks in request order with a leading batch axis.
+        """
+        if name in self.data:
+            array = self.data[name]
+        else:
+            array = getattr(self.eris, name, None)
+        if array is not None:
+            if isinstance(array, np.ndarray):
+                return array[indices]
+            if array.nbytes <= self._cache_limit // 3:
+                dense = self._cached(
+                    ('dense', name), lambda: np.asarray(array))
+                return dense[indices]
+        return np.stack([self._block(name, k) for k in zip(*indices)])
 
     def _sum(self, terms):
         r"""Evaluate an integer linear combination of k indices modulo the
@@ -351,7 +376,7 @@ class MomentumContractions:
             self._plans[key] = plans, cost
             return plans
         inputs = equation.split('->')[0].split(',')
-        equations = _constraints(equation, names, self.kshift)
+        equations = self.constraints(equation, names, self.kshift)
         labels = set(''.join(inputs))
         plans = []
 
@@ -491,11 +516,10 @@ class MomentumContractions:
             tensor = self.data[name]
             if tensor is None:
                 return None
-            if name in ('eo', 'ev'):
-                return tensor[kpts[0]]
-            if name in ('r1', 't1_2', 't1_3'):
-                return tensor[kpts[0]]
-            return tensor[kpts[:3]]
+            # A rank-four tensor has three independent momentum axes.
+            if len(self.signatures[name]) == 4:
+                return tensor[kpts[:3]]
+            return tensor[kpts[0]]
         # These virtual blocks may need reconstruction from DF factors.
         if name == 'ovvv':
             blocks = getattr(self.eris, 'ovvv_kpoint_normalized', None)
@@ -503,7 +527,7 @@ class MomentumContractions:
                 blocks = self.eris.ovvv
             if blocks is not None:
                 return blocks[kpts[:3]]
-            # EE matvec also accepts containers supplying just the DF pairs.
+            # Reconstruct the block if only the DF factors are available.
             kp, kq, kr = kpts[:3]
             ks = self.kconserv[kp, kq, kr]
             return einsum('Lpq,Lrs->pqrs', self.eris.Lov[kp, kq],
@@ -552,7 +576,7 @@ class MomentumContractions:
             (1,)
         """
         coefficient, equation, names = term
-        conjugate = _conjugations(equation, names, tuple(output_signs))
+        conjugate = self.conjugations(equation, names, tuple(output_signs))
         plans = self._plan(equation, names, fixed)
         response = [i for i, name in enumerate(names) if name.startswith('r')]
         # Factor linear terms so Davidson vectors can share ground tensors.

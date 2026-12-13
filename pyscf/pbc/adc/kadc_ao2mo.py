@@ -438,28 +438,6 @@ class _ChemistsERIs:
         self.close()
 
 
-def _needs_vvvv(adc):
-    r"""Decide whether an explicit four-virtual block is needed by a backend.
-
-    Args:
-        adc (KRADCBase): Driver supplying method, excitation type,
-            approx_trans_moments and if_heri_eris.
-
-    Returns:
-        bool: True for ADC(3), explicit retained integrals, and the extended
-        or full-transition-moment cases requiring virtual ladders. DF storage
-        can supply these ladders from factors instead of an explicit tensor.
-    """
-    from pyscf.pbc.adc.kadc_rhf_ea import KRADCEA
-
-    return (adc.method == 'adc(3)'
-            or adc.if_heri_eris
-            or (adc.method == 'adc(2)-x'
-                and (isinstance(adc, KRADCEA) or adc._neutral
-                     or not adc.approx_trans_moments))
-            or (adc._neutral and not adc.approx_trans_moments))
-
-
 class AO2MO:
     r"""Transform active Bloch MOs using a shared backend-selection context.
 
@@ -579,7 +557,7 @@ class AO2MO:
         """
         o, v = self.nocc, self.nvir
         stored = o**4 + o**3 * v + 3 * o**2 * v**2 + o * v**3
-        if _needs_vvvv(self.adc):
+        if self.adc._needs_vvvv:
             stored += v**4
         storage_mb = self.dtype.itemsize * self.nkpts**3 * stored / 1e6
         return storage_mb + self._quartet_memory_mb(self.nmo)
@@ -663,7 +641,7 @@ class AO2MO:
                   'ovoo': (o, v, o, o), 'ovov': (o, v, o, v),
                   'ovvo': (o, v, v, o), 'ovvv': (o, v, v, v)}
         eris = _ChemistsERIs(self.adc).allocate(spaces)
-        if _needs_vvvv(self.adc):
+        if self.adc._needs_vvvv:
             eris.allocate(('vvvv',))
         self.log.info('Using incore ERI storage')
 
@@ -733,7 +711,7 @@ class AO2MO:
                 del block
 
         # Store all-virtual integrals in particle-particle order if required.
-        if _needs_vvvv(self.adc):
+        if self.adc._needs_vvvv:
             eris.allocate(('vvvv',), outcore=True)
             self._write_vvvv(eris.vvvv)
         return eris

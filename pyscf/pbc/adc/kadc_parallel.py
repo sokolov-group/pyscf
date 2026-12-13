@@ -39,9 +39,7 @@ from pyscf.lib import logger
 from pyscf.pbc import gto
 from pyscf.pbc.adc import kadc_solver
 from pyscf.pbc.adc.kadc_ao2mo import _ChemistsERIs
-from pyscf.pbc.adc.kadc_rhf_ea import KRADCEA
-from pyscf.pbc.adc.kadc_rhf_ee import KRADCEE, _coupling_bytes
-from pyscf.pbc.adc.kadc_rhf_ip import KRADCIP
+from pyscf.pbc.adc.kadc_sector import _KRADCSector
 
 _BLOCKS = ('oooo', 'ovoo', 'oovv', 'ovov', 'ovvo', 'ovvv', 'vvvv',
            'Lov', 'Lvv')
@@ -49,16 +47,15 @@ _ORBITALS = ('mo_coeff', 'mo_energy', 'mo_occ')
 _THREADS = ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS',
             'BLIS_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS',
             'NUMEXPR_NUM_THREADS')
-_DRIVERS = {cls.__name__: cls for cls in (KRADCIP, KRADCEA, KRADCEE)}
 
 
-def _driver(adc):
-    """FNO uses the same sector actions with a reduced orbital space."""
-    from pyscf.pbc.adc.kadc_fno import KRADCEAFNO, KRADCEEFNO, KRADCIPFNO
-    drivers = {cls: cls for cls in _DRIVERS.values()}
-    drivers.update({KRADCIPFNO: KRADCIP, KRADCEAFNO: KRADCEA,
-                    KRADCEEFNO: KRADCEE})
-    return drivers.get(type(adc))
+def _worker_class(name):
+    """Only public restricted sector classes can be rebuilt in a worker."""
+    from pyscf.pbc import adc
+    cls = vars(adc).get(name)
+    if isinstance(cls, type) and issubclass(cls, _KRADCSector):
+        return cls
+    return None
 
 
 def worker_count(adc, shifts, nroots, guess, arrays=None):
@@ -82,7 +79,8 @@ def worker_count(adc, shifts, nroots, guess, arrays=None):
         raise ValueError('nworkers must be a positive integer or None.')
     # Interpreter startup outweighs the work on small low-order meshes.
     small = adc.nkpts < 8 and adc.vector_size() < 10000
-    if (len(shifts) < 2 or limit == 1 or _driver(adc) is None or
+    if (len(shifts) < 2 or limit == 1 or
+            _worker_class(type(adc).__name__) is not type(adc) or
             any(callable(getattr(type(adc), k, None)) for k in vars(adc)) or
             (limit is None and small and adc.method != 'adc(3)')):
         return 1
@@ -97,12 +95,7 @@ def worker_count(adc, shifts, nroots, guess, arrays=None):
     vector = item * adc.vector_size()
     space = adc.max_space + 6 * (nroots - 1)
     private = 192_000_000 + (2 * space + 8 * nroots + 4) * vector
-    if adc._neutral:
-        private += 3 * item * adc.n_singles**2
-        private += min(_coupling_bytes(adc), 256_000_000)
-        private += 128_000_000  # Momentum plans and contraction cache
-    else:
-        private += item * adc.nkpts**2 * adc.nmo**4
+    private += adc._worker_extra_bytes(item)
     if arrays is None:
         data = reference_arrays(adc, getattr(adc, 'eris', None), guess)
         arrays = worker_arrays(adc, data, None)
@@ -138,52 +131,15 @@ def reference_arrays(adc, eris, guess):
 
 def worker_arrays(adc, reference, shared):
     """Skip integral blocks that only the parent needs to build IMDS."""
-    blocks = {'ovoo', 'ovvv', 'Lov', 'Lvv', 'ovvo', 'oovv'}
-    if adc._neutral:
-        blocks.add('ovov')
-        if adc.method != 'adc(2)':
-            blocks.update(('oooo', 'vvvv'))
-    elif isinstance(adc, KRADCIP):
-        blocks = {'ovoo'}
-        if adc.method != 'adc(2)':
-            blocks.update(('oooo', 'oovv', 'ovvo'))
-        if adc.method == 'adc(3)':
-            blocks.update(('ovvv', 'Lov', 'Lvv'))
-    elif isinstance(adc, KRADCEA):
-        if adc.method == 'adc(2)':
-            blocks = {'ovvv', 'Lov', 'Lvv'}
-        else:
-            blocks.add('vvvv')
-
+    blocks = adc._worker_blocks()
     arrays = {key: value for key, value in reference.items()
               if key not in _BLOCKS or key in blocks}
     if isinstance(shared, tuple):
-        arrays['occ'], arrays['vir'] = shared
+        for i, block in enumerate(shared):
+            arrays[f'imds-{i}'] = block
     elif shared is not None:
         arrays['imds'] = shared
     return arrays
-
-
-def _pack_virtuals(adc, arrays):
-    """Share small DF ovvv tensors across EE workers, once per solve."""
-    if not adc._neutral or 'ovvv' in arrays or 'Lov' not in arrays:
-        return
-    nocc, nvir, nkpts = adc.nocc, adc.nvir, adc.nkpts
-    shape = (nkpts, nkpts, nkpts, nocc, nvir, nvir, nvir)
-    dtype = arrays['Lov'].dtype
-    size = np.prod(shape) * dtype.itemsize
-    if size > min(128e6, (adc.max_memory - lib.current_memory()[0]) * 0.05e6,
-                  shutil.disk_usage(lib.param.TMPDIR).free * 0.1):
-        return
-    blocks = np.empty(shape, dtype=dtype)
-    for ki, ka, kb in np.ndindex(shape[:3]):
-        kc = adc.khelper.kconserv[ki, ka, kb]
-        blocks[ki, ka, kb] = _ChemistsERIs.ovvv_df(
-            arrays['Lov'][ki, ka], arrays['Lvv'][kb, kc]) / nkpts
-    arrays['ovvv'] = blocks
-    del arrays['Lov']
-    if adc.method == 'adc(2)':
-        del arrays['Lvv']
 
 
 def _export(folder, arrays):
@@ -207,16 +163,13 @@ def settings(adc):
         adc: Parent driver whose reference arrays are exported separately.
 
     Returns:
-        dict: Solver and contraction options, plus neutral property
-        settings for EE. Automatic chunk sizes are recomputed locally.
+        dict: Solver, contraction and sector options. Workers recompute
+            automatic chunk sizes locally.
     """
     keys = ('method', 'exxdiv', 'conv_tol', 'tol_residual', 'max_space',
             'max_cycle', 'compute_properties', 'approx_trans_moments',
             'momentum_chunk_size', 'tensor_backend')
-    options = {key: getattr(adc, key) for key in keys}
-    if adc._neutral:
-        options.update(density_gv=adc.density_gv,
-                       oscillator_strength_mode=adc.oscillator_strength_mode)
+    options = {key: getattr(adc, key) for key in keys + adc._worker_options}
     if adc._chunk_size_manual:
         options['chunk_size'] = adc.chunk_size
     return options
@@ -244,12 +197,12 @@ def solve(adc, arrays, jobs, nroots, workers, results):
     options.update(max_memory=adc.max_memory / workers, verbose=adc.verbose)
     with tempfile.TemporaryDirectory(dir=lib.param.TMPDIR) as tmp:
         folder = Path(tmp)
-        _pack_virtuals(adc, arrays)
+        adc._prepare_worker_arrays(arrays)
         _export(folder, arrays)
         for i, _, _ in jobs:
             (folder / f'job-{i}').touch()
         request = json.dumps(
-            [tmp, adc.cell.dumps(), _driver(adc).__name__, adc.frozen,
+            [tmp, adc.cell.dumps(), type(adc).__name__, adc.frozen,
              options, jobs, nroots], default=lambda x: x.tolist())
 
         def run(rank):
@@ -281,18 +234,18 @@ def _worker(folder, cell, driver, frozen, options, jobs, nroots):
     for key in _ORBITALS:
         orbitals[key] = (data[key] if key in data else
                          [data[f'{key}-{k}'] for k in range(len(kpts))])
-    adc = _DRIVERS[driver](gto.Cell.loads(cell), kpts=kpts, frozen=frozen,
-                           **orbitals)
+    cls = _worker_class(driver)
+    adc = cls(gto.Cell.loads(cell), kpts=kpts, frozen=frozen, **orbitals)
     adc.set(**options)
-    adc.density_gv = np.asarray(adc.density_gv)
     adc.t1 = data.get('t1_2'), data.get('t1_3')
     adc.t2 = data['t2_1'], data.get('t2_2')
     eris = _ChemistsERIs(adc)
     for key in _BLOCKS:
         setattr(eris, key, data.get(key))
     shared = data.get('imds')
-    if 'occ' in data:
-        shared = data['occ'], data['vir']
+    if 'imds-0' in data:
+        count = sum(key.startswith('imds-') for key in data)
+        shared = tuple(data[f'imds-{i}'] for i in range(count))
     for i, shift, checkpoint in jobs:
         try:
             (folder / f'job-{i}').unlink()

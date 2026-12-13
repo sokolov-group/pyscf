@@ -92,6 +92,14 @@ class DriverTests(unittest.TestCase):
         self.assertTrue(issubclass(adc.KRADCBase, adc.KADCBase))
         self.assertIs(adc.KRADCIP.get_imds, adc.KRADCEA.get_imds)
         self.assertIsNot(adc.KRADCEE.get_imds, adc.KRADCIP.get_imds)
+        for name in ('_get_adc0_ham', 'get_diag', 'matvec', '_mask_frozen',
+                     'make_rdm1'):
+            self.assertIs(getattr(adc.KRADCIP, name),
+                          getattr(adc.KRADCEA, name))
+        for cls in (adc.KRADCEA, adc.KRADCEE):
+            for name in ('vector_size', 'get_properties',
+                         '_normalize_columns'):
+                self.assertIs(getattr(cls, name), getattr(adc.KRADCIP, name))
         for cls in (adc.KRADCIP, adc.KRADCEA, adc.KRADCEE):
             self.assertIs(cls.kernel, adc.KADCBase.kernel)
 

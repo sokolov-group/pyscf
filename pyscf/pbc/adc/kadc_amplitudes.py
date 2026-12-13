@@ -535,9 +535,7 @@ def amplitudes(self, eris=None):
     t1_3 = None
     t2_1_vvvv = None
 
-    if (self.method == 'adc(3)' or
-            (not self.approx_trans_moments and
-             (self.method == 'adc(2)-x' or self._neutral))):
+    if self._needs_t2_2:
         # Build second-order doubles and retain the virtual ladder.
         t2_1_vvvv = f.create_dataset(
             't2_1_vvvv',
@@ -559,7 +557,6 @@ def amplitudes(self, eris=None):
         if (self.method == "adc(3)"
                 and self.approx_trans_moments is False):
             from pyscf.pbc.adc.lib import MomentumContractions
-            from pyscf.pbc.adc.kadc_ee_terms import SINGLES_AMPLITUDES_3
             context = MomentumContractions(
                 self, eris, t1=(t1_2, None), t2=(t2_1, t2_2))
             t1_3 = np.zeros_like(t1_2)
@@ -725,3 +722,107 @@ def _contract_ladder(self, t_amp, vvvv, ka, kb, kc):
             a += k
 
     return t
+
+
+# Ground-state singles through third order for full transition moments.
+# Each term gives its coefficient, contraction and ordered operand names.
+SINGLES_AMPLITUDES_3 = (
+    (2.0, 'd,ilad,ld->ia', ('ev', 't2_1', 't1_2')),
+    (-1.0, 'd,liad,ld->ia', ('ev', 't2_1', 't1_2')),
+    (-2.0, 'l,ilad,ld->ia', ('eo', 't2_1', 't1_2')),
+    (1.0, 'l,liad,ld->ia', ('eo', 't2_1', 't1_2')),
+    (1.0, 'a,ilad,ld->ia', ('ev', 't2_1', 't1_2')),
+    (-0.5, 'a,liad,ld->ia', ('ev', 't2_1', 't1_2')),
+    (-1.0, 'i,ilad,ld->ia', ('eo', 't2_1', 't1_2')),
+    (0.5, 'i,liad,ld->ia', ('eo', 't2_1', 't1_2')),
+    (2.0, 'ld,iadl->ia', ('t1_2', 'ovvo')),
+    (-1.0, 'ld,laid->ia', ('t1_2', 'ovov')),
+    (2.0, 'ld,ldai->ia', ('t1_2', 'ovvo')),
+    (-1.0, 'ld,liad->ia', ('t1_2', 'oovv')),
+    (-1.5, 'lmad,mdli->ia', ('t2_2', 'ovoo')),
+    (0.5, 'mlad,mdli->ia', ('t2_2', 'ovoo')),
+    (0.5, 'lmad,ldmi->ia', ('t2_2', 'ovoo')),
+    (-0.5, 'mlad,ldmi->ia', ('t2_2', 'ovoo')),
+    (1.5, 'ilde,lead->ia', ('t2_2', 'ovvv')),
+    (-0.5, 'lide,lead->ia', ('t2_2', 'ovvv')),
+    (-0.5, 'ilde,ldae->ia', ('t2_2', 'ovvv')),
+    (0.5, 'lide,ldae->ia', ('t2_2', 'ovvv')),
+    (-2.0, 'ildf,mefa,lmde->ia', ('t2_1', 'ovvv', 't2_1')),
+    (1.0, 'ildf,mefa,mlde->ia', ('t2_1', 'ovvv', 't2_1')),
+    (2.0, 'lidf,mefa,lmde->ia', ('t2_1', 'ovvv', 't2_1')),
+    (-1.0, 'lidf,mefa,mlde->ia', ('t2_1', 'ovvv', 't2_1')),
+    (1.0, 'ildf,mafe,lmde->ia', ('t2_1', 'ovvv', 't2_1')),
+    (-2.0, 'ildf,mafe,mlde->ia', ('t2_1', 'ovvv', 't2_1')),
+    (-1.0, 'lidf,mafe,lmde->ia', ('t2_1', 'ovvv', 't2_1')),
+    (1.0, 'lidf,mafe,mlde->ia', ('t2_1', 'ovvv', 't2_1')),
+    (1.0, 'ilfd,mefa,mled->ia', ('t2_1', 'ovvv', 't2_1')),
+    (-1.0, 'ilfd,mafe,mled->ia', ('t2_1', 'ovvv', 't2_1')),
+    (2.0, 'ilaf,mefd,lmde->ia', ('t2_1', 'ovvv', 't2_1')),
+    (-1.0, 'ilaf,mefd,mlde->ia', ('t2_1', 'ovvv', 't2_1')),
+    (-1.5, 'liaf,mefd,lmde->ia', ('t2_1', 'ovvv', 't2_1')),
+    (0.5, 'liaf,mefd,mlde->ia', ('t2_1', 'ovvv', 't2_1')),
+    (-1.0, 'ilaf,mdfe,lmde->ia', ('t2_1', 'ovvv', 't2_1')),
+    (1.0, 'ilaf,mdfe,mlde->ia', ('t2_1', 'ovvv', 't2_1')),
+    (0.5, 'liaf,mdfe,lmde->ia', ('t2_1', 'ovvv', 't2_1')),
+    (-0.5, 'liaf,mdfe,mlde->ia', ('t2_1', 'ovvv', 't2_1')),
+    (2.0, 'lmdf,iaef,lmde->ia', ('t2_1', 'ovvv', 't2_1')),
+    (-1.0, 'lmdf,iaef,mlde->ia', ('t2_1', 'ovvv', 't2_1')),
+    (-1.0, 'mldf,iaef,lmde->ia', ('t2_1', 'ovvv', 't2_1')),
+    (1.0, 'mldf,iaef,mlde->ia', ('t2_1', 'ovvv', 't2_1')),
+    (-0.5, 'lmdf,ifea,lmde->ia', ('t2_1', 'ovvv', 't2_1')),
+    (0.5, 'lmdf,ifea,mlde->ia', ('t2_1', 'ovvv', 't2_1')),
+    (0.5, 'mldf,ifea,lmde->ia', ('t2_1', 'ovvv', 't2_1')),
+    (-0.5, 'mldf,ifea,mlde->ia', ('t2_1', 'ovvv', 't2_1')),
+    (1.0, 'mlfd,iaef,mled->ia', ('t2_1', 'ovvv', 't2_1')),
+    (-1.0, 'mlfd,ifea,mled->ia', ('t2_1', 'ovvv', 't2_1')),
+    (-1.25, 'lmef,iedf,lmad->ia', ('t2_1', 'ovvv', 't2_1')),
+    (0.25, 'lmef,iedf,mlad->ia', ('t2_1', 'ovvv', 't2_1')),
+    (0.25, 'mlef,iedf,lmad->ia', ('t2_1', 'ovvv', 't2_1')),
+    (-0.25, 'mlef,iedf,mlad->ia', ('t2_1', 'ovvv', 't2_1')),
+    (0.25, 'lmef,ifde,lmad->ia', ('t2_1', 'ovvv', 't2_1')),
+    (-0.25, 'lmef,ifde,mlad->ia', ('t2_1', 'ovvv', 't2_1')),
+    (-0.25, 'mlef,ifde,lmad->ia', ('t2_1', 'ovvv', 't2_1')),
+    (0.25, 'mlef,ifde,mlad->ia', ('t2_1', 'ovvv', 't2_1')),
+    (1.0, 'ilaf,mefd,mled->ia', ('t2_1', 'ovvv', 't2_1')),
+    (1.0, 'ilfd,mefa,lmde->ia', ('t2_1', 'ovvv', 't2_1')),
+    (-1.0, 'ilfd,mefa,mlde->ia', ('t2_1', 'ovvv', 't2_1')),
+    (1.25, 'inde,lamn,lmde->ia', ('t2_1', 'ovoo', 't2_1')),
+    (-0.25, 'inde,lamn,mlde->ia', ('t2_1', 'ovoo', 't2_1')),
+    (-0.25, 'nide,lamn,lmde->ia', ('t2_1', 'ovoo', 't2_1')),
+    (0.25, 'nide,lamn,mlde->ia', ('t2_1', 'ovoo', 't2_1')),
+    (-0.25, 'inde,maln,lmde->ia', ('t2_1', 'ovoo', 't2_1')),
+    (0.25, 'inde,maln,mlde->ia', ('t2_1', 'ovoo', 't2_1')),
+    (0.25, 'nide,maln,lmde->ia', ('t2_1', 'ovoo', 't2_1')),
+    (-0.25, 'nide,maln,mlde->ia', ('t2_1', 'ovoo', 't2_1')),
+    (1.0, 'inad,lemn,lmde->ia', ('t2_1', 'ovoo', 't2_1')),
+    (-1.5, 'inad,lemn,mlde->ia', ('t2_1', 'ovoo', 't2_1')),
+    (-0.5, 'niad,lemn,lmde->ia', ('t2_1', 'ovoo', 't2_1')),
+    (1.0, 'niad,lemn,mlde->ia', ('t2_1', 'ovoo', 't2_1')),
+    (-1.5, 'inad,meln,lmde->ia', ('t2_1', 'ovoo', 't2_1')),
+    (1.0, 'inad,meln,mlde->ia', ('t2_1', 'ovoo', 't2_1')),
+    (1.0, 'niad,meln,lmde->ia', ('t2_1', 'ovoo', 't2_1')),
+    (-0.5, 'niad,meln,mlde->ia', ('t2_1', 'ovoo', 't2_1')),
+    (-0.5, 'inad,lemn,lmed->ia', ('t2_1', 'ovoo', 't2_1')),
+    (-0.5, 'inad,meln,mled->ia', ('t2_1', 'ovoo', 't2_1')),
+    (-2.0, 'lnde,ianm,lmde->ia', ('t2_1', 'ovoo', 't2_1')),
+    (1.0, 'lnde,ianm,mlde->ia', ('t2_1', 'ovoo', 't2_1')),
+    (1.0, 'nlde,ianm,lmde->ia', ('t2_1', 'ovoo', 't2_1')),
+    (-1.0, 'nlde,ianm,mlde->ia', ('t2_1', 'ovoo', 't2_1')),
+    (0.5, 'lnde,naim,lmde->ia', ('t2_1', 'ovoo', 't2_1')),
+    (-0.5, 'lnde,naim,mlde->ia', ('t2_1', 'ovoo', 't2_1')),
+    (-0.5, 'nlde,naim,lmde->ia', ('t2_1', 'ovoo', 't2_1')),
+    (0.5, 'nlde,naim,mlde->ia', ('t2_1', 'ovoo', 't2_1')),
+    (-1.0, 'nled,ianm,mled->ia', ('t2_1', 'ovoo', 't2_1')),
+    (1.0, 'nled,naim,mled->ia', ('t2_1', 'ovoo', 't2_1')),
+    (-1.0, 'lnde,ienm,lmad->ia', ('t2_1', 'ovoo', 't2_1')),
+    (1.0, 'lnde,ienm,mlad->ia', ('t2_1', 'ovoo', 't2_1')),
+    (1.0, 'nlde,ienm,lmad->ia', ('t2_1', 'ovoo', 't2_1')),
+    (-1.0, 'nlde,ienm,mlad->ia', ('t2_1', 'ovoo', 't2_1')),
+    (2.0, 'lnde,neim,lmad->ia', ('t2_1', 'ovoo', 't2_1')),
+    (-3.0, 'lnde,neim,mlad->ia', ('t2_1', 'ovoo', 't2_1')),
+    (-1.0, 'nlde,neim,lmad->ia', ('t2_1', 'ovoo', 't2_1')),
+    (2.0, 'nlde,neim,mlad->ia', ('t2_1', 'ovoo', 't2_1')),
+    (1.0, 'nled,ienm,mlad->ia', ('t2_1', 'ovoo', 't2_1')),
+    (-1.0, 'nled,neim,mlad->ia', ('t2_1', 'ovoo', 't2_1')),
+    (1.0, 'lned,ienm,lmad->ia', ('t2_1', 'ovoo', 't2_1')),
+)

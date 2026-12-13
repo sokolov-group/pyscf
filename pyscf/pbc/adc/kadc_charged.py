@@ -43,7 +43,9 @@ from pyscf import lib
 from pyscf.lib import logger
 from pyscf.lib.parameters import LARGE_DENOM
 from pyscf.pbc import tools
-from pyscf.pbc.adc.kadc_base import KRADCBase
+from pyscf.pbc.mp.kmp2 import padding_k_idx
+from pyscf.pbc.adc import kadc_rdm
+from pyscf.pbc.adc.kadc_sector import _KRADCSector
 from pyscf.pbc.adc.kadc_tensor import start_sigma
 from pyscf.pbc.adc.lib import MomentumContractions, check_implemented, einsum
 
@@ -68,43 +70,6 @@ def _grids(n, rank, chunk):
     for start in range(0, size, chunk):
         flat = np.arange(start, min(start + chunk, size))
         yield np.unravel_index(flat, (n,) * rank)
-
-
-def charged_diagonal(adc, kshift, blocks, eris, pair, spectator, sign):
-    """Build a charged preconditioner one spectator momentum at a time.
-
-    Args:
-        adc: Restricted charged driver defining the packed vector layout.
-        kshift (int): Removed or added electron momentum.
-        blocks: All singles matrices, or None to build them from eris.
-        eris: Integral owner for the optional singles build.
-        pair: Energies for the two holes (IP) or two particles (EA).
-        spectator: Energies for the remaining particle (IP) or hole (EA).
-        sign (int): Conversion from the pole to the reported energy.
-
-    Returns:
-        ndarray: Flat diagonal with inactive entries shifted out of range.
-    """
-    adc.method = check_implemented(adc.method)
-    if blocks is None:
-        blocks = adc.get_imds(eris=eris)
-    diagonal = np.empty(adc.vector_size(),
-                        dtype=np.result_type(blocks, pair, spectator))
-    singles = diagonal[:adc.n_singles]
-    doubles = diagonal[adc.n_singles:].reshape(adc.doubles_shape)
-    singles[:] = sign * np.diagonal(blocks[kshift])
-    partners = adc.khelper.kconserv[kshift]
-    for first in range(adc.nkpts):
-        second = partners[:, first]
-        doubles[first] = pair[:, None, :, None] + pair[second, None, None, :]
-        doubles[first] -= spectator[first, None, :, None, None]
-    if sign < 0:
-        np.negative(doubles, out=doubles)
-    if adc.frozen is not None or any(
-            coeff.shape[1] != adc.nmo for coeff in adc.mo_coeff):
-        singles[:], doubles[:] = adc._mask_frozen(
-            singles, doubles, kshift, const=LARGE_DENOM)
-    return diagonal
 
 
 def make_action(adc, eris, shift, singles, madelung):
@@ -196,7 +161,7 @@ def make_action(adc, eris, shift, singles, madelung):
     return sigma
 
 
-class _KRADCCharged(KRADCBase):
+class _KRADCCharged(_KRADCSector):
     """Shared kernel conventions for electron attachment and removal.
 
     Both sectors project normalized roots onto one-electron transition
@@ -209,11 +174,62 @@ class _KRADCCharged(KRADCBase):
 
     Methods:
         get_imds: Build all one-hole or one-particle singles blocks.
+        get_diag: Assemble the preconditioner in the packed basis.
         gen_matvec: Prepare one matrix action and Davidson diagonal.
         get_trans_moments: Assemble the charged transition matrix.
     """
 
     _strength_label = 'Spec factor'
+
+    _make_rdm1 = kadc_rdm._make_rdm1
+    make_rdm1 = kadc_rdm.make_rdm1
+
+    def _worker_extra_bytes(self, itemsize):
+        """Reserve space for charged momentum batches of four-index ERIs."""
+        return itemsize * self.nkpts**2 * self.nmo**4
+
+    def _project_guess(self, vector, kshift):
+        """Remove frozen and padded orbitals from a restricted trial vector."""
+        split = self.n_singles
+        singles = vector[:split]
+        doubles = vector[split:].reshape(self.doubles_shape)
+        singles, doubles = self._mask_frozen(singles, doubles, kshift,
+                                             const=0.0)
+        vector[:split] = singles
+        vector[split:] = doubles.ravel()
+
+    def _mask_frozen(self, singles, doubles, kshift, const=0.0):
+        """Keep active entries in the singles and spectator-pair layout.
+
+        The repeated orbital space is occupied for IP and virtual for EA.
+        The spectator is in the other space. Only the two independent
+        k indices are stored. Momentum conservation fixes the last one.
+        """
+        pair, spectator = self._pair_and_spectator(*padding_k_idx(self))
+        active_singles = np.full_like(singles, const)
+        active_doubles = np.full_like(doubles, const)
+        active_singles[pair[kshift]] = singles[pair[kshift]]
+        partners = self.khelper.kconserv[kshift]
+        for first, second in np.ndindex(self.nkpts, self.nkpts):
+            third = partners[second, first]
+            idx = np.ix_([first], [second], spectator[first],
+                         pair[second], pair[third])
+            active_doubles[idx] = doubles[idx]
+        return active_singles, active_doubles
+
+    def _get_adc0_ham(self):
+        """Build one orbital-energy diagonal per k point in the pair space.
+
+        IP selects occupied energies and applies its removal sign when
+        constructing the action and preconditioner. EA selects virtual
+        energies. The returned blocks include the same padding as the MOs.
+        """
+        energies, _ = self._pair_and_spectator(self.e_occ, self.e_vir)
+        blocks = np.zeros((self.nkpts, self.n_singles, self.n_singles),
+                          dtype=self.padded_coeff.dtype)
+        indices = np.arange(self.n_singles)
+        blocks[:, indices, indices] = energies
+        return blocks
 
     def get_imds(self, eris=None, kshift=0):
         r"""Build the charged-sector singles effective-Hamiltonian
@@ -267,24 +283,74 @@ class _KRADCCharged(KRADCBase):
             self._get_adc3_ham(eris, singles_ham)
         return singles_ham
 
-    def _charged_action(self, kshift, blocks, eris):
+    def get_diag(self, kshift, imds=None, eris=None):
+        """Build the charged Davidson diagonal one spectator k point at a time.
+
+        The singles block uses the sector's pole sign. For doubles, add
+        the two hole energies and subtract the particle energy for IP,
+        then reverse the sign to report ionization energies. EA adds
+        the two particle energies and subtracts the hole energy directly.
+        Higher-order doubles interactions enter the matrix action.
+
+        Args:
+            kshift (int): Removed or added electron momentum.
+            imds (ndarray, optional): All singles blocks from get_imds().
+            eris: Integral owner used when building missing singles blocks.
+
+        Returns:
+            ndarray: Flat diagonal in Hartree. Inactive padded entries
+            receive LARGE_DENOM so they cannot seed low-energy roots.
+        """
+        self.method = check_implemented(self.method)
+        if imds is None:
+            imds = self.get_imds(eris=eris)
+        pair, spectator = self._pair_and_spectator(self.e_occ, self.e_vir)
+        sign = self._pole_sign
+        dtype = np.result_type(imds, pair, spectator)
+        diagonal = np.empty(self.vector_size(), dtype=dtype)
+        singles = diagonal[:self.n_singles]
+        doubles = diagonal[self.n_singles:].reshape(self.doubles_shape)
+        singles[:] = sign * np.diagonal(imds[kshift])
+        partners = self.khelper.kconserv[kshift]
+        for first in range(self.nkpts):
+            second = partners[:, first]
+            doubles[first] = (pair[:, None, :, None]
+                              + pair[second, None, None, :])
+            doubles[first] -= spectator[first, None, :, None, None]
+        if sign < 0:
+            np.negative(doubles, out=doubles)
+        if self.frozen is not None or any(
+                coeff.shape[1] != self.nmo for coeff in self.mo_coeff):
+            singles[:], doubles[:] = self._mask_frozen(
+                singles, doubles, kshift, const=LARGE_DENOM)
+        return diagonal
+
+    def matvec(self, kshift, imds=None, eris=None):
         """Bind the singles matrix, integrals and finite-size correction.
 
         Each sector supplies the tensor contractions and streaming action.
         Select the streaming implementation if the smallest batch exceeds
         the memory budget.
+
+        Args:
+            kshift (int): Charged momentum sector.
+            imds (ndarray, optional): All singles blocks from get_imds().
+            eris: Integral owner kept alive while the action is in use.
+
+        Returns:
+            callable: Apply the charged Hamiltonian to a packed trial vector.
         """
         self.method = check_implemented(self.method)
         if eris is None:
             eris = self.ao2mo()
-        if blocks is None:
-            blocks = self.get_imds(eris=eris)
+        if imds is None:
+            imds = self.get_imds(eris=eris)
         madelung = None
         if self.method != 'adc(2)' and self.exxdiv is not None:
             madelung = tools.madelung(self.cell, self.kpts)
-        action = make_action(self, eris, kshift, blocks[kshift], madelung)
+        action = make_action(self, eris, kshift, imds[kshift], madelung)
         if action is None:
-            return self._stream_action(kshift, blocks, eris, madelung)
+            return self._stream_action(kshift, imds, eris, madelung)
         return action
 
     def gen_matvec(self, kshift, imds=None, eris=None):

@@ -30,11 +30,30 @@ from a base class to a more specialized class.
 ```mermaid
 flowchart TD
     driver["KADCBase · kadc_driver.py"] --> base["KRADCBase · kadc_base.py"]
-    base --> charged["_KRADCCharged · kadc_charged.py"]
-    base --> ee["KRADCEE · kadc_rhf_ee.py"]
+    base --> sector["_KRADCSector · kadc_sector.py"]
+    sector --> charged["_KRADCCharged · kadc_charged.py"]
+    sector --> ee["KRADCEE · kadc_rhf_ee.py"]
     charged --> ip["KRADCIP · kadc_rhf_ip.py"]
     charged --> ea["KRADCEA · kadc_rhf_ea.py"]
 ```
+
+### Where a new operation belongs
+
+| Who uses it? | Owner | Examples |
+| --- | --- | --- |
+| Any spin reference | `KADCBase` | Root requests, guesses and result order |
+| Any KRHF calculation, including the ground state | `KRADCBase` | Orbital padding, integrals and amplitude storage |
+| All restricted excitation sectors | `_KRADCSector` | Vector size, root shape checks and normalization with the sector metric |
+| Both charged sectors | `_KRADCCharged` | Charged diagonal, padding, spin metric, pole strengths and state densities |
+| One sector | `KRADCIP`, `KRADCEA` or `KRADCEE` | Orbital roles, contraction equations, worker inputs and memory requirements |
+
+Each charged class supplies the pair and spectator orbital spaces. IP pairs
+two holes with one particle. EA pairs two particles with one hole. The same
+indexing loop can mask padding and build the diagonal in both layouts.
+The two drivers still allocate their own blocks and use different
+contractions. Only EE stores the flattened transition density `T`, the
+momentum maps and optical settings. Converting an EE object to another EE
+object copies the optical settings and starts with empty caches.
 
 ### Trace a calculation
 
@@ -68,9 +87,10 @@ flowchart TD
 | File | Where to look |
 | --- | --- |
 | [kadc_driver.py](kadc_driver.py) | `kernel` controls the run. `_init_guess` builds unit vectors or projects supplied vectors into the active space. |
-| [kadc_base.py](kadc_base.py) | `KRADCBase` prepares KRHF orbitals, frozen masks, padding, dimensions and reference data. |
+| [kadc_base.py](kadc_base.py) | `KRADCBase` prepares KRHF orbitals, frozen masks, padding and reference data. |
+| [kadc_sector.py](kadc_sector.py) | `_KRADCSector` defines the restricted excitation layout, property checks and hooks for sector workers. |
 | [kadc_ao2mo.py](kadc_ao2mo.py) | `AO2MO` transforms integrals in memory, on disk or by density fitting. `_ChemistsERIs` owns the resulting blocks. |
-| [kadc_amplitudes.py](kadc_amplitudes.py) | Ground-state singles and doubles, the virtual ladder, scratch storage and correlation energy. |
+| [kadc_amplitudes.py](kadc_amplitudes.py) | Ground-state singles and doubles, including `SINGLES_AMPLITUDES_3`, the virtual ladder, scratch storage and correlation energy. |
 | [kadc_solver.py](kadc_solver.py) | Restores checkpoint rows and schedules pending sectors. `solve_sector` needs only a prepared action, diagonal, guesses and solver options. |
 | [kadc_parallel.py](kadc_parallel.py) | Estimates worker memory, shares arrays and launches independent sector jobs. A single sector runs in the main process. |
 | [kadc_logging.py](kadc_logging.py) | Formats orbital information and root summaries as aligned tables or CSV. |
@@ -85,9 +105,7 @@ data it uses. To trace a third-order EE term, start with `SIGMA_3`, find
 flowchart TD
     ip["kadc_rhf_ip.py"] --> charged["kadc_charged.py"]
     ea["kadc_rhf_ea.py"] --> charged
-    ip --> batch["kadc_batch.py"]
-    ea --> batch
-    ee["kadc_rhf_ee.py"] --> batch
+    ee["kadc_rhf_ee.py"] --> batch["kadc_ee_batch.py · EEContractions"]
     ee --> terms["kadc_ee_terms.py"]
     charged --> tensor["kadc_tensor.py"]
     ee --> tensor
@@ -97,14 +115,23 @@ flowchart TD
 
 | File | Where to look |
 | --- | --- |
-| [kadc_charged.py](kadc_charged.py) | IP and EA share singles assembly, the charged action loop, spin normalization and treatment of degenerate poles. |
-| [kadc_rhf_ip.py](kadc_rhf_ip.py) | Ionization blocks, hole exchange, diagonal, matrix action and orbital transition moments. |
-| [kadc_rhf_ea.py](kadc_rhf_ea.py) | Attachment blocks, particle exchange, virtual integrals, diagonal, matrix action and orbital transition moments. |
+| [kadc_charged.py](kadc_charged.py) | IP and EA share the diagonal, frozen-space mask, singles assembly, action loop, spin metric, state-density interface and treatment of degenerate poles. |
+| [kadc_rhf_ip.py](kadc_rhf_ip.py) | Ionization blocks, hole exchange, removal sign, matrix contractions and orbital transition moments. |
+| [kadc_rhf_ea.py](kadc_rhf_ea.py) | Attachment blocks, particle exchange, virtual ladders, matrix contractions and orbital transition moments. |
 | [kadc_rhf_ee.py](kadc_rhf_ee.py) | Neutral singlet momentum maps, particle–hole matrix, couplings, transition densities and oscillator strengths. |
-| [kadc_ee_terms.py](kadc_ee_terms.py) | Coefficients, index strings and operand names for singles, matrix products, transitions and third-order ground singles. |
-| [kadc_batch.py](kadc_batch.py) | Gathers momentum blocks and accumulates groups of contractions, with a streaming path for limited memory. |
-| [lib.py](lib.py) | Validates settings. `MomentumContractions` resolves momentum constraints and caches plans and tensor blocks. |
+| [kadc_ee_terms.py](kadc_ee_terms.py) | Coefficients, index strings and operand names for neutral singles, matrix products and transition densities. |
+| [kadc_ee_batch.py](kadc_ee_batch.py) | Adds the neutral response momentum signs and evaluates EE terms in batches or by streaming. |
+| [lib.py](lib.py) | Validates settings. `MomentumContractions` resolves momentum constraints and caches plans and tensor blocks. Its `gather` method reads batches for all sectors. |
 | [kadc_tensor.py](kadc_tensor.py) | Selects the contraction backend. `start_sigma` forms shaped views of packed vectors and applies the singles block. |
+
+### Trace a worker request
+
+The driver declares its required integral blocks in `_worker_blocks` and
+estimates extra memory in `_worker_extra_bytes`. The scheduler accounts
+for the shared arrays and Davidson vectors separately. Only EE adds
+`density_gv` and `oscillator_strength_mode` to `_worker_options` and may
+pack small density-fitted `ovvv` blocks before export. The worker reopens
+the arrays, reconstructs the public driver and calls `solve_one` directly.
 
 ### Follow the density and frozen natural orbital workflow
 
@@ -134,6 +161,10 @@ flowchart TD
 | [kadc_ip_rdm.py](kadc_ip_rdm.py) | Contracts IP eigenvectors in the one-hole and two-hole–one-particle spaces. |
 | [kadc_ea_rdm.py](kadc_ea_rdm.py) | Contracts EA eigenvectors in the one-particle and two-particle–one-hole spaces. |
 | [kadc_fno.py](kadc_fno.py) | Selects densities, diagonalizes the virtual density block, truncates and semicanonicalizes orbitals, and calls `compute_correction` for each cutoff. |
+
+`_KRADCFNO._scan_thresholds` reuses a canonical density across cutoffs.
+Only `_ChargedFNO` matches quasiparticle poles and stores `delta_e_qp`.
+EE oscillator strengths do not enter the quasiparticle filter.
 
 Use `ref_state=None` for a ground density, the only FNO density available
 for EE. For IP or EA, `ref_state=([0], [1])` selects the first root in
@@ -229,6 +260,15 @@ This changes only table records. Other PySCF messages still use the
 driver's output stream. To obtain just a table as a list of strings, use
 `pyscf.pbc.adc.kadc_logging.table_lines(data, table_format='csv')`.
 Short columns are padded with empty fields.
+
+## Calling the low-level interfaces
+
+For charged solvers, pass the singles blocks with `imds=` to both
+`get_diag` and `matvec`. Use `gen_matvec` to prepare both together.
+The charged `_mask_frozen` helper takes a replacement value through
+`const`. Use zero for trial vectors and a large positive energy for a
+Davidson diagonal. `make_ref_rdm1` is available on all KRHF drivers.
+Only IP and EA expose `make_rdm1` for charged states.
 
 ## Add a reference family
 

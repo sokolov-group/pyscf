@@ -22,15 +22,12 @@ import time
 import numpy as np
 
 from pyscf.lib import logger
-from pyscf.lib.parameters import LARGE_DENOM
 from pyscf.pbc.adc import kadc_ea_rdm
 from pyscf.pbc.adc.kadc_ao2mo import _ChemistsERIs
-from pyscf.pbc.adc.kadc_batch import gather
-from pyscf.pbc.adc.kadc_charged import _KRADCCharged, charged_diagonal
+from pyscf.pbc.adc.kadc_charged import _KRADCCharged
 from pyscf.pbc.adc.kadc_tensor import start_sigma
 from pyscf.pbc.adc.lib import check_implemented, einsum
 from pyscf.pbc.lib import kpts_helper
-from pyscf.pbc.mp.kmp2 import padding_k_idx
 
 
 class KRADCEA(_KRADCCharged):
@@ -75,8 +72,6 @@ class KRADCEA(_KRADCCharged):
         get_diag: Construct the electron-attachment Davidson diagonal.
         matvec: Return a callable applying the electron-attachment effective
             Hamiltonian.
-        mask_frozen_ea: Replace inactive padding in charged vector blocks by a
-            constant.
         ea_contract_r_vvvv: Contract one EA doubles block with a virtual-
             particle ladder.
         get_trans_moments_orbital: Build the effective electron-attachment
@@ -115,25 +110,19 @@ class KRADCEA(_KRADCCharged):
 
     _pole_sign = 1
 
-    def _get_adc0_ham(self):
-        r"""Return the zeroth-order EA orbital-energy intermediate.
+    @staticmethod
+    def _pair_and_spectator(occupied, virtual):
+        """EA pairs two particles with one spectator hole."""
+        return virtual, occupied
 
-        The ADC effective Hamiltonian is conventionally denoted M; see
-        doi:10.1063/1.5131771. M_ab is its zeroth-order singles intermediate;
-        the physical EA singles block uses the returned intermediate.
+    _extended_virtual_ladder = True
 
-        Returns:
-            ndarray: Diagonal canonical virtual energies in Hartree, shape
-            (nkpts, nvir, nvir). Frozen orbitals are excluded and padding
-            follows e_vir. Higher-order corrections are supplied by the other
-            _get_adc*_ham helpers.
-        """
-        M_ab = np.zeros(
-            (self.nkpts, self.nvir, self.nvir),
-            dtype=self.padded_coeff.dtype)
-        indices = np.arange(self.nvir)
-        M_ab[:, indices, indices] = self.e_vir
-        return M_ab
+    def _worker_blocks(self):
+        """Keep the particle coupling and higher-order EA ladder blocks."""
+        blocks = {'ovvv', 'Lov', 'Lvv'}
+        if self.method != 'adc(2)':
+            blocks.update(('ovoo', 'ovvo', 'oovv', 'vvvv'))
+        return blocks
 
     # Matrix rows have the phase of an outgoing configuration. Conjugate
     # contractions written in the opposite (incoming) orbital order.
@@ -603,57 +592,6 @@ class KRADCEA(_KRADCCharged):
                 'ef,aefb->ab', density, exchange).conj()
             del exchange
 
-    def get_diag(self, kshift, M_ab=None, eris=None):
-        r"""Construct the electron-attachment Davidson diagonal.
-
-        Singles use the diagonal of M_ab[kshift]. Doubles use the zeroth-order
-        difference :math:`\epsilon_a+\epsilon_b-\epsilon_i`. Higher-order
-        doubles interactions remain in matvec(). Inactive padded components
-        receive a large positive energy so they do not seed low-energy roots.
-
-        Args:
-            kshift (int): Charged momentum sector.
-            M_ab (ndarray, optional): Singles intermediate of shape (nkpts,
-                nvir, nvir). None builds it with get_imds(eris=eris).
-            eris (_ChemistsERIs, optional): Open active-space integrals
-                forwarded when the singles intermediate must be built.
-
-        Returns:
-            ndarray: Flat singles-then-doubles diagonal in Hartree, of length
-            vector_size(). Its dtype combines the singles intermediate and
-            orbital energies, retaining real or complex and single or double
-            precision as supplied. The doubles view has shape doubles_shape; no
-            second full doubles array is allocated in the unpadded case.
-
-        Examples:
-            A two-k-point model makes the orbital-energy differences explicit
-            without running SCF. Each k point has one occupied and one virtual
-            orbital. The supplied singles intermediate includes an illustrative
-            correction to the canonical energy:
-
-            >>> import numpy as np
-            >>> from types import SimpleNamespace
-            >>> from pyscf.pbc.adc import KRADCEA
-            >>> kconserv = np.fromfunction(
-            ...     lambda p, q, r: (p - q + r) % 2, (2, 2, 2), dtype=int)
-            >>> model = SimpleNamespace(
-            ...     method='adc(2)', verbose=0, stdout=None, nkpts=2,
-            ...     n_singles=1, doubles_shape=(2, 2, 1, 1, 1),
-            ...     vector_size=lambda: 5,
-            ...     e_occ=np.array([[-0.8], [-0.5]]),
-            ...     e_vir=np.array([[0.2], [0.4]]),
-            ...     khelper=SimpleNamespace(kconserv=kconserv),
-            ...     frozen=None, nmo=2,
-            ...     mo_coeff=np.repeat(np.eye(2)[None], 2, axis=0))
-            >>> singles_ham = np.array([0.3, 0.5]).reshape(2, 1, 1)
-            >>> diagonal = KRADCEA.get_diag(model, 0, M_ab=singles_ham)
-            >>> diagonal.round(2).tolist()
-            [0.3, 1.2, 1.6, 1.1, 1.1]
-        """
-        return charged_diagonal(
-            self, kshift, M_ab, eris, self.e_vir, self.e_occ,
-            KRADCEA._pole_sign)
-
     @staticmethod
     def _apply_base(ctx, kb, kd, r1, r2, sigma1, sigma2):
         """Couple a particle to two particles and one hole.
@@ -672,8 +610,8 @@ class KRADCEA(_KRADCCharged):
         contract = ctx.contract_batch
         ka = np.full_like(kb, ctx.kshift)
         ki = ctx.kconserv[kb, ka, kd]
-        direct = gather(ctx, 'ovvv', (ki, kd, ka))
-        exchange = gather(ctx, 'ovvv', (ki, kb, ka)).swapaxes(2, 4)
+        direct = ctx.gather('ovvv', (ki, kd, ka))
+        exchange = ctx.gather('ovvv', (ki, kb, ka)).swapaxes(2, 4)
         sigma1 += contract(
             'tidab,tibd->a', (2 * direct - exchange).conj(), r2[ki, kb])
         e_occ, e_vir = ctx.data['eo'], ctx.data['ev']
@@ -698,17 +636,17 @@ class KRADCEA(_KRADCCharged):
         contract, conserve = ctx.contract_batch, ctx.kconserv
         ki = conserve[ky, ctx.kshift, kx]
         kw = conserve[kx, kj, ky]
-        ladder = gather(ctx, 'vvvv', (kx, ky, kw))
+        ladder = ctx.gather('vvvv', (kx, ky, kw))
         block = contract('txywz,tiwz->tixy', ladder.conj(), r2[ki, kw])
         kz = conserve[ky, ki, kj]
-        ovvo = gather(ctx, 'ovvo', (ki, ky, kz))
+        ovvo = ctx.gather('ovvo', (ki, ky, kz))
         block -= contract('tiyzj,tjzx->tixy', ovvo, r2[kj, kz])
         block += 2 * contract('tiyzj,tjxz->tixy', ovvo, r2[kj, kx])
         block -= contract(
-            'tijzy,tjxz->tixy', gather(ctx, 'oovv', (ki, kj, kz)), r2[kj, kx])
+            'tijzy,tjxz->tixy', ctx.gather('oovv', (ki, kj, kz)), r2[kj, kx])
         kz = conserve[kj, ki, kx]
         block -= contract(
-            'tijzx,tjzy->tixy', gather(ctx, 'oovv', (ki, kj, kz)), r2[kj, kz])
+            'tijzx,tjzy->tixy', ctx.gather('oovv', (ki, kj, kz)), r2[kj, kz])
         np.add.at(sigma2, (ki, kx), block)
 
     @staticmethod
@@ -730,99 +668,53 @@ class KRADCEA(_KRADCCharged):
         ki = conserve[ky, ctx.kshift, kx]
         km = conserve[kx, kh, ky]
         ka = conserve[km, ki, kh]
-        direct = gather(ctx, 't2_1', (kh, km, kx))
-        exchange = gather(ctx, 't2_1', (km, kh, kx)).swapaxes(1, 2)
+        direct = ctx.gather('t2_1', (kh, km, kx))
+        exchange = ctx.gather('t2_1', (km, kh, kx)).swapaxes(1, 2)
         r2_diff = r2[ki, kx] - r2[ki, ky].swapaxes(2, 3)
         pair = contract('thmxy,tixy->tihm', direct, r2[ki, kx])
         antisym = 0.25 * contract(
             'thmxy,tixy->tihm', direct - exchange, r2_diff)
-        ovoo = gather(ctx, 'ovoo', (kh, ka, km))
+        ovoo = ctx.gather('ovoo', (kh, ka, km))
         sigma1 += contract('tihm,thami->a', pair + antisym, ovoo)
         sigma1 -= contract(
-            'tihm,tmahi->a', antisym, gather(ctx, 'ovoo', (km, ka, kh)))
+            'tihm,tmahi->a', antisym, ctx.gather('ovoo', (km, ka, kh)))
         occupied = contract('a,thami->thmi', r1, ovoo.conj())
         block = contract('thmi,thmxy->tixy', occupied, direct.conj())
 
         # Group contributions with the same virtual pair after relabeling x,y.
         kd = conserve[ki, ky, kh]
         ka = conserve[kx, kd, kh]
-        t2_block = gather(ctx, 't2_1', (ki, kh, ky))
-        swapped = gather(ctx, 't2_1', (kh, ki, ky))
+        t2_block = ctx.gather('t2_1', (ki, kh, ky))
+        swapped = ctx.gather('t2_1', (kh, ki, ky))
         t2_diff = t2_block - swapped.swapaxes(1, 2)
         mixed = contract('tihyd,tixy->thxd', t2_diff, r2_diff)
         mixed += contract(
-            'thidy,tixy->thxd', gather(ctx, 't2_1', (kh, ki, kd)), r2[ki, kx])
+            'thidy,tixy->thxd', ctx.gather('t2_1', (kh, ki, kd)), r2[ki, kx])
         forward = contract('tihyd,tixy->thxd', t2_diff, r2[ki, kx])
         forward += contract('tihyd,tixy->thxd', t2_block, r2_diff)
         reverse = contract(
-            'tihdy,tiyx->thxd', gather(ctx, 't2_1', (ki, kh, kd)), r2[ki, ky])
+            'tihdy,tiyx->thxd', ctx.gather('t2_1', (ki, kh, kd)), r2[ki, ky])
         reverse += contract('thiyd,tiyx->thxd', swapped, r2[ki, ky])
-        ovvv = gather(ctx, 'ovvv', (kh, kd, kx))
-        exchange = gather(ctx, 'ovvv', (kh, ka, kx))
+        ovvv = ctx.gather('ovvv', (kh, kd, kx))
+        exchange = ctx.gather('ovvv', (kh, ka, kx))
         sigma1 += contract('thxd,thdxa->a', mixed + forward, ovvv)
         sigma1 -= contract('thxd,thaxd->a', mixed + 0.5 * reverse, exchange)
 
         # Conjugate ground tensors only. The action is linear in r1.
         left = contract('thdxa,a->thxd', ovvv.conj(), r1)
         right = contract('thaxd,a->thxd', exchange.conj(), r1)
-        t2_block = gather(ctx, 't2_1', (kh, ki, kd))
+        t2_block = ctx.gather('t2_1', (kh, ki, kd))
         block += contract('thxd,thidy->tixy', left - right, t2_block.conj())
-        t2_diff = (gather(ctx, 't2_1', (ki, kh, ky))
-                - gather(ctx, 't2_1', (ki, kh, kd)).swapaxes(3, 4))
+        t2_diff = (ctx.gather('t2_1', (ki, kh, ky))
+                - ctx.gather('t2_1', (ki, kh, kd)).swapaxes(3, 4))
         block += contract('thxd,tihyd->tixy', left, t2_diff.conj())
         kd = conserve[kh, ctx.kshift, ky]
         ka = conserve[ky, kd, kh]
-        other = gather(ctx, 'ovvv', (kh, ka, ky))
+        other = ctx.gather('ovvv', (kh, ka, ky))
         right = contract('thayd,a->thyd', other.conj(), r1)
-        t2_block = gather(ctx, 't2_1', (kh, ki, kx))
+        t2_block = ctx.gather('t2_1', (kh, ki, kx))
         block -= contract('thyd,thixd->tixy', right, t2_block.conj())
         np.add.at(sigma2, (ki, kx), block)
-
-    def matvec(self, kshift, M_ab=None, eris=None):
-        r"""Return a callable applying the electron-attachment effective
-        Hamiltonian.
-
-        The callable evaluates :math:`\sigma=M(k)r` with the requested ADC
-        order, retaining independent k axes instead of forming a dense matrix.
-        Its doubles block has shape (nkpts, nkpts, nocc, nvir, nvir); the
-        independent k axes are
-        (k_i, k_a), the orbital axes are (i, a, b), and k_b = kconserv[kshift,
-        k_a, k_i].
-
-        Args:
-            kshift (int): Charged momentum sector.
-            M_ab (ndarray, optional): Singles intermediate from get_imds().
-                With None, build it internally using a new transformation.
-            eris (_ChemistsERIs, optional): Integral container required when
-                applying the returned action. Use gen_matvec() to arrange an
-                automatic transformation and consistent intermediates.
-
-        Returns:
-            callable: Function accepting a one-dimensional vector of length
-            vector_size() and returning an independent complex sigma vector
-            of the same length. Supplied integral scratch files must stay open.
-
-        Examples:
-            >>> import numpy as np
-            >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import KRADCEA
-            >>> cell = gto.M(
-            ...     atom='He 0 0 0',
-            ...     a=np.eye(3) * 3,
-            ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
-            ...     verbose=0)
-            >>> kmf = scf.KRHF(
-            ...     cell, cell.make_kpts([1, 1, 2]),
-            ...     exxdiv=None).density_fit().run()
-            >>> mykradcea = KRADCEA(kmf).run(0)
-            >>> with mykradcea.ao2mo() as eris:
-            ...     action = mykradcea.matvec(
-            ...         0, mykradcea.get_imds(eris), eris)
-            ...     sigma = action(np.ones(mykradcea.vector_size()))
-            >>> sigma.shape
-            (5,)
-        """
-        return self._charged_action(kshift, M_ab, eris)
 
     def _stream_action(self, kshift, M_ab, eris, madelung):
         """Build the memory-bounded EA action from orbital slices."""
@@ -1342,54 +1234,6 @@ class KRADCEA(_KRADCCharged):
             return sigma
         return sigma_
 
-    def mask_frozen_ea(self, v1, v2, kshift, const=LARGE_DENOM):
-        r"""Replace inactive padding in charged vector blocks by a constant.
-
-        The KMP2 padding maps identify the physical active indices remaining
-        after frozen-orbital selection. Both orbital indices and the conserved
-        k partner are checked for the two-particle/one-hole block.
-
-        Args:
-            v1 (ndarray): Singles vector of shape (nvir,).
-            v2 (ndarray): Doubles tensor of shape (nkpts, nkpts, nocc, nvir,
-                nvir).
-            kshift (int): Sector determining the missing fourth momentum.
-            const (scalar): Value for inactive components. The default is
-                LARGE_DENOM for the EA preconditioner;
-                use zero to mask input guesses.
-
-        Returns:
-            tuple[ndarray, ndarray]: Independent masked singles and doubles,
-            with the original shapes and dtypes. Neither input is modified.
-
-        Examples:
-            For EA singles and doubles, ``solver.mask_frozen_ea(s, d, 0, 0)``
-            zeros padded entries at the first k point.
-        """
-        nkpts = self.nkpts
-        kconserv = self.khelper.kconserv
-
-        # Get location of padded elements in occupied and virtual space
-        nonzero_opadding, nonzero_vpadding = padding_k_idx(self)
-
-        new_v1 = const * np.ones_like(v1)
-        new_v2 = const * np.ones_like(v2)
-
-        new_v1[nonzero_vpadding[kshift]] = v1[nonzero_vpadding[kshift]]
-
-        for ki in range(nkpts):
-            for ka in range(nkpts):
-                kb = kconserv[kshift, ka, ki]
-                idx = np.ix_(
-                    [ki],
-                    [ka],
-                    nonzero_opadding[ki],
-                    nonzero_vpadding[ka],
-                    nonzero_vpadding[kb])
-                new_v2[idx] = v2[idx]
-
-        return (new_v1, new_v2)
-
     def ea_contract_r_vvvv(self, r2, vvvv, ka, kb, kc):
         r"""Contract one EA doubles block with a virtual-particle ladder.
 
@@ -1664,5 +1508,3 @@ class KRADCEA(_KRADCCharged):
             to recover the momentum and orbital axes.
         """
         return (self.nkpts, self.nkpts, self.nocc, self.nvir, self.nvir)
-
-    _mask_frozen = mask_frozen_ea

@@ -115,6 +115,35 @@ class SectorTests(unittest.TestCase):
         for expected, actual in zip(serial, parallel):
             np.testing.assert_allclose(actual, expected, rtol=1e-9, atol=1e-10)
 
+    def test_worker_inputs(self):
+        """Share only sector-specific blocks, intermediates and options."""
+        for cls, expected in (
+                (adc.KRADCIP, {'ovoo'}),
+                (adc.KRADCEA, {'ovvv', 'Lov', 'Lvv'}),
+                (adc.KRADCEE, {'ovoo', 'ovvv', 'Lov', 'Lvv', 'ovvo', 'oovv',
+                               'ovov'})):
+            with self.subTest(cls=cls.__name__):
+                solver = cls(self.mf)
+                options = kadc_parallel.settings(solver)
+                for key in ('oscillator_strength_mode', 'density_gv'):
+                    self.assertEqual(key in options, cls is adc.KRADCEE)
+                reference = dict.fromkeys(kadc_parallel._BLOCKS)
+                arrays = kadc_parallel.worker_arrays(solver, reference, None)
+                self.assertEqual(set(arrays), expected)
+
+    def test_periodic_worker_properties(self):
+        """Optical settings must survive a round trip to EE workers."""
+        model = adc.KRADCEE(self.mf).set(oscillator_strength_mode='periodic')
+        model.density_gv = model.cell.reciprocal_vectors()[0]
+        model.nworkers = 1
+        expected = model.kernel(1, kptlist=[1, 0])[2]
+        model.nworkers = 2
+        with two_cpus(), patch.object(
+                kadc_parallel, 'solve', wraps=kadc_parallel.solve) as solve:
+            actual = model.kernel(1, kptlist=[1, 0])[2]
+            solve.assert_called_once()
+        np.testing.assert_allclose(actual, expected, rtol=1e-9, atol=1e-10)
+
     def test_all_sector_drivers(self):
         """Compare all sector/order combinations on a nonzero transfer."""
         order = [1, 0]

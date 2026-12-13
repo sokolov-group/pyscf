@@ -18,20 +18,22 @@
 
 """Periodic restricted ADC for neutral singlet excitations."""
 from itertools import product
+import shutil
 import time
 
 import numpy as np
 
 from pyscf import lib
 from pyscf.lib import logger
-from pyscf.pbc.adc import kadc_batch, kadc_ee_terms
-from pyscf.pbc.adc.kadc_base import KRADCBase
+from pyscf.pbc.adc import kadc_ee_batch, kadc_ee_terms
+from pyscf.pbc.adc.kadc_ao2mo import _ChemistsERIs
+from pyscf.pbc.adc.kadc_sector import _KRADCSector
 from pyscf.pbc.adc.kadc_tensor import start_sigma
-from pyscf.pbc.adc.lib import MomentumContractions, check_implemented, einsum
+from pyscf.pbc.adc.lib import check_implemented, einsum
 from pyscf.pbc.lib import kpts_helper
 
 
-class KRADCEE(KRADCBase):
+class KRADCEE(_KRADCSector):
     r"""Solve singlet periodic EE-ADC and compute oscillator strengths.
 
     Args:
@@ -118,8 +120,70 @@ class KRADCEE(KRADCBase):
     """
 
     _strength_label = 'Osc strength'
-    _neutral = True
+    _worker_options = ('density_gv', 'oscillator_strength_mode')
+    _keys = _KRADCSector._keys | set(_worker_options) | {'T'}
     oscillator_strength_mode = 'supercell'
+
+    def __init__(self, mf, frozen=None, mo_coeff=None, mo_occ=None,
+                 mo_energy=None, kpts=None):
+        """Copy optical settings only when converting another EE driver."""
+        super().__init__(mf, frozen, mo_coeff, mo_occ, mo_energy, kpts)
+        self.density_gv = np.zeros(3)
+        if isinstance(mf, KRADCEE):
+            self.density_gv = np.array(mf.density_gv, copy=True)
+            self.oscillator_strength_mode = mf.oscillator_strength_mode
+        self._reset_sector_cache()
+
+    def _reset_sector_cache(self):
+        """Discard transfer maps and transition densities from the last run."""
+        self._ee_momentum = {}
+        self._transition_cache = {}
+
+    def _clear_excitations(self):
+        """Clear the flattened density view along with the saved roots."""
+        super()._clear_excitations()
+        self.T = None
+
+    @property
+    def _needs_t2_2(self):
+        """Full EE transition densities need doubles even at ADC(2)."""
+        return not self.approx_trans_moments or super()._needs_t2_2
+
+    _extended_virtual_ladder = True
+
+    def _worker_blocks(self):
+        """Keep blocks for transfer-dependent singles and doubles actions."""
+        blocks = {'ovoo', 'ovvv', 'Lov', 'Lvv', 'ovvo', 'oovv', 'ovov'}
+        if self.method != 'adc(2)':
+            blocks.update(('oooo', 'vvvv'))
+        return blocks
+
+    def _worker_extra_bytes(self, itemsize):
+        """Budget for singles matrices, couplings and momentum plans."""
+        return (3 * itemsize * self.n_singles**2
+                + min(_coupling_bytes(self), 256_000_000) + 128_000_000)
+
+    def _prepare_worker_arrays(self, arrays):
+        """Share small DF ovvv tensors across EE workers, once per solve."""
+        if 'ovvv' in arrays or 'Lov' not in arrays:
+            return
+        nocc, nvir, nkpts = self.nocc, self.nvir, self.nkpts
+        shape = (nkpts, nkpts, nkpts, nocc, nvir, nvir, nvir)
+        dtype = arrays['Lov'].dtype
+        size = np.prod(shape) * dtype.itemsize
+        available = (self.max_memory - lib.current_memory()[0]) * 1e6
+        scratch = shutil.disk_usage(lib.param.TMPDIR).free
+        if size > min(128e6, available * 0.05, scratch * 0.1):
+            return
+        blocks = np.empty(shape, dtype=dtype)
+        for ki, ka, kb in np.ndindex(shape[:3]):
+            kc = self.khelper.kconserv[ki, ka, kb]
+            blocks[ki, ka, kb] = _ChemistsERIs.ovvv_df(
+                arrays['Lov'][ki, ka], arrays['Lvv'][kb, kc]) / nkpts
+        arrays['ovvv'] = blocks
+        del arrays['Lov']
+        if self.method == 'adc(2)':
+            del arrays['Lvv']
 
     def _shared_imds(self, eris):
         """Reuse the transfer-independent occupied and virtual terms.
@@ -528,7 +592,7 @@ class KRADCEE(KRADCBase):
         singles block, with paired hole/particle row and column indices.
 
         Ground-state singles and first-/second-order doubles enter the
-        contractions in SINGLES_3. MomentumContractions retains independent k
+        contractions in SINGLES_3. EEContractions retains independent k
         axes and selects the conjugations for complex Bloch orbitals.
 
         Args:
@@ -565,11 +629,11 @@ class KRADCEE(KRADCBase):
         M_ph = M
         if M_ph is None:
             M_ph = np.zeros(self._singles_ham_shape, dtype=self.t2[0].dtype)
-        context = MomentumContractions(self, eris, kshift)
+        context = kadc_ee_batch.EEContractions(self, eris, kshift)
         # Keep the scalar planner for out-of-core and large orbital blocks.
         workspace = (self.max_memory - lib.current_memory()[0]) * 1e6
         if 1600 * max(self.nocc, self.nvir)**4 < workspace:
-            kadc_batch.singles_matrix(
+            kadc_ee_batch.singles_matrix(
                 context, kadc_ee_terms.SINGLES_3['ss'], M_ph)
             return M_ph
         ia, _, _ = self._momentum_maps(kshift)
@@ -738,7 +802,7 @@ class KRADCEE(KRADCBase):
         if M_ab is None:
             M_ab = self.get_imds(eris, kshift)
 
-        context = MomentumContractions(self, eris, kshift)
+        context = kadc_ee_batch.EEContractions(self, eris, kshift)
 
         maps = self._momentum_maps(kshift)
         if _fits_couplings(self):
@@ -839,7 +903,7 @@ class KRADCEE(KRADCBase):
                 self._transition_cache[kshift].shape[0], -1)
         U = self.renormalize_eigenvectors(kshift, U, U.shape[1])
         # Select the transition-density contractions for this ADC order.
-        context = MomentumContractions(self, kshift=kshift)
+        context = kadc_ee_batch.EEContractions(self, kshift=kshift)
         tables = [kadc_ee_terms.TRANSITION_2]
         if self.method in ('adc(2)-x', 'adc(3)'):
             tables.append(kadc_ee_terms.TRANSITION_2X)
@@ -860,7 +924,7 @@ class KRADCEE(KRADCBase):
                     is_virtual = target.startswith('TY[nocc:')
                     rows = virtual if is_virtual else occupied
                     cols = virtual if target.endswith('nocc:]') else occupied
-                    kadc_batch.accumulate(
+                    kadc_ee_batch.accumulate(
                         context, terms, densities[root, :, rows, cols])
         self._transition_cache[kshift] = densities
         return densities.reshape(U.shape[1], -1)
@@ -994,7 +1058,7 @@ class KRADCEE(KRADCBase):
                 doubles_shape. Contributions are added in place.
             r1, r2 (ndarray): Response blocks in those same shapes. Stored in
                 context.data so each contraction uses the current trial vector.
-            context (MomentumContractions): Reference/integral context at the
+            context (EEContractions): Reference/integral context at the
                 selected sector, with reusable ground-only contraction caches.
             table (dict): Lists of term triples under the s1/s2 output keys.
                 See kadc_ee_terms for coefficient and orbital-label
@@ -1006,8 +1070,9 @@ class KRADCEE(KRADCBase):
             sums only the momentum assignments allowed by the conserved sector.
         """
         context.data.update(r1=r1, r2=r2)
-        kadc_batch.accumulate(context, table.get('s1', ()), s1)
-        kadc_batch.accumulate(context, table.get('s2', ()), s2, doubles=True)
+        kadc_ee_batch.accumulate(context, table.get('s1', ()), s1)
+        kadc_ee_batch.accumulate(
+            context, table.get('s2', ()), s2, doubles=True)
 
     @property
     def singles_shape(self):
@@ -1139,8 +1204,8 @@ def _batched_couplings(context, maps):
         pair = (kj * n + ki) * n + kd
         holes = (kj * n + ki) * n + kc
         particles = (ki * n + kj) * n + kd
-        v = kadc_batch.gather(context, 'ovvv', (ki, kc, ia[kj]))
-        o = kadc_batch.gather(context, 'ovoo', (ki, kc, kj))
+        v = context.gather('ovvv', (ki, kc, ia[kj]))
+        o = context.gather('ovoo', (ki, kc, kj))
         return kj, ai[kd], pair, holes, particles, v, o, v.conj(), o.conj()
 
     def add(s1, s2, r1, r2):
