@@ -55,7 +55,7 @@ class SectorTests(unittest.TestCase):
         x = rng.normal(size=size) + 1j * rng.normal(size=size)
         before = x.copy()
         with model.ao2mo() as eris:
-            model.ground_state_energy(eris)
+            model.kernel_gs(eris)
             with patch.object(model, '_doubles_diagonal',
                               wraps=model._doubles_diagonal) as diagonal:
                 action, diag = model.gen_matvec(1, eris=eris)
@@ -75,13 +75,13 @@ class SectorTests(unittest.TestCase):
         for backend in ('density_fit', 'incore', 'outcore'):
             with self.subTest(backend=backend), model.ao2mo(backend) as eris:
                 model.max_memory = 4000
-                model.ground_state_energy(eris)
+                model.kernel_gs(eris)
                 singles = model.t1[0].copy()
                 first = model.t2[0][:]
                 doubles = model.t2[1][:]
                 ladder = model.imds.t2_1_vvvv[:]
                 model.max_memory = 0
-                model.ground_state_energy(eris)
+                model.kernel_gs(eris)
                 fast = singles, first, doubles, ladder
                 slow = (model.t1[0], *model.t2, model.imds.t2_1_vvvv)
                 for actual, expected in zip(fast, slow):
@@ -189,7 +189,7 @@ class SectorTests(unittest.TestCase):
         size = model.vector_size()
         x = rng.normal(size=size) + 1j * rng.normal(size=size)
         with model.ao2mo() as eris:
-            model.ground_state_energy(eris)
+            model.kernel_gs(eris)
             matrix = model.get_imds(eris, kshift=1)
             fast = model.matvec(1, matrix, eris)(x)
             density = model.get_trans_moments(1, x[:, None])

@@ -43,49 +43,158 @@ from pyscf.pbc.adc.kadc_momentum import get_contract
 SUPPORTED_METHODS = frozenset({'adc(2)', 'adc(2)-x', 'adc(3)'})
 
 
-def validate_sectors(nkpts, kptlist, guess):
-    """Materialize the sector order once and preserve repeated transfers.
+def kernel(adc, nroots=None, guess=None, eris=None, kptlist=None):
+    r"""Prepare the ground state and solve :math:`M(k) U_n=E_n U_n`.
 
     Args:
-        nkpts (int): Size of the full mesh.
-        kptlist (iterable or None): Requested indices in output order.
-        guess (array_like or None): One set of vectors per list entry.
+        adc: Driver providing the ground state and the ADC matrix action.
+        nroots (int, optional): Roots per selected momentum sector, capped
+            at vector_size(). None uses adc.nroots. A nonpositive value
+            requests only the ground-state calculation.
+        guess (array_like, optional): Trial vectors with shape
+            (len(kptlist), nroots, vector_size()), in kptlist order.
+        eris (optional): Pretransformed integrals for this reference.
+        kptlist: Momentum-sector indices, defaulting to every k point.
 
     Returns:
-        tuple: List of mesh indices and an array of guesses or None.
-        A repeated index may have a distinct guess at each position.
+        tuple: E, U, P, X for an excited-state run; these are also stored
+            on the driver. E/P have shape (nsectors, nroots), and U has
+            shape (nsectors, nroots, vector_size()). For restricted ADC,
+            X has shape (nsectors, nmo, nroots) for IP/EA, or
+            (nsectors, nroots, nkpts, nmo, nmo) for EE. E is in Hartree.
+            P contains spectral factors (IP/EA) or oscillator strengths
+            (EE). With properties disabled, P and X are zero arrays.
+            A reference-only run returns scalar e_corr in Hartree and
+            clears all excitation results.
+
+    Raises:
+        TypeError: nroots is not an integer.
+        ValueError: A momentum index or trial vector is invalid.
+        NotImplementedError: Positive roots require an excitation solver
+            and array-like trial vectors.
+
+    Notes:
+        Charged sectors share a singles intermediate across all k points.
+        EE builds one per momentum transfer and stores metric-normalized
+        eigenvectors. Read E, U, P and X from the solver after kernel().
+
+        With nworkers=None the standard IP, EA and EE drivers use the
+        PySCF thread count and CPU affinity as upper limits. Small jobs,
+        custom actions and jobs with limited memory or scratch run
+        serially. Each worker uses one native thread. Use nworkers=1
+        to disable sector multiprocessing.
+
+        Drivers without a worker backend run serially. Explicit worker
+        counts above one and checkpoints require such a backend.
+        Set checkpoint_dir to reuse converged sectors on a later run.
+        Each file contains roots and properties in NumPy format. Keep
+        enough free space for the eigenvectors. The reference is still
+        calculated and compared byte for byte before a restart.
+
+    Examples:
+        Create the two-k-point helium reference below; lattice vectors
+        are in Angstrom and energies are in Hartree:
+
+        >>> import numpy as np
+        >>> from pyscf.pbc import gto, scf
+        >>> from pyscf.pbc.adc import KRADCEE
+        >>> cell = gto.M(
+        ...     atom='He 0 0 0',
+        ...     a=np.eye(3) * 3,
+        ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
+        ...     verbose=0)
+        >>> kmf = scf.KRHF(
+        ...     cell, cell.make_kpts([1, 1, 2]),
+        ...     exxdiv=None).density_fit().run()
+        >>> mykradcee = KRADCEE(kmf)
+        >>> round(mykradcee.kernel(nroots=0), 8)
+        -0.00416766
+        >>> excitation_results = mykradcee.kernel(nroots=2, kptlist=[0])
+        >>> mykradcee.E.round(6).tolist()
+        [[1.756312, 2.102047]]
     """
-    kptlist = list(range(nkpts) if kptlist is None else kptlist)
-    if not kptlist or not all(isinstance(k, (int, np.integer)) and
-                              0 <= k < nkpts for k in kptlist):
-        raise ValueError('kptlist must contain valid k-point indices.')
-    if guess is not None:
-        if isinstance(guess, str) or not hasattr(guess, '__len__'):
-            raise NotImplementedError('Supply trial vectors as an array.')
-        guess = np.asarray(guess)
-        if len(guess) != len(kptlist):
-            raise ValueError('Expected one set of guesses per sector.')
-    return kptlist, guess
+    if nroots is None:
+        nroots = adc.nroots
+    if not isinstance(nroots, (int, np.integer)):
+        raise TypeError('nroots must be an integer.')
+    if nroots > 0 and adc._strength_label is None:
+        raise NotImplementedError(
+            f'Choose {adc._adc_types} for excitation calculations.')
+
+    # Prepare orbitals, amplitudes and correlation energy once.
+    adc._reset_momentum_cache()
+    start = logger.process_clock(), logger.perf_counter()
+    adc.dump_flags()
+    eris = adc._prepare_ground_state(eris)
+    logger.timer_debug1(adc, 'ADC reference', *start)
+    if nroots < 1:
+        adc._set_results()
+        return adc.e_corr
+
+    # Solve the requested momenta, preserving the order of kptlist.
+    started = logger.process_clock(), logger.perf_counter()
+    log = logger.Logger(adc.stdout, adc.verbose)
+    nroots = min(nroots, adc.vector_size())
+    kptlist, guess = validate_kpoints(adc.nkpts, kptlist, guess)
+    results = solve_kpoints(adc, eris, kptlist, nroots, guess)
+
+    # Publish only after all requested momenta have been solved.
+    adc._set_results(kptlist, results)
+    n_unconverged = adc.converged.size - np.count_nonzero(adc.converged)
+    if n_unconverged:
+        log.warn('Davidson failed to converge for %d root(s).',
+                 n_unconverged)
+    if adc.verbose >= logger.INFO:
+        kadc_logging.log_roots(adc)
+    log.timer('ADC', *started)
+    return adc.E, adc.U, adc.P, adc.X
 
 
-def allocate_results(adc, nsectors, nroots):
-    """Allocate ordered results with zeroed optional properties.
+def solve_kpoints(adc, eris, kptlist, nroots, guess):
+    """Share reference intermediates across serial or concurrent jobs.
+
+    Args:
+        adc: Driver with amplitudes already evaluated.
+        eris: Integral owner for the active orbital space.
+        kptlist (list): Validated mesh indices, including repeats.
+        nroots (int): Roots per sector.
+        guess (ndarray or None): Initial vectors in request order.
 
     Returns:
-        tuple: Energies, vectors, strengths, transition quantities and flags.
-        The first two axes of the energies are sector position and root.
-        Charged transitions use (sector, orbital, root), whereas EE densities
-        use (sector, root, k, orbital, orbital).
+        tuple: Arrays from allocate_results() in request order. Restored
+        sectors bypass both Hamiltonian preparation and diagonalization.
+        Only pending sectors enter the worker-count estimate.
     """
-    shape = nsectors, nroots
-    dtype = adc._result_dtype()
-    energies = np.empty(shape)
-    roots = np.empty((*shape, adc.vector_size()), dtype=dtype)
-    converged = np.empty(shape, dtype=bool)
-    strengths = np.zeros(shape)
-    transitions = np.zeros((nsectors, *adc._transition_shape(nroots)),
-                           dtype=dtype)
-    return energies, roots, strengths, transitions, converged
+    backend = adc._parallel_backend
+    if backend is None and (adc.checkpoint_dir is not None or
+                            adc.nworkers not in (None, 1)):
+        raise NotImplementedError(
+            'This reference needs a sector backend for checkpoints or '
+            'multiple workers.')
+    results = allocate_results(adc, len(kptlist), nroots)
+    arrays = None
+    if backend is not None:
+        arrays = backend.reference_arrays(adc, eris, guess)
+    jobs = _pending_kpoints(adc, arrays, kptlist, nroots, results)
+    if not jobs:
+        return results
+    shared = adc.get_shared_imds(eris)
+    workers = 1
+    if backend is not None:
+        arrays = backend.worker_arrays(adc, arrays, shared)
+        workers = backend.worker_count(adc, jobs, nroots, guess, arrays)
+    logger.info(adc, 'ADC sector workers = %d', workers)
+    if workers > 1:
+        backend.solve(adc, arrays, jobs, nroots, workers, results)
+    else:
+        for i, shift, path in jobs:
+            initial = None if guess is None else guess[i]
+            row = solve_kpoint(adc, eris, shared, shift, nroots, initial)
+            save_result(path, row)
+            for dest, value in zip(results, row):
+                dest[i] = value
+            del row
+    return results
 
 
 def solve_kpoint(adc, eris, shared, shift, nroots, guess):
@@ -120,7 +229,8 @@ def solve_kpoint(adc, eris, shared, shift, nroots, guess):
     energies, roots, strengths, transitions, converged = row
     energies[:], roots[:], converged[:] = values.real, vectors, conv
     del vectors
-    columns = adc._prepare_root_vectors(shift, roots)
+    # EE normalizes saved roots even when properties are disabled.
+    columns = adc._root_columns(shift, roots)
     if adc.compute_properties:
         strengths[:], transitions[:] = adc.get_properties(
             shift, columns, nroots, energies=energies)
@@ -128,6 +238,118 @@ def solve_kpoint(adc, eris, shared, shift, nroots, guess):
     return row
 
 
+def get_init_guess(adc, nroots=None, diag=None, ascending=True,
+                   *, guess=None, kshift=0):
+    r"""Build Davidson unit guesses or validate supplied root vectors.
+
+    Args:
+        adc: Driver defining the vector space and diagonal.
+        nroots (int): Number of guesses, from 1 to vector_size().
+        diag (ndarray, optional): Preconditioner of length vector_size().
+            With None, obtain it from get_diag(kshift).
+        ascending (bool): Choose the lowest diagonal entries first;
+            False chooses the highest. Ignored for supplied vectors.
+        guess (array_like, optional): Trial vectors with shape
+            (nroots, vector_size()). None selects unit vectors.
+            A copy is made and frozen/padded components are zeroed.
+        kshift (int, optional): Momentum sector, defaulting to zero.
+
+    Returns:
+        list[ndarray]: nroots vectors of length vector_size(). Invalid
+        input shapes and zero-norm guesses raise ValueError.
+
+    Examples:
+        >>> import numpy as np
+        >>> from pyscf.pbc import gto, scf
+        >>> from pyscf.pbc.adc import KRADCIP
+        >>> cell = gto.M(
+        ...     atom='He 0 0 0',
+        ...     a=np.eye(3) * 3,
+        ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
+        ...     verbose=0)
+        >>> kmf = scf.KRHF(
+        ...     cell, cell.make_kpts([1, 1, 2]),
+        ...     exxdiv=None).density_fit().run()
+        >>> mykradcip = KRADCIP(kmf)
+        >>> guesses = mykradcip.get_init_guess(2, diag=np.arange(5.0))
+        >>> [int(np.argmax(vector)) for vector in guesses]
+        [0, 1]
+    """
+    if nroots is None:
+        nroots = adc.nroots
+    dim = adc.vector_size()
+    if not 1 <= nroots <= dim:
+        raise ValueError('nroots must be between 1 and vector_size().')
+    # Project supplied trial vectors onto the active orbital space.
+    if guess is not None:
+        guesses = np.asarray(guess).T.copy()
+        if guesses.shape != (dim, nroots):
+            raise ValueError(
+                f'Expected trial vectors of shape ({nroots}, {dim}).')
+        for root in range(nroots):
+            adc._project_guess(guesses[:, root], kshift)
+    else:
+        # Seed Davidson with unit vectors at the selected diagonal entries.
+        if diag is None:
+            diag = adc.get_diag(kshift)
+        order = np.argsort(diag)
+        if not ascending:
+            order = order[::-1]
+        guesses = np.zeros((dim, nroots), dtype=diag.dtype)
+        guesses[order[:nroots], np.arange(nroots)] = 1
+    for root in range(nroots):
+        if np.linalg.norm(guesses[:, root]) < LOOSE_ZERO_TOL:
+            raise ValueError(f'Guess vector {root} has zero norm; '
+                             'check frozen orbitals and the input.')
+    return [guesses[:, root] for root in range(nroots)]
+
+
+def validate_kpoints(nkpts, kptlist, guess):
+    """Materialize the sector order once and preserve repeated transfers.
+
+    Args:
+        nkpts (int): Size of the full mesh.
+        kptlist (iterable or None): Requested indices in output order.
+        guess (array_like or None): One set of vectors per list entry.
+
+    Returns:
+        tuple: List of mesh indices and an array of guesses or None.
+        A repeated index may have a distinct guess at each position.
+    """
+    kptlist = list(range(nkpts) if kptlist is None else kptlist)
+    if not kptlist or not all(isinstance(k, (int, np.integer)) and
+                              0 <= k < nkpts for k in kptlist):
+        raise ValueError('kptlist must contain valid k-point indices.')
+    if guess is not None:
+        if isinstance(guess, str) or not hasattr(guess, '__len__'):
+            raise NotImplementedError('Supply trial vectors as an array.')
+        guess = np.asarray(guess)
+        if len(guess) != len(kptlist):
+            raise ValueError('Expected one set of guesses per sector.')
+    return kptlist, guess
+
+
+def allocate_results(adc, nsectors, nroots):
+    """Allocate ordered results with zeroed optional properties.
+
+    Returns:
+        tuple: Energies, vectors, strengths, transition quantities and flags.
+        The first two axes of the energies are sector position and root.
+        Charged transitions use (sector, orbital, root), whereas EE densities
+        use (sector, root, k, orbital, orbital).
+    """
+    shape = nsectors, nroots
+    dtype = adc._result_dtype
+    energies = np.empty(shape)
+    roots = np.empty((*shape, adc.vector_size()), dtype=dtype)
+    converged = np.empty(shape, dtype=bool)
+    strengths = np.zeros(shape)
+    transitions = np.zeros((nsectors, *adc._transition_shape(nroots)),
+                           dtype=dtype)
+    return energies, roots, strengths, transitions, converged
+
+
+# Checkpoint storage and restart
 def _checkpoint_folder(adc, arrays, nroots):
     """Fingerprint the active reference, settings and integral contents.
 
@@ -136,7 +358,7 @@ def _checkpoint_folder(adc, arrays, nroots):
         guesses and numerical options. Hashing by leading slice bounds the
         extra memory required for disk-backed data.
     """
-    settings = adc._parallel_backend().settings
+    settings = adc._parallel_backend.settings
     cell = adc.cell
     # Version 2 stores phase-covariant charged poles and their root basis.
     metadata = [2, type(adc).__name__, settings(adc), nroots, adc.frozen,
@@ -189,7 +411,7 @@ def read_result(path, results, i):
             dest[i] = array
 
 
-def _pending(adc, arrays, shifts, nroots, results):
+def _pending_kpoints(adc, arrays, shifts, nroots, results):
     """Restore compatible rows and list the sectors still requiring work.
 
     Returns:
@@ -213,60 +435,13 @@ def _pending(adc, arrays, shifts, nroots, results):
     return jobs
 
 
-def solve_kpoints(adc, eris, kptlist, nroots, guess):
-    """Share reference intermediates across serial or concurrent jobs.
-
-    Args:
-        adc: Driver with amplitudes already evaluated.
-        eris: Integral owner for the active orbital space.
-        kptlist (list): Validated mesh indices, including repeats.
-        nroots (int): Roots per sector.
-        guess (ndarray or None): Initial vectors in request order.
-
-    Returns:
-        tuple: Arrays from allocate_results() in request order. Restored
-        sectors bypass both Hamiltonian preparation and diagonalization.
-        Only pending sectors enter the worker-count estimate.
-    """
-    backend = adc._parallel_backend()
-    if backend is None and (adc.checkpoint_dir is not None or
-                            adc.nworkers not in (None, 1)):
-        raise NotImplementedError(
-            'This reference needs a sector backend for checkpoints or '
-            'multiple workers.')
-    results = allocate_results(adc, len(kptlist), nroots)
-    arrays = None
-    if backend is not None:
-        arrays = backend.reference_arrays(adc, eris, guess)
-    jobs = _pending(adc, arrays, kptlist, nroots, results)
-    if not jobs:
-        return results
-    shared = adc._shared_imds(eris)
-    workers = 1
-    if backend is not None:
-        arrays = backend.worker_arrays(adc, arrays, shared)
-        workers = backend.worker_count(adc, jobs, nroots, guess, arrays)
-    logger.info(adc, 'ADC sector workers = %d', workers)
-    if workers > 1:
-        backend.solve(adc, arrays, jobs, nroots, workers, results)
-    else:
-        for i, shift, path in jobs:
-            initial = None if guess is None else guess[i]
-            row = solve_kpoint(adc, eris, shared, shift, nroots, initial)
-            save_result(path, row)
-            for dest, value in zip(results, row):
-                dest[i] = value
-            del row
-    return results
-
-
 class KADCBase(lib.StreamObject, ABC):
     """Common calculation lifecycle for periodic ADC reference families.
 
-    Implement _compute_reference() and call _init_solver() when creating
+    Implement _prepare_ground_state() and call _init_solver_settings() for
     a fresh reference. A reference-only driver can run kernel(0).
     Excitation drivers also define _strength_label, vector_size(),
-    gen_matvec(), _result_dtype() and _transition_shape(). Properties
+    gen_matvec(), _result_dtype and _transition_shape(). Properties
     require get_properties() and the appropriate normalization convention.
 
     The shared solver only needs flat vectors, a diagonal and a callable
@@ -288,8 +463,12 @@ class KADCBase(lib.StreamObject, ABC):
     compute_properties = True
     _strength_label = None
     _adc_types = 'an excitation driver'
+    _parallel_backend = None
 
-    def _init_solver(self, config_prefix):
+    kernel = kernel
+    get_init_guess = get_init_guess
+
+    def _init_solver_settings(self, config_prefix):
         """Initialize fresh solver controls using a family-specific prefix.
 
         Args:
@@ -304,7 +483,7 @@ class KADCBase(lib.StreamObject, ABC):
             __config__, config_prefix + 'tol_res', 1e-4)
 
     @abstractmethod
-    def _compute_reference(self, eris=None):
+    def _prepare_ground_state(self, eris=None):
         """Store amplitudes and e_corr and return the active integral owner."""
 
     def dump_flags(self, verbose=None):
@@ -312,136 +491,10 @@ class KADCBase(lib.StreamObject, ABC):
         logger.new_logger(self, verbose).info('ADC method = %s', self.method)
         return self
 
-    def _reset_momentum_cache(self):
-        """Discard any family-specific cached maps or transition data."""
-
-    def _parallel_backend(self):
-        """Return a worker and checkpoint adapter, or None for serial use.
-
-        A new spin layout can use serial Davidson immediately. It must
-        provide its own reference serialization before enabling workers.
-        """
-        return None
-
-    def _shared_imds(self, eris):
-        """Return reusable intermediates, if any, for the requested sectors."""
-        return None
-
-    def _project_guess(self, vector, kshift):
-        """Project a private trial vector onto active configurations in place.
-
-        A compact basis has no padding. Drivers with padded or excluded
-        configurations must override this operation for their own layout.
-        """
-
-    def _prepare_root_vectors(self, kshift, roots):
-        """Return independent property columns for an orthonormal basis.
-
-        Drivers with a nontrivial metric supply their own normalization.
-        """
-        return roots.T.copy() if self.compute_properties else None
-
-    def kernel(self, nroots=None, guess=None, eris=None, kptlist=None):
-        r"""Compute the reference and solve :math:`M(k) U_n=E_n U_n`.
-
-        Args:
-            nroots (int, optional): Roots per selected momentum sector, capped
-                at vector_size(). None uses self.nroots. A nonpositive value
-                requests only the ground-state calculation.
-            guess (array_like, optional): Trial vectors with shape
-                (len(kptlist), nroots, vector_size()), in kptlist order.
-            eris (optional): Pretransformed integrals for this reference.
-            kptlist: Momentum-sector indices, defaulting to every k point.
-
-        Returns:
-            tuple: E, U, P, X for an excited-state run; these are also stored
-                on the driver. E/P have shape (nsectors, nroots), and U has
-                shape (nsectors, nroots, vector_size()). For restricted ADC,
-                X has shape (nsectors, nmo, nroots) for IP/EA, or
-                (nsectors, nroots, nkpts, nmo, nmo) for EE. E is in Hartree.
-                P contains spectral factors (IP/EA) or oscillator strengths
-                (EE). With properties disabled, P and X are zero arrays.
-                A reference-only run returns scalar e_corr in Hartree and
-                clears all excitation results.
-
-        Raises:
-            TypeError: nroots is not an integer.
-            ValueError: A momentum index or trial vector is invalid.
-            NotImplementedError: Positive roots require an excitation solver
-                and array-like trial vectors.
-
-        Notes:
-            Charged sectors share a singles intermediate across all k points.
-            EE builds one per momentum transfer and stores metric-normalized
-            eigenvectors. Read E, U, P and X from the solver after kernel().
-
-            With nworkers=None the standard IP, EA and EE drivers use the
-            PySCF thread count and CPU affinity as upper limits. Small jobs,
-            custom actions and jobs with limited memory or scratch run
-            serially. Each worker uses one native thread. Use nworkers=1
-            to disable sector multiprocessing.
-
-            Drivers without a worker backend run serially. Explicit worker
-            counts above one and checkpoints require such a backend.
-            Set checkpoint_dir to reuse converged sectors on a later run.
-            Each file contains roots and properties in NumPy format. Keep
-            enough free space for the eigenvectors. The reference is still
-            calculated and compared byte for byte before a restart.
-
-        Examples:
-            Create the two-k-point helium reference below; lattice vectors
-            are in Angstrom and energies are in Hartree:
-
-            >>> import numpy as np
-            >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import KRADCEE
-            >>> cell = gto.M(
-            ...     atom='He 0 0 0',
-            ...     a=np.eye(3) * 3,
-            ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
-            ...     verbose=0)
-            >>> kmf = scf.KRHF(
-            ...     cell, cell.make_kpts([1, 1, 2]),
-            ...     exxdiv=None).density_fit().run()
-            >>> mykradcee = KRADCEE(kmf)
-            >>> round(mykradcee.kernel(nroots=0), 8)
-            -0.00416766
-            >>> excitation_results = mykradcee.kernel(nroots=2, kptlist=[0])
-            >>> mykradcee.E.round(6).tolist()
-            [[1.756312, 2.102047]]
-        """
-        if nroots is None:
-            nroots = self.nroots
-        if not isinstance(nroots, (int, np.integer)):
-            raise TypeError('nroots must be an integer.')
-        if nroots > 0 and self._strength_label is None:
-            raise NotImplementedError(
-                f'Choose {self._adc_types} for excitation calculations.')
-        # Rebuild reference data shared by all requested momentum sectors.
-        self._reset_momentum_cache()
-        start = logger.process_clock(), logger.perf_counter()
-        self.dump_flags()
-        eris = self._compute_reference(eris)
-        logger.timer_debug1(self, 'ADC reference', *start)
-        if nroots < 1:
-            self._set_results()
-            return self.e_corr
-
-        started = logger.process_clock(), logger.perf_counter()
-        log = logger.Logger(self.stdout, self.verbose)
-        nroots = min(nroots, self.vector_size())
-        kptlist, guess = validate_sectors(self.nkpts, kptlist, guess)
-        results = solve_kpoints(self, eris, kptlist, nroots, guess)
-        # Publish only after all requested momenta have been solved.
-        self._set_results(kptlist, results)
-        n_unconverged = self.converged.size - np.count_nonzero(self.converged)
-        if n_unconverged:
-            log.warn('Davidson failed to converge for %d root(s).',
-                     n_unconverged)
-        if self.verbose >= logger.INFO:
-            kadc_logging.log_roots(self)
-        log.timer('ADC', *started)
-        return self.E, self.U, self.P, self.X
+    @property
+    def nkpts(self):
+        """Number of k points in the reference mesh."""
+        return len(self.kpts)
 
     def irreducible_sectors(self, space_group=False, time_reversal=True):
         """Return representatives, full-to-reduced indices and IBZ weights.
@@ -465,74 +518,26 @@ class KADCBase(lib.StreamObject, ABC):
         else:
             self.E, self.U, self.P, self.X, self.converged = results
 
-    @property
-    def nkpts(self):
-        """Number of k points in the reference mesh."""
-        return len(self.kpts)
+    def _reset_momentum_cache(self):
+        """Discard any family-specific cached maps or transition data."""
 
-    def get_init_guess(self, nroots=None, diag=None, ascending=True,
-                        *, guess=None, kshift=0):
-        r"""Build Davidson unit guesses or validate supplied root vectors.
+    def get_shared_imds(self, eris):
+        """Return reusable intermediates, if any, for the requested sectors."""
+        return None
 
-        Args:
-            nroots (int): Number of guesses, from 1 to vector_size().
-            diag (ndarray, optional): Preconditioner of length vector_size().
-                With None, obtain it from get_diag(kshift).
-            ascending (bool): Choose the lowest diagonal entries first;
-                False chooses the highest. Ignored for supplied vectors.
-            guess (array_like, optional): Trial vectors with shape
-                (nroots, vector_size()). None selects unit vectors.
-                A copy is made and frozen/padded components are zeroed.
-            kshift (int, optional): Momentum sector, defaulting to zero.
+    def _project_guess(self, vector, kshift):
+        """Project a private trial vector onto active configurations in place.
 
-        Returns:
-            list[ndarray]: nroots vectors of length vector_size(). Invalid
-            input shapes and zero-norm guesses raise ValueError.
-
-        Examples:
-            >>> import numpy as np
-            >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import KRADCIP
-            >>> cell = gto.M(
-            ...     atom='He 0 0 0',
-            ...     a=np.eye(3) * 3,
-            ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
-            ...     verbose=0)
-            >>> kmf = scf.KRHF(
-            ...     cell, cell.make_kpts([1, 1, 2]),
-            ...     exxdiv=None).density_fit().run()
-            >>> mykradcip = KRADCIP(kmf)
-            >>> guesses = mykradcip.get_init_guess(2, diag=np.arange(5.0))
-            >>> [int(np.argmax(vector)) for vector in guesses]
-            [0, 1]
+        A compact basis has no padding. Drivers with padded or excluded
+        configurations must override this operation for their own layout.
         """
-        if nroots is None:
-            nroots = self.nroots
-        dim = self.vector_size()
-        if not 1 <= nroots <= dim:
-            raise ValueError('nroots must be between 1 and vector_size().')
-        # Project supplied trial vectors onto the active orbital space.
-        if guess is not None:
-            guesses = np.asarray(guess).T.copy()
-            if guesses.shape != (dim, nroots):
-                raise ValueError(
-                    f'Expected trial vectors of shape ({nroots}, {dim}).')
-            for root in range(nroots):
-                self._project_guess(guesses[:, root], kshift)
-        else:
-            # Seed Davidson with unit vectors at the selected diagonal entries.
-            if diag is None:
-                diag = self.get_diag(kshift)
-            order = np.argsort(diag)
-            if not ascending:
-                order = order[::-1]
-            guesses = np.zeros((dim, nroots), dtype=diag.dtype)
-            guesses[order[:nroots], np.arange(nroots)] = 1
-        for root in range(nroots):
-            if np.linalg.norm(guesses[:, root]) < LOOSE_ZERO_TOL:
-                raise ValueError(f'Guess vector {root} has zero norm; '
-                                 'check frozen orbitals and the input.')
-        return [guesses[:, root] for root in range(nroots)]
+
+    def _root_columns(self, kshift, roots):
+        """Return independent property columns for an orthonormal basis.
+
+        Drivers with a nontrivial metric supply their own normalization.
+        """
+        return roots.T.copy() if self.compute_properties else None
 
     def __setattr__(self, name, value):
         r"""Validate solver settings and normalize the method name.

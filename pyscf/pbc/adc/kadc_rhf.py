@@ -30,7 +30,7 @@ padding to accommodate unequal orbital counts across the k mesh.
 
 Each numerical example includes imports and builds its own two-k-point
 helium reference ``kmf``. Ground amplitudes are
-stored on the driver rather than returned by ground_state_energy().
+stored on the driver rather than returned by kernel_gs().
 """
 from types import SimpleNamespace
 import copy
@@ -219,10 +219,10 @@ class KRADCBase(KADCBase):
             settings.
         ao2mo: Return active-space MO integrals using
             :class:`kadc_ao2mo.AO2MO`.
-        amplitudes: Populate self.t1, self.t2 and the ladder intermediate.
+        compute_amplitudes: Store t1, t2 and the ladder intermediate.
         correlation_energy: Contract doubles with integrals and store the
             correlation energy.
-        ground_state_energy: Compute and store reference amplitudes and
+        kernel_gs: Compute and store reference amplitudes and
             correlation energy.
         density_fit: Attach a density-fitting object for subsequent
             transformations.
@@ -245,8 +245,8 @@ class KRADCBase(KADCBase):
         ...     cell, cell.make_kpts([1, 1, 2]),
         ...     exxdiv=None).density_fit().run()
         >>> mykradcbase = KRADCBase(kmf)
-        >>> ground_state_energy = mykradcbase.ground_state_energy()
-        >>> round(ground_state_energy, 8)
+        >>> e_corr = mykradcbase.kernel_gs()
+        >>> round(e_corr, 8)
         -0.00416766
         >>> amp_singles, amp_doubles = mykradcbase.t1, mykradcbase.t2
         >>> amp_doubles[0].shape
@@ -333,36 +333,6 @@ class KRADCBase(KADCBase):
         self._padded_orbitals = None
         self._set_results()
 
-    def _init_from_adc(self, mf, frozen, mo_coeff, mo_occ, mo_energy, kpts):
-        """Share a reference unless the new driver overrides its orbitals."""
-        if kpts is not None:
-            raise ValueError(
-                'Supply kpts only with a Cell; an ADC object inherits '
-                'the k-point mesh of its reference.')
-        # Share the reference arrays and copy per-solver bookkeeping below.
-        missing = object()
-        for key in self._reference_keys:
-            value = getattr(mf, key, missing)
-            if value is not missing and value is not getattr(
-                    type(self), key, missing):
-                setattr(self, key, value)
-        for key in ('_scf', '_nocc', '_nmo', '_nvir', '_chunk_size',
-                    '_chunk_size_manual', 'stdout', 'verbose', 'max_memory'):
-            setattr(self, key, getattr(mf, key))
-        self.imds = copy.copy(mf.imds)
-        self.frozen = copy.deepcopy(mf.frozen)
-        self._amp_storage = getattr(mf, '_amp_storage', None)
-
-        overrides = {'frozen': frozen, 'mo_coeff': mo_coeff,
-                     'mo_occ': mo_occ, 'mo_energy': mo_energy}
-        if any(value is not None for value in overrides.values()):
-            for key, value in overrides.items():
-                if value is not None:
-                    setattr(self, key, value)
-            self.t1 = self.t2 = self.e_corr = None
-            self.imds = SimpleNamespace()
-            self._nocc = self._nmo = self._nvir = None
-
     def _init_from_scf(self, mf, frozen, mo_coeff, mo_occ, mo_energy, kpts):
         """Bind a cell or KRHF reference without running SCF.
 
@@ -411,7 +381,7 @@ class KRADCBase(KADCBase):
             self.mo_energy = [np.asarray(e)[v]
                               for e, v in zip(self.mo_energy, valid)]
 
-        self._init_solver('adc_kadc_RADC_')
+        self._init_solver_settings('adc_kadc_RADC_')
         self._nocc = self._nmo = self._nvir = None
         self.t1 = self.t2 = self.e_corr = None
         self._chunk_size = None
@@ -422,64 +392,35 @@ class KRADCBase(KADCBase):
         self.eris = None
         self.integral_backend = 'auto'
 
-    @property
-    def _needs_t2_2(self):
-        """Whether reference or transition terms need second-order doubles."""
-        return (self.method == 'adc(3)' or
-                (self.method == 'adc(2)-x' and not self.approx_trans_moments))
+    def _init_from_adc(self, mf, frozen, mo_coeff, mo_occ, mo_energy, kpts):
+        """Share a reference unless the new driver overrides its orbitals."""
+        if kpts is not None:
+            raise ValueError(
+                'Supply kpts only with a Cell; an ADC object inherits '
+                'the k-point mesh of its reference.')
+        # Share the reference arrays and copy per-solver bookkeeping below.
+        missing = object()
+        for key in self._reference_keys:
+            value = getattr(mf, key, missing)
+            if value is not missing and value is not getattr(
+                    type(self), key, missing):
+                setattr(self, key, value)
+        for key in ('_scf', '_nocc', '_nmo', '_nvir', '_chunk_size',
+                    '_chunk_size_manual', 'stdout', 'verbose', 'max_memory'):
+            setattr(self, key, getattr(mf, key))
+        self.imds = copy.copy(mf.imds)
+        self.frozen = copy.deepcopy(mf.frozen)
+        self._amp_storage = getattr(mf, '_amp_storage', None)
 
-    @property
-    def _needs_vvvv(self):
-        """Include virtual ladders for doubles or explicit ERI retention."""
-        return self.if_heri_eris or self._needs_t2_2
-
-    def _compute_reference(self, eris=None):
-        r"""Validate settings, transform integrals, and populate reference
-        results.
-
-        Args:
-            eris (_ChemistsERIs, optional): Existing active-space integrals.
-                With None, transform using ao2mo() after invalidating cached
-                padding.
-
-        Returns:
-            _ChemistsERIs: Integral container used for the amplitude and energy
-            calculation. Store amplitudes in t1/t2 and the per-cell Hartree
-            energy in e_corr. If if_heri_eris is True, also retain the
-            container as eris. This helper logs orbital information and
-            finalizes the run.
-        """
-        self._ensure_reference()
-        self._invalidate_orbitals()
-        if self.mo_coeff is None or self.mo_occ is None:
-            raise ValueError('MO coefficients and occupations are required.')
-        if self.verbose >= logger.WARN:
-            self.check_sanity()
-        self._dump_orbital_info()
-        # Use the same MO integrals for amplitudes and correlation energy.
-        if eris is None:
-            eris = self.ao2mo()
-        self.amplitudes(eris)
-        self.correlation_energy(eris)
-        logger.note(self, 'MP%s correlation energy per cell (Eh) = %.8f',
-                    self.method[4], self.e_corr)
-        if self.if_heri_eris:
-            self.eris = eris
-        return eris
-
-    def _invalidate_orbitals(self):
-        r"""Discard cached padding and any automatically estimated chunk size.
-
-        Returns:
-            None: The next orbital-property access rebuilds active padding, and
-            the next automatic chunk_size access estimates memory again. A
-            manual chunk choice is retained. This helper does not recompute
-            amplitudes, invalidate an external integral container, or clear
-            solver momentum maps.
-        """
-        self._padded_orbitals = None
-        if not self._chunk_size_manual:
-            self._chunk_size = None
+        overrides = {'frozen': frozen, 'mo_coeff': mo_coeff,
+                     'mo_occ': mo_occ, 'mo_energy': mo_energy}
+        if any(value is not None for value in overrides.values()):
+            for key, value in overrides.items():
+                if value is not None:
+                    setattr(self, key, value)
+            self.t1 = self.t2 = self.e_corr = None
+            self.imds = SimpleNamespace()
+            self._nocc = self._nmo = self._nvir = None
 
     def dump_flags(self, verbose=None):
         r"""Log the concrete solver class, ADC order and Davidson settings.
@@ -503,9 +444,8 @@ class KRADCBase(KADCBase):
                  self.max_memory, lib.current_memory()[0])
         return self
 
-    ao2mo = kadc_ao2mo.ao2mo
-
-    def _ensure_reference(self):
+    # SCF orbitals and the padded active space
+    def _ensure_scf(self):
         r"""Run the underlying KRHF if necessary and fill missing orbital data.
 
         Returns:
@@ -523,6 +463,83 @@ class KRADCBase(KADCBase):
                 if getattr(self, name) is None:
                     setattr(self, name, getattr(self._scf, name))
             self.scf_energy = self._scf.e_tot
+
+    get_nocc = get_nocc
+    get_nmo = get_nmo
+
+    @property
+    def nocc(self):
+        """Padded active occupied dimension.
+
+        Use get_nocc(per_kpoint=True) for counts before padding.
+        """
+        self._ensure_scf()
+        return self.get_nocc()
+
+    @property
+    def nvir(self):
+        """Padded active virtual dimension, equal to nmo minus nocc."""
+        return self.nmo - self.nocc
+
+    @property
+    def nmo(self):
+        """Active MO dimension including occupied and virtual padding.
+
+        Use get_nmo(per_kpoint=True) for unpadded counts.
+        """
+        self._ensure_scf()
+        return self.get_nmo()
+
+    def _invalidate_orbitals(self):
+        r"""Discard cached padding and any automatically estimated chunk size.
+
+        Returns:
+            None: The next orbital-property access rebuilds active padding, and
+            the next automatic chunk_size access estimates memory again. A
+            manual chunk choice is retained. This helper does not recompute
+            amplitudes, invalidate an external integral container, or clear
+            solver momentum maps.
+        """
+        self._padded_orbitals = None
+        if not self._chunk_size_manual:
+            self._chunk_size = None
+
+    def _pad_orbitals(self):
+        r"""Construct or reuse active-space coefficients and energies with KMP2
+        padding.
+
+        Returns:
+            tuple[ndarray, ndarray, ndarray]: Cached (coefficients, occupied
+            energies, virtual energies), shaped (nkpts, nao, nmo), (nkpts,
+            nocc) and (nkpts, nvir). Energies are in Hartree. Arrays are shared
+            cached objects; changing reference orbitals requires
+            _invalidate_orbitals() before a fresh padding pass.
+        """
+        self._ensure_scf()
+        if self._padded_orbitals is None:
+            coeff, energy = _add_padding(self, self.mo_coeff, self.mo_energy)
+            energy = np.asarray(energy)
+            self._padded_orbitals = (coeff, energy[:, :self.nocc],
+                                    energy[:, self.nocc:])
+        return self._padded_orbitals
+
+    @property
+    def padded_coeff(self):
+        """Cached active MO coefficients with zero columns for padding.
+
+        Axes are (nkpts, nao, nmo). Treat the result as read-only.
+        """
+        return self._pad_orbitals()[0]
+
+    @property
+    def e_occ(self):
+        """Cached occupied energies in Hartree, shape (nkpts, nocc)."""
+        return self._pad_orbitals()[1]
+
+    @property
+    def e_vir(self):
+        """Cached virtual energies in Hartree, shape (nkpts, nvir)."""
+        return self._pad_orbitals()[2]
 
     def _dump_orbital_info(self):
         r"""Log the active, frozen and removed orbital counts for each k point.
@@ -544,32 +561,56 @@ class KRADCBase(KADCBase):
                 and isinstance(self.frozen[0], (list, tuple, np.ndarray))):
             logger.info(self, f'Frozen orbital lists: {self.frozen}')
 
-    amplitudes = kadc_amplitudes.amplitudes
-    correlation_energy = kadc_amplitudes.correlation_energy
+    # Ground-state integrals, amplitudes and energies
+    @property
+    def _needs_t2_2(self):
+        """Whether reference or transition terms need second-order doubles."""
+        return (self.method == 'adc(3)' or
+                (self.method == 'adc(2)-x' and not self.approx_trans_moments))
 
-    _close_amp_scratch = kadc_amplitudes._close_amp_scratch
+    @property
+    def _needs_vvvv(self):
+        """Include virtual ladders for doubles or explicit ERI retention."""
+        return self.if_heri_eris or self._needs_t2_2
+
+    ao2mo = kadc_ao2mo.ao2mo
+    compute_amplitudes = kadc_amplitudes.compute_amplitudes
+    correlation_energy = kadc_amplitudes.correlation_energy
     _contract_ladder = kadc_amplitudes._contract_ladder
 
-    def _pad_orbitals(self):
-        r"""Construct or reuse active-space coefficients and energies with KMP2
-        padding.
+    def _prepare_ground_state(self, eris=None):
+        r"""Prepare SCF orbitals, MO integrals and the correlated ground state.
+
+        Args:
+            eris (_ChemistsERIs, optional): Existing active-space integrals.
+                With None, transform using ao2mo() after invalidating cached
+                padding.
 
         Returns:
-            tuple[ndarray, ndarray, ndarray]: Cached (coefficients, occupied
-            energies, virtual energies), shaped (nkpts, nao, nmo), (nkpts,
-            nocc) and (nkpts, nvir). Energies are in Hartree. Arrays are shared
-            cached objects; changing reference orbitals requires
-            _invalidate_orbitals() before a fresh padding pass.
+            _ChemistsERIs: Integral container used for the amplitude and energy
+            calculation. Store amplitudes in t1/t2 and the per-cell Hartree
+            energy in e_corr. If if_heri_eris is True, also retain the
+            container as eris. Reuse it for the excited-state calculation.
         """
-        self._ensure_reference()
-        if self._padded_orbitals is None:
-            coeff, energy = _add_padding(self, self.mo_coeff, self.mo_energy)
-            energy = np.asarray(energy)
-            self._padded_orbitals = (coeff, energy[:, :self.nocc],
-                                    energy[:, self.nocc:])
-        return self._padded_orbitals
+        self._ensure_scf()
+        self._invalidate_orbitals()
+        if self.mo_coeff is None or self.mo_occ is None:
+            raise ValueError('MO coefficients and occupations are required.')
+        if self.verbose >= logger.WARN:
+            self.check_sanity()
+        self._dump_orbital_info()
+        # Use the same MO integrals for amplitudes and correlation energy.
+        if eris is None:
+            eris = self.ao2mo()
+        self.compute_amplitudes(eris)
+        self.correlation_energy(eris)
+        logger.note(self, 'MP%s correlation energy per cell (Eh) = %.8f',
+                    self.method[4], self.e_corr)
+        if self.if_heri_eris:
+            self.eris = eris
+        return eris
 
-    def ground_state_energy(self, eris=None):
+    def kernel_gs(self, eris=None):
         r"""Compute and store reference amplitudes and correlation energy.
 
         Args:
@@ -596,21 +637,20 @@ class KRADCBase(KADCBase):
             ...     cell, cell.make_kpts([1, 1, 2]),
             ...     exxdiv=None).density_fit().run()
             >>> mykradcbase = KRADCBase(kmf)
-            >>> round(mykradcbase.ground_state_energy(), 8)
+            >>> round(mykradcbase.kernel_gs(), 8)
             -0.00416766
             >>> mykradcbase.t2[0].shape
             (2, 2, 2, 1, 1, 1, 1)
         """
         started = logger.process_clock(), logger.perf_counter()
         self.dump_flags()
-        self._compute_reference(eris)
+        self._prepare_ground_state(eris)
         logger.timer(self, 'ground-state ADC', *started)
         return self.e_corr
 
-    def __del__(self):
-        """Release the reference to amplitude scratch storage."""
-        self._close_amp_scratch()
+    make_ref_rdm1 = make_ref_rdm1
 
+    # Density fitting and storage
     def density_fit(self, auxbasis=None, with_df=None):
         r"""Attach a density-fitting object for subsequent transformations.
 
@@ -679,66 +719,29 @@ class KRADCBase(KADCBase):
         self._chunk_size = value
         self._chunk_size_manual = value is not None
 
+    # Solver data and worker configuration
     @property
-    def nocc(self):
-        """Padded active occupied dimension.
-
-        Use get_nocc(per_kpoint=True) for counts before padding.
-        """
-        self._ensure_reference()
-        return self.get_nocc()
-
-    @property
-    def nmo(self):
-        """Active MO dimension including occupied and virtual padding.
-
-        Use get_nmo(per_kpoint=True) for unpadded counts.
-        """
-        self._ensure_reference()
-        return self.get_nmo()
-
-    @property
-    def nvir(self):
-        """Padded active virtual dimension, equal to nmo minus nocc."""
-        return self.nmo - self.nocc
-
-    @property
-    def padded_coeff(self):
-        """Cached active MO coefficients with zero columns for padding.
-
-        Axes are (nkpts, nao, nmo). Treat the result as read-only.
-        """
-        return self._pad_orbitals()[0]
-
-    @property
-    def e_occ(self):
-        """Cached occupied energies in Hartree, shape (nkpts, nocc)."""
-        return self._pad_orbitals()[1]
-
-    @property
-    def e_vir(self):
-        """Cached virtual energies in Hartree, shape (nkpts, nvir)."""
-        return self._pad_orbitals()[2]
-
-    make_ref_rdm1 = make_ref_rdm1
-
-    get_nocc = get_nocc
-
-    get_nmo = get_nmo
-
-    def _parallel_backend(self):
-        """Use the restricted orbital and amplitude layout in subprocesses."""
-        from pyscf.pbc.adc import kadc_parallel
-        return kadc_parallel
-
     def _result_dtype(self):
         """Infer the root and transition dtype from first-order doubles."""
         return np.result_type(self.t2[0])
+
+    @property
+    def _parallel_backend(self):
+        """Load the restricted worker backend only when needed."""
+        # Workers run kadc_parallel with -m, so avoid importing it early.
+        from pyscf.pbc.adc import kadc_parallel
+        return kadc_parallel
 
     _worker_options = ()
 
     def _prepare_worker_arrays(self, arrays):
         """Optionally pack additional blocks before sharing worker arrays."""
+
+    _close_amp_scratch = kadc_amplitudes._close_amp_scratch
+
+    def __del__(self):
+        """Release the reference to amplitude scratch storage."""
+        self._close_amp_scratch()
 
 
 # Vector and Davidson operations bound by the excitation classes.
@@ -844,7 +847,7 @@ def resolve_degenerate_poles(adc, kshift, energies, vectors, amplitudes):
             poles[:] = poles @ rotation
         start = stop
 
-def _worker_extra_bytes(self, itemsize):
+def estimate_worker_memory(self, itemsize):
     """Reserve space for charged momentum batches of four-index ERIs."""
     return itemsize * self.nkpts**2 * self.nmo**4
 
@@ -890,7 +893,7 @@ def gen_matvec(self, kshift, imds=None, eris=None):
             self.get_diag(kshift, imds, eris))
 
 
-def _shared_imds(self, eris):
+def get_shared_imds(self, eris):
     """Build the singles intermediate shared by all charged k sectors.
 
     Args:
@@ -908,7 +911,7 @@ def _transition_shape(self, nroots):
     return (self.nmo, nroots)
 
 
-def _prepare_root_vectors(self, kshift, roots):
+def _root_columns(self, kshift, roots):
     """Expose writable columns so saved roots match their pole strengths.
 
     Without properties, keep the original Davidson vectors. With

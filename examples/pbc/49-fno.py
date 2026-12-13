@@ -114,13 +114,13 @@ print("SS-FNO K-EA-EOM-CCSD roots (eV):", eomcc_e_corrected*27.2114)
 MPFG = adc.KRADCIPFNO(kmf)
 MPFG.approx_trans_moments = True
 MPFG.verbose = 5
-MPFG.ground_state_energy(pct_occ=0.1)
+MPFG.kernel_gs(pct_occ=0.1)
 
 kadc_gs  = adc.KRADCBase(kmf,MPFG.frozen,MPFG.mo_coeff,MPFG.mo_occ,MPFG.mo_energy)
 kadc_gs.approx_trans_moments = True
 kadc_gs.verbose = 5
 kadc_gs.method = "adc(3)"
-e_corr = kadc_gs.ground_state_energy()
+e_corr = kadc_gs.kernel_gs()
 
 e_corr_correct = MPFG.correct_corr(e_corr)
 print("FNO KMP3 correlation energy (eV):", e_corr_correct*27.2114)
@@ -135,7 +135,7 @@ print("FNO KMP3 correlation energy (eV):", e_corr_correct*27.2114)
 MPMFG = adc.KRADCIPFNO(kmf)
 MPMFG.approx_trans_moments = True
 MPMFG.verbose = 5
-MPMFG.ground_state_energy(pct_occ=[0.5, 0.8, 0.9])
+MPMFG.kernel_gs(pct_occ=[0.5, 0.8, 0.9])
 
 pct_list = [0.5, 0.8, 0.9]
 e_corr_list = []
@@ -145,7 +145,7 @@ for i in range(len(MPMFG.frozen)):
     kadc_gs.approx_trans_moments = True
     kadc_gs.verbose = 5
     kadc_gs.method = "adc(3)"
-    e_corr = kadc_gs.ground_state_energy()
+    e_corr = kadc_gs.kernel_gs()
     e_corr_correct = MPMFG.correct_corr(e_corr, i)
     print('pct %4.2f | n_frozen/kpt = %s | uncorrected E_corr = %.10f eV | corrected E_corr = %.10f eV' %
           (pct_list[i], [len(f) for f in MPMFG.frozen[i]], e_corr*27.2114, e_corr_correct*27.2114))
@@ -198,11 +198,11 @@ PKFG = adc.KRADCIPFNO(kmf)
 PKFG.mode = 'per_kpt'
 PKFG.approx_trans_moments = True
 PKFG.verbose = 5
-PKFG.ground_state_energy(thresh=0.05)
+PKFG.kernel_gs(thresh=0.05)
 
 kadc_pk = adc.KRADCBase(kmf, PKFG.frozen, PKFG.mo_coeff, PKFG.mo_occ, PKFG.mo_energy)
 kadc_pk.approx_trans_moments = True
 kadc_pk.verbose = 5
 kadc_pk.method = 'adc(3)'
-e_corr_pk = kadc_pk.ground_state_energy()
+e_corr_pk = kadc_pk.kernel_gs()
 print('per_kpt FNO-MP3 correlation energy (eV):', (e_corr_pk + PKFG.delta_e_corr)*27.2114)

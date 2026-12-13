@@ -82,7 +82,7 @@ def _fno(pct_occ=None, thresh=None, nvir_act=None, mode=None):
     mykradc_fno.verbose = 0
     if mode is not None:
         mykradc_fno.mode = mode
-    mykradc_fno.ground_state_energy(
+    mykradc_fno.kernel_gs(
         pct_occ=pct_occ, thresh=thresh, nvir_act=nvir_act)
     return mykradc_fno
 
@@ -130,7 +130,7 @@ def _gs_corr(fg, i=None):
     mykradc = adc.KRADCIP(kmf, frozen, mo_coeff, mo_occ, mo_energy)
     mykradc.verbose = 0
     mykradc.method = 'adc(3)'
-    return fg.correct_corr(mykradc.ground_state_energy(), i)
+    return fg.correct_corr(mykradc.kernel_gs(), i)
 
 
 def _es_corr(fg, solver_type, i=None):
@@ -207,9 +207,9 @@ class KnownValues(unittest.TestCase):
         """
         mykradc = adc.KRADCIP(kmf)
         mykradc.verbose = 0
-        e_mp2 = mykradc.ground_state_energy()
+        e_mp2 = mykradc.kernel_gs()
         mykradc.method = 'adc(3)'
-        e_mp3 = mykradc.ground_state_energy()
+        e_mp3 = mykradc.kernel_gs()
         self.assertAlmostEqual(e_mp2, -0.1490009409, 4)
         self.assertAlmostEqual(e_mp3, -0.1191959948, 4)
 

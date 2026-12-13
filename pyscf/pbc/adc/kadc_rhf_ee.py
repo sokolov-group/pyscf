@@ -43,7 +43,7 @@ def get_imds(adc, eris=None, kshift=0, *, corrections=None):
             With None, call ao2mo().
         kshift (int): Hole-minus-particle momentum sector.
         corrections (tuple, optional): Occupied and virtual one-body
-            corrections produced by _shared_imds for this reference.
+            corrections produced by get_shared_imds for this reference.
 
     Returns:
         ndarray: A matrix of shape (n_singles, n_singles), using the
@@ -189,7 +189,7 @@ def _get_adc2_ham(adc, eris, kshift=0, M=None, corrections=None):
         M_ph = np.zeros(adc._singles_ham_shape, dtype=t2.dtype)
 
     # Keep the original streaming contractions for out-of-core systems.
-    if _fits_singles(adc, t2):
+    if _can_store_singles(adc, t2):
         return _add_singles(M_ph, np.asarray(t2), np.asarray(ovov),
                             kconserv, ka_by_ki, corrections)
 
@@ -316,6 +316,55 @@ def _get_adc3_ham(adc, eris, kshift=0, M=None):
     return M_ph
 
 
+def _can_store_singles(adc, t2):
+    """Allow two in-memory doubles arrays and contraction workspace."""
+    available = (adc.max_memory - lib.current_memory()[0]) * 1e6
+    return 6 * t2.nbytes < available
+
+
+def _diagonal_corrections(t2, ovov, kconserv):
+    """Compute both one-body corrections indexed by their own momentum."""
+    occupied, virtual = [], []
+    k = np.arange(len(kconserv))
+    for ki in k:
+        kb = kconserv[ki].T
+        ints = (ovov[ki].swapaxes(0, 1)
+                - 0.5 * ovov[ki, kb, k[:, None]].swapaxes(3, 5))
+        occ = -np.einsum('xyIiab,xyLaib->IL', t2[ki], ints)
+        occupied.append(occ + occ.conj().T)
+        ints = ovov[:, ki]
+        ints = ints - 0.5 * ints.swapaxes(0, 1).swapaxes(2, 4)
+        vir = -np.einsum('xyijDa,xyiAja->DA', t2[:, :, ki], ints)
+        virtual.append(vir + vir.conj().T)
+    return np.asarray(occupied), np.asarray(virtual)
+
+
+def _add_singles(matrix, t2, ovov, kconserv, ka_by_ki, corrections=None):
+    """Batch the inner momentum sums for the ADC(2) singles correction.
+
+    x and y denote the internal hole and external spectator momenta in
+    the first contraction. In the diagonal corrections both are summed.
+    """
+    if corrections is None:
+        corrections = _diagonal_corrections(t2, ovov, kconserv)
+    occupied, virtual = corrections
+    k = np.arange(len(ka_by_ki))
+    direct = ovov[k, ka_by_ki, :]
+    exchange = ovov[:, ka_by_ki, k].transpose(1, 0, 4, 3, 2, 5)
+    integrals = direct - 0.5 * exchange
+    for ki, kd in enumerate(ka_by_ki):
+        amp = 2 * t2[ki, :, kd] - t2[:, ki, kd].swapaxes(1, 2)
+        block = np.einsum('xIiDa,yxLAia->yIDLA', amp, integrals)
+        matrix[ki] += block
+        matrix[:, ki] += block.conj().transpose(0, 3, 4, 1, 2)
+
+        occ_view = np.einsum('IDLD->ILD', matrix[ki, ki])
+        vir_view = np.einsum('IDIA->IDA', matrix[ki, ki])
+        occ_view += occupied[ki, :, :, None]
+        vir_view += virtual[kd]
+    return matrix
+
+
 def get_diag(adc, kshift=0, imds=None, eris=None):
     r"""Build the diagonal used to precondition EE Davidson residuals.
 
@@ -371,13 +420,82 @@ def get_diag(adc, kshift=0, imds=None, eris=None):
     return diagonal
 
 
+def _momentum_maps(adc, kshift):
+    r"""Construct or reuse the neutral-sector particle-momentum lookup
+    tables.
+
+    Args:
+        kshift (int): Hole-minus-particle sector index, in [0, nkpts).
+
+    Returns:
+        tuple: Particle map ka_by_ki, inverse hole map ki_by_ka,
+        and the doubles lookup. For singles, ki - ka = kshift.
+        doubles[ki, ka, kj] selects kb with ki-ka+kj-kb=kshift modulo
+        a reciprocal vector. Shapes are (nkpts,), (nkpts,) and (nkpts,)*3.
+        Maps are cached per sector until kernel() clears them.
+
+    Raises:
+        ValueError: The supplied mesh is not closed under the required
+            momentum combinations within the lattice-coordinate tolerance.
+    """
+    if kshift not in adc._ee_momentum:
+        ka_by_ki = adc.khelper.kconserv[:, kshift, 0].copy()
+        ki_by_ka = np.empty_like(ka_by_ki)
+        ki_by_ka[ka_by_ki] = np.arange(adc.nkpts)
+        lattice = adc.cell.lattice_vectors() / (2 * np.pi)
+        kpts = adc.kpts
+        # Match the fourth momentum modulo a reciprocal lattice vector.
+        momenta = (kpts[:, None, None, :] - kpts[:, None, :]
+                   + kpts - kpts[kshift])
+        doubles = np.full((adc.nkpts,) * 3, -1, dtype=int)
+        for index, kpt in enumerate(kpts):
+            scaled = einsum('wx,klmx->wklm', lattice, momenta - kpt)
+            mask = np.sum(abs(scaled - np.rint(scaled)), axis=0) < 1e-9
+            doubles[mask] = index
+        if np.any(doubles < 0):
+            raise ValueError('K-point mesh is not closed under momentum '
+                             'conservation for this excitation shift.')
+        adc._ee_momentum[kshift] = ka_by_ki, ki_by_ka, doubles
+    return adc._ee_momentum[kshift]
+
+
+def _doubles_diagonal(adc, kshift, out=None):
+    r"""Build the zeroth-order EE doubles energy differences for one
+    sector.
+
+    Args:
+        kshift (int): Sector used to determine the unstored fourth
+            momentum.
+        out (ndarray, optional): Destination with shape doubles_shape.
+
+    Returns:
+        ndarray: Shape doubles_shape, ordered as (k_i,k_j,k_a,i,j,a,b),
+        with entries
+        epsilon_a(k_a)+epsilon_b(k_b)-epsilon_i(k_i)-epsilon_j(k_j) in
+        Hartree. With out omitted, allocate in the orbital energy dtype.
+    """
+    e_occ, e_vir = adc.e_occ, adc.e_vir
+    _, _, kconserv = adc._momentum_maps(kshift)
+    if out is None:
+        dtype = np.result_type(e_occ, e_vir)
+        out = np.empty(adc.doubles_shape, dtype=dtype)
+    # Fix one hole momentum to bound the temporary virtual-pair array.
+    for ki in range(adc.nkpts):
+        occupied = e_occ[ki, :, None] + e_occ[:, None, :]
+        virtual = (e_vir[None, :, :, None]
+                   + e_vir[kconserv[ki].T][:, :, None, :])
+        np.subtract(virtual[:, :, None, None, :, :],
+                    occupied[:, None, :, :, None, None], out=out[ki])
+    return out
+
+
 def gen_matvec(adc, kshift, imds=None, eris=None):
     """Build the singles block and doubles diagonal once per transfer.
 
     Args:
         kshift (int): Momentum transfer index for the neutral excitation.
         imds: Singles matrix for this transfer, a pair of occupied and
-            virtual corrections from _shared_imds(), or None to build
+            virtual corrections from get_shared_imds(), or None to build
             the matrix from the reference.
         eris: MO integral owner. Defaults to the result of ao2mo().
 
@@ -502,6 +620,102 @@ def matvec(adc, kshift, imds=None, eris=None, *, diagonal=None):
     return apply_hamiltonian
 
 
+def _coupling_bytes(adc):
+    """Budget gathered integrals, conjugates, exchanges and index arrays."""
+    o, v, n = adc.nocc, adc.nvir, adc.nkpts
+    item = np.dtype(adc.t2[0].dtype).itemsize
+    return n**3 * (item * (3*o*v*(o**2 + v**2) + 10*o**2*v**2) + 12*8)
+
+
+def _coupling_chunk(adc):
+    """Bound simultaneous triple gathers by the available workspace."""
+    count = adc.nkpts**3
+    available = min(256e6, (adc.max_memory - lib.current_memory()[0]) * 5e5)
+    capacity = int(available // (_coupling_bytes(adc) // count))
+    return min(count, capacity, adc.momentum_chunk_size or count)
+
+
+def _batched_couplings(context, maps, chunk):
+    """Gather conserving triples in doubles order, reusing small batches."""
+    ka_by_ki, ki_by_ka, kconserv_r2 = maps
+    nkpts = len(ka_by_ki)
+    contract = context.contract_batch
+    packed = None
+
+    def prepare(start, stop):
+        ki, kj, kc = np.unravel_index(np.arange(start, stop), (nkpts,) * 3)
+        kd = kconserv_r2[ki, kc, kj]
+        pair = (kj * nkpts + ki) * nkpts + kd
+        holes = (kj * nkpts + ki) * nkpts + kc
+        particles = (ki * nkpts + kj) * nkpts + kd
+        ovvv = context.gather('ovvv', (ki, kc, ka_by_ki[kj]))
+        ovoo = context.gather('ovoo', (ki, kc, kj))
+        return (kj, ki_by_ka[kd], pair, holes, particles,
+                ovvv, ovoo, ovvv.conj(), ovoo.conj())
+
+    def add(s1, s2, r1, r2):
+        nonlocal packed
+        r2 = r2.reshape((-1, *r2.shape[3:]))
+        s2 = s2.reshape(r2.shape)
+        for start in range(0, nkpts**3, chunk):
+            stop = min(start + chunk, nkpts**3)
+            batch = packed if packed is not None else prepare(start, stop)
+            if chunk == nkpts**3:
+                packed = batch
+            (kj, kl, pair, holes, particles,
+             ovvv, ovoo, ovvv_conj, ovoo_conj) = batch
+            coupling = contract('tJa,tICaD->tIJCD', r1[kj], ovvv_conj)
+            coupling -= contract('tlD,tICJl->tIJCD', r1[kl], ovoo_conj)
+            s2[start:stop] += coupling
+            # Pair exchange is a permutation, even across batch boundaries.
+            s2[pair] += coupling.transpose(0, 2, 1, 4, 3)
+            partner = r2[pair]
+            exchanged = 2 * partner.swapaxes(3, 4) - r2[holes]
+            np.add.at(s1, kj, contract('tJICD,tICaD->tJa', exchanged, ovvv))
+            exchanged = r2[particles] - 2 * partner.swapaxes(1, 2)
+            np.add.at(s1, kl, contract('tIJDC,tICJl->tlD', exchanged, ovoo))
+
+    return add
+
+
+def _block_couplings(eris, context, maps):
+    """Stream orbital blocks when a single batch exceeds the budget."""
+    ka_by_ki, ki_by_ka, kconserv_r2 = maps
+    nkpts = len(ka_by_ki)
+
+    def add(s1, s2, r1, r2):
+        # Read each integral block once for both directions of coupling.
+        for kI, kJ, kC in kpts_helper.loop_kkk(nkpts):
+            kD = kconserv_r2[kI, kC, kJ]
+            ka = ka_by_ki[kJ]
+            kl = ki_by_ka[kD]
+            if eris.ovvv is None:
+                ovvv = context.get_block('ovvv', (kI, kC, ka, kD))
+            else:
+                ovvv = eris.ovvv[kI, kC, ka]
+            ovoo = eris.ovoo[kI, kC, kJ]
+
+            # Prototype: s2[IJCD] += B[IJCD] + B[JIDC], where
+            # B[IJCD] = r[Ja] * (IC|aD)* - r[lD] * (IC|Jl)*.
+            # Scatter the same contraction to both momentum blocks.
+            coupling = einsum('Ja,ICaD->IJCD', r1[kJ], ovvv.conj())
+            coupling -= einsum('lD,ICJl->IJCD', r1[kl], ovoo.conj())
+            s2[kI, kJ, kC] += coupling
+            s2[kJ, kI, kD] += coupling.transpose(1, 0, 3, 2)
+
+            # Prototype: s1[Ja] += (2*r[JIDC] - r[JICD]) * (IC|aD)
+            #            s1[lD] += (r[IJDC] - 2*r[JIDC]) * (IC|Jl).
+            # Align exchanged orbital and momentum axes before summing.
+            exchanged = (2 * r2[kJ, kI, kD].swapaxes(2, 3)
+                         - r2[kJ, kI, kC])
+            s1[kJ] += einsum('JICD,ICaD->Ja', exchanged, ovvv)
+            exchanged = (r2[kI, kJ, kD]
+                         - 2 * r2[kJ, kI, kD].swapaxes(0, 1))
+            s1[kl] += einsum('IJDC,ICJl->lD', exchanged, ovoo)
+
+    return add
+
+
 def _metric_overlap(adc, kshift, left, right):
     """Evaluate the neutral singlet metric with both hole axes swapped."""
     split = adc.n_singles
@@ -567,56 +781,6 @@ def renormalize_eigenvectors(adc, kshift, U, nroots=None):
     vectors = np.array(U, dtype=np.result_type(U, float), order='F')
     return kadc_rhf.renormalize_eigenvectors(
         adc, kshift, vectors, nroots)
-
-
-def get_properties(adc, kshift, U, nroots=None, *, energies=None):
-    """Contract singlet transition densities with the EE operator.
-
-    U contains root columns of shape (vector_size(), nroots).
-    Use one positive energy in Hartree per vector. Omitted energies
-    require the saved roots at this momentum. Return one strength per
-    root and X, the transition densities of shape
-    (nroots, nkpts, nmo, nmo). Each density connects a hole k point
-    to the particle k point determined by kshift.
-    """
-    if nroots is None:
-        nroots = adc.nroots
-    if U.shape != (adc.vector_size(), nroots):
-        raise ValueError('U must have shape (vector_size(), nroots).')
-    # Use saved energies only for the corresponding saved eigenvectors.
-    if energies is None:
-        if adc.E is None or kshift not in adc._kptlist:
-            raise ValueError('Supply excitation energies for these roots.')
-        sector = adc._kptlist.index(kshift)
-        if not np.array_equal(U.T, adc.U[sector, :nroots]):
-            raise ValueError('Supply energies matching the given vectors.')
-        energies = adc.E[sector, :nroots]
-    energies = np.asarray(energies)
-    if (energies.shape != (nroots,) or not np.isrealobj(energies)
-            or not np.all(np.isfinite(energies)) or np.any(energies <= 0)):
-        raise ValueError('Supply one positive excitation energy per root.')
-
-    X = adc.get_trans_moments(kshift, U).reshape(
-        adc._transition_shape(nroots))
-    if adc.oscillator_strength_mode == 'supercell':
-        dipoles = _supercell_dipole(adc, kshift)
-        moments = einsum('kxpq,nkpq->nx', dipoles, X)
-        return (4.0 / 3.0) * energies * (abs(moments)**2).sum(1), X
-    if adc.oscillator_strength_mode != 'periodic':
-        raise ValueError("oscillator_strength_mode must be 'supercell' "
-                         "or 'periodic'.")
-
-    # The spin-free singlet transition amplitude carries sqrt(2/Nk).
-    transfer = adc.density_gv - adc.kpts[kshift]
-    q2 = np.dot(transfer, transfer)
-    if q2 > 1e-24:
-        rho = einsum('kpq,nkpq->n', adc.get_density_operator(kshift), X)
-        return (4 * energies / (adc.nkpts * q2)) * abs(rho)**2, X
-
-    velocity = _velocity_operator(adc)
-    moments = einsum('kxpq,nkpq->nx', velocity, X)
-    speed2 = (abs(moments)**2).sum(axis=1)
-    return 4 * speed2 / (3 * adc.nkpts * energies), X
 
 
 def get_trans_moments(adc, kshift, U=None):
@@ -806,218 +970,54 @@ def _velocity_operator(adc):
     return 1j * einsum('kap,kxab,kbq->kxpq', coeff.conj(), ao, coeff)
 
 
-def _momentum_maps(adc, kshift):
-    r"""Construct or reuse the neutral-sector particle-momentum lookup
-    tables.
+def get_properties(adc, kshift, U, nroots=None, *, energies=None):
+    """Contract singlet transition densities with the EE operator.
 
-    Args:
-        kshift (int): Hole-minus-particle sector index, in [0, nkpts).
-
-    Returns:
-        tuple: Particle map ka_by_ki, inverse hole map ki_by_ka,
-        and the doubles lookup. For singles, ki - ka = kshift.
-        doubles[ki, ka, kj] selects kb with ki-ka+kj-kb=kshift modulo
-        a reciprocal vector. Shapes are (nkpts,), (nkpts,) and (nkpts,)*3.
-        Maps are cached per sector until kernel() clears them.
-
-    Raises:
-        ValueError: The supplied mesh is not closed under the required
-            momentum combinations within the lattice-coordinate tolerance.
+    U contains root columns of shape (vector_size(), nroots).
+    Use one positive energy in Hartree per vector. Omitted energies
+    require the saved roots at this momentum. Return one strength per
+    root and X, the transition densities of shape
+    (nroots, nkpts, nmo, nmo). Each density connects a hole k point
+    to the particle k point determined by kshift.
     """
-    if kshift not in adc._ee_momentum:
-        ka_by_ki = adc.khelper.kconserv[:, kshift, 0].copy()
-        ki_by_ka = np.empty_like(ka_by_ki)
-        ki_by_ka[ka_by_ki] = np.arange(adc.nkpts)
-        lattice = adc.cell.lattice_vectors() / (2 * np.pi)
-        kpts = adc.kpts
-        # Match the fourth momentum modulo a reciprocal lattice vector.
-        momenta = (kpts[:, None, None, :] - kpts[:, None, :]
-                   + kpts - kpts[kshift])
-        doubles = np.full((adc.nkpts,) * 3, -1, dtype=int)
-        for index, kpt in enumerate(kpts):
-            scaled = einsum('wx,klmx->wklm', lattice, momenta - kpt)
-            mask = np.sum(abs(scaled - np.rint(scaled)), axis=0) < 1e-9
-            doubles[mask] = index
-        if np.any(doubles < 0):
-            raise ValueError('K-point mesh is not closed under momentum '
-                             'conservation for this excitation shift.')
-        adc._ee_momentum[kshift] = ka_by_ki, ki_by_ka, doubles
-    return adc._ee_momentum[kshift]
+    if nroots is None:
+        nroots = adc.nroots
+    if U.shape != (adc.vector_size(), nroots):
+        raise ValueError('U must have shape (vector_size(), nroots).')
+    # Use saved energies only for the corresponding saved eigenvectors.
+    if energies is None:
+        if adc.E is None or kshift not in adc._kptlist:
+            raise ValueError('Supply excitation energies for these roots.')
+        sector = adc._kptlist.index(kshift)
+        if not np.array_equal(U.T, adc.U[sector, :nroots]):
+            raise ValueError('Supply energies matching the given vectors.')
+        energies = adc.E[sector, :nroots]
+    energies = np.asarray(energies)
+    if (energies.shape != (nroots,) or not np.isrealobj(energies)
+            or not np.all(np.isfinite(energies)) or np.any(energies <= 0)):
+        raise ValueError('Supply one positive excitation energy per root.')
 
+    X = adc.get_trans_moments(kshift, U).reshape(
+        adc._transition_shape(nroots))
+    if adc.oscillator_strength_mode == 'supercell':
+        dipoles = _supercell_dipole(adc, kshift)
+        moments = einsum('kxpq,nkpq->nx', dipoles, X)
+        return (4.0 / 3.0) * energies * (abs(moments)**2).sum(1), X
+    if adc.oscillator_strength_mode != 'periodic':
+        raise ValueError("oscillator_strength_mode must be 'supercell' "
+                         "or 'periodic'.")
 
-def _doubles_diagonal(adc, kshift, out=None):
-    r"""Build the zeroth-order EE doubles energy differences for one
-    sector.
+    # The spin-free singlet transition amplitude carries sqrt(2/Nk).
+    transfer = adc.density_gv - adc.kpts[kshift]
+    q2 = np.dot(transfer, transfer)
+    if q2 > 1e-24:
+        rho = einsum('kpq,nkpq->n', adc.get_density_operator(kshift), X)
+        return (4 * energies / (adc.nkpts * q2)) * abs(rho)**2, X
 
-    Args:
-        kshift (int): Sector used to determine the unstored fourth
-            momentum.
-        out (ndarray, optional): Destination with shape doubles_shape.
-
-    Returns:
-        ndarray: Shape doubles_shape, ordered as (k_i,k_j,k_a,i,j,a,b),
-        with entries
-        epsilon_a(k_a)+epsilon_b(k_b)-epsilon_i(k_i)-epsilon_j(k_j) in
-        Hartree. With out omitted, allocate in the orbital energy dtype.
-    """
-    e_occ, e_vir = adc.e_occ, adc.e_vir
-    _, _, kconserv = adc._momentum_maps(kshift)
-    if out is None:
-        dtype = np.result_type(e_occ, e_vir)
-        out = np.empty(adc.doubles_shape, dtype=dtype)
-    # Fix one hole momentum to bound the temporary virtual-pair array.
-    for ki in range(adc.nkpts):
-        occupied = e_occ[ki, :, None] + e_occ[:, None, :]
-        virtual = (e_vir[None, :, :, None]
-                   + e_vir[kconserv[ki].T][:, :, None, :])
-        np.subtract(virtual[:, :, None, None, :, :],
-                    occupied[:, None, :, :, None, None], out=out[ki])
-    return out
-
-
-def _fits_singles(adc, t2):
-    """Allow two in-memory doubles arrays and contraction workspace."""
-    available = (adc.max_memory - lib.current_memory()[0]) * 1e6
-    return 6 * t2.nbytes < available
-
-
-def _diagonal_corrections(t2, ovov, kconserv):
-    """Compute both one-body corrections indexed by their own momentum."""
-    occupied, virtual = [], []
-    k = np.arange(len(kconserv))
-    for ki in k:
-        kb = kconserv[ki].T
-        ints = (ovov[ki].swapaxes(0, 1)
-                - 0.5 * ovov[ki, kb, k[:, None]].swapaxes(3, 5))
-        occ = -np.einsum('xyIiab,xyLaib->IL', t2[ki], ints)
-        occupied.append(occ + occ.conj().T)
-        ints = ovov[:, ki]
-        ints = ints - 0.5 * ints.swapaxes(0, 1).swapaxes(2, 4)
-        vir = -np.einsum('xyijDa,xyiAja->DA', t2[:, :, ki], ints)
-        virtual.append(vir + vir.conj().T)
-    return np.asarray(occupied), np.asarray(virtual)
-
-
-def _add_singles(matrix, t2, ovov, kconserv, ka_by_ki, corrections=None):
-    """Batch the inner momentum sums for the ADC(2) singles correction.
-
-    x and y denote the internal hole and external spectator momenta in
-    the first contraction. In the diagonal corrections both are summed.
-    """
-    if corrections is None:
-        corrections = _diagonal_corrections(t2, ovov, kconserv)
-    occupied, virtual = corrections
-    k = np.arange(len(ka_by_ki))
-    direct = ovov[k, ka_by_ki, :]
-    exchange = ovov[:, ka_by_ki, k].transpose(1, 0, 4, 3, 2, 5)
-    integrals = direct - 0.5 * exchange
-    for ki, kd in enumerate(ka_by_ki):
-        amp = 2 * t2[ki, :, kd] - t2[:, ki, kd].swapaxes(1, 2)
-        block = np.einsum('xIiDa,yxLAia->yIDLA', amp, integrals)
-        matrix[ki] += block
-        matrix[:, ki] += block.conj().transpose(0, 3, 4, 1, 2)
-
-        occ_view = np.einsum('IDLD->ILD', matrix[ki, ki])
-        vir_view = np.einsum('IDIA->IDA', matrix[ki, ki])
-        occ_view += occupied[ki, :, :, None]
-        vir_view += virtual[kd]
-    return matrix
-
-
-def _coupling_bytes(adc):
-    """Budget gathered integrals, conjugates, exchanges and index arrays."""
-    o, v, n = adc.nocc, adc.nvir, adc.nkpts
-    item = np.dtype(adc.t2[0].dtype).itemsize
-    return n**3 * (item * (3*o*v*(o**2 + v**2) + 10*o**2*v**2) + 12*8)
-
-
-def _coupling_chunk(adc):
-    """Bound simultaneous triple gathers by the available workspace."""
-    count = adc.nkpts**3
-    available = min(256e6, (adc.max_memory - lib.current_memory()[0]) * 5e5)
-    capacity = int(available // (_coupling_bytes(adc) // count))
-    return min(count, capacity, adc.momentum_chunk_size or count)
-
-
-def _batched_couplings(context, maps, chunk):
-    """Gather conserving triples in doubles order, reusing small batches."""
-    ka_by_ki, ki_by_ka, kconserv_r2 = maps
-    nkpts = len(ka_by_ki)
-    contract = context.contract_batch
-    packed = None
-
-    def prepare(start, stop):
-        ki, kj, kc = np.unravel_index(np.arange(start, stop), (nkpts,) * 3)
-        kd = kconserv_r2[ki, kc, kj]
-        pair = (kj * nkpts + ki) * nkpts + kd
-        holes = (kj * nkpts + ki) * nkpts + kc
-        particles = (ki * nkpts + kj) * nkpts + kd
-        ovvv = context.gather('ovvv', (ki, kc, ka_by_ki[kj]))
-        ovoo = context.gather('ovoo', (ki, kc, kj))
-        return (kj, ki_by_ka[kd], pair, holes, particles,
-                ovvv, ovoo, ovvv.conj(), ovoo.conj())
-
-    def add(s1, s2, r1, r2):
-        nonlocal packed
-        r2 = r2.reshape((-1, *r2.shape[3:]))
-        s2 = s2.reshape(r2.shape)
-        for start in range(0, nkpts**3, chunk):
-            stop = min(start + chunk, nkpts**3)
-            batch = packed if packed is not None else prepare(start, stop)
-            if chunk == nkpts**3:
-                packed = batch
-            (kj, kl, pair, holes, particles,
-             ovvv, ovoo, ovvv_conj, ovoo_conj) = batch
-            coupling = contract('tJa,tICaD->tIJCD', r1[kj], ovvv_conj)
-            coupling -= contract('tlD,tICJl->tIJCD', r1[kl], ovoo_conj)
-            s2[start:stop] += coupling
-            # Pair exchange is a permutation, even across batch boundaries.
-            s2[pair] += coupling.transpose(0, 2, 1, 4, 3)
-            partner = r2[pair]
-            exchanged = 2 * partner.swapaxes(3, 4) - r2[holes]
-            np.add.at(s1, kj, contract('tJICD,tICaD->tJa', exchanged, ovvv))
-            exchanged = r2[particles] - 2 * partner.swapaxes(1, 2)
-            np.add.at(s1, kl, contract('tIJDC,tICJl->tlD', exchanged, ovoo))
-
-    return add
-
-
-def _block_couplings(eris, context, maps):
-    """Stream orbital blocks when a single batch exceeds the budget."""
-    ka_by_ki, ki_by_ka, kconserv_r2 = maps
-    nkpts = len(ka_by_ki)
-
-    def add(s1, s2, r1, r2):
-        # Read each integral block once for both directions of coupling.
-        for kI, kJ, kC in kpts_helper.loop_kkk(nkpts):
-            kD = kconserv_r2[kI, kC, kJ]
-            ka = ka_by_ki[kJ]
-            kl = ki_by_ka[kD]
-            if eris.ovvv is None:
-                ovvv = context.get_block('ovvv', (kI, kC, ka, kD))
-            else:
-                ovvv = eris.ovvv[kI, kC, ka]
-            ovoo = eris.ovoo[kI, kC, kJ]
-
-            # Prototype: s2[IJCD] += B[IJCD] + B[JIDC], where
-            # B[IJCD] = r[Ja] * (IC|aD)* - r[lD] * (IC|Jl)*.
-            # Scatter the same contraction to both momentum blocks.
-            coupling = einsum('Ja,ICaD->IJCD', r1[kJ], ovvv.conj())
-            coupling -= einsum('lD,ICJl->IJCD', r1[kl], ovoo.conj())
-            s2[kI, kJ, kC] += coupling
-            s2[kJ, kI, kD] += coupling.transpose(1, 0, 3, 2)
-
-            # Prototype: s1[Ja] += (2*r[JIDC] - r[JICD]) * (IC|aD)
-            #            s1[lD] += (r[IJDC] - 2*r[JIDC]) * (IC|Jl).
-            # Align exchanged orbital and momentum axes before summing.
-            exchanged = (2 * r2[kJ, kI, kD].swapaxes(2, 3)
-                         - r2[kJ, kI, kC])
-            s1[kJ] += einsum('JICD,ICaD->Ja', exchanged, ovvv)
-            exchanged = (r2[kI, kJ, kD]
-                         - 2 * r2[kJ, kI, kD].swapaxes(0, 1))
-            s1[kl] += einsum('IJDC,ICJl->lD', exchanged, ovoo)
-
-    return add
+    velocity = _velocity_operator(adc)
+    moments = einsum('kxpq,nkpq->nx', velocity, X)
+    speed2 = (abs(moments)**2).sum(axis=1)
+    return 4 * speed2 / (3 * adc.nkpts * energies), X
 
 
 class KRADCEE(kadc_rhf.KRADCBase):
@@ -1147,7 +1147,7 @@ class KRADCEE(kadc_rhf.KRADCBase):
             blocks.update(('oooo', 'vvvv'))
         return blocks
 
-    def _worker_extra_bytes(self, itemsize):
+    def estimate_worker_memory(self, itemsize):
         """Budget for singles matrices, couplings and momentum plans."""
         return (3 * itemsize * self.n_singles**2
                 + min(_coupling_bytes(self), 256_000_000) + 128_000_000)
@@ -1174,7 +1174,7 @@ class KRADCEE(kadc_rhf.KRADCBase):
         if self.method == 'adc(2)':
             del arrays['Lvv']
 
-    def _shared_imds(self, eris):
+    def get_shared_imds(self, eris):
         """Reuse the transfer-independent occupied and virtual terms.
 
         Args:
@@ -1186,7 +1186,7 @@ class KRADCEE(kadc_rhf.KRADCBase):
             its singles block without this cache.
         """
         t2 = self.t2[0]
-        if _fits_singles(self, t2):
+        if _can_store_singles(self, t2):
             return _diagonal_corrections(np.asarray(t2), np.asarray(eris.ovov),
                                          self.khelper.kconserv)
 
@@ -1194,7 +1194,7 @@ class KRADCEE(kadc_rhf.KRADCBase):
         """Return the root, momentum and MO axes of the EE density."""
         return (nroots, self.nkpts, self.nmo, self.nmo)
 
-    def _prepare_root_vectors(self, kshift, roots):
+    def _root_columns(self, kshift, roots):
         """Store singlet-normalized roots and return them as columns."""
         # EE stores metric-normalized roots even with properties disabled.
         vectors = self.renormalize_eigenvectors(kshift, roots.T, len(roots))
@@ -1219,9 +1219,9 @@ class KRADCEE(kadc_rhf.KRADCBase):
     matvec = matvec
     _metric_overlap = _metric_overlap
     renormalize_eigenvectors = renormalize_eigenvectors
-    get_properties = get_properties
     get_trans_moments = get_trans_moments
     get_density_operator = get_density_operator
+    get_properties = get_properties
     _momentum_maps = _momentum_maps
     _doubles_diagonal = _doubles_diagonal
 

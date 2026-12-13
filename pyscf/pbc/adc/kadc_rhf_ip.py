@@ -718,37 +718,6 @@ def _metric_overlap(adc, kshift, left, right):
     return overlap
 
 
-def get_properties(adc, kshift, U, nroots=None, *, energies=None):
-    """Project normalized IP roots onto transition orbitals.
-
-    Args:
-        kshift (int): Momentum of the removed electron.
-        U (ndarray): Root columns (vector_size(), nroots), scaled in place.
-        nroots (int, optional): Column count. Defaults to adc.nroots.
-        energies: Optional pole energies in Hartree. Equal-energy
-            columns are resolved in the charged metric when supplied.
-
-    Returns:
-        tuple: Spin-summed pole strengths P of shape (nroots,) and
-        spectroscopic amplitudes X of shape (nmo, nroots). The factor
-        of two counts equivalent spin channels of the restricted
-        reference.
-
-    References:
-        Banerjee and Sokolov (2022), doi:10.1021/acs.jctc.2c00565,
-        Eqs. (4)-(8). U holds the columns called Y in the paper.
-    """
-    if nroots is None:
-        nroots = adc.nroots
-    if U.shape != (adc.vector_size(), nroots):
-        raise ValueError('U must have shape (vector_size(), nroots).')
-    T = adc.get_trans_moments(kshift)
-    adc.renormalize_eigenvectors(kshift, U, nroots)
-    X = T @ U
-    kadc_rhf.resolve_degenerate_poles(adc, kshift, energies, U, X)
-    return 2.0 * einsum('pi,pi->i', X.conj(), X).real, X
-
-
 def get_trans_moments(adc, kshift):
     r"""Assemble the IP transition matrix for every active MO.
 
@@ -958,6 +927,37 @@ def _add_third_order_transition(adc, T1, orb, kshift):
                 t2_1[kshift, kk, kk][:, :, :, virtual], singles)
 
 
+def get_properties(adc, kshift, U, nroots=None, *, energies=None):
+    """Project normalized IP roots onto transition orbitals.
+
+    Args:
+        kshift (int): Momentum of the removed electron.
+        U (ndarray): Root columns (vector_size(), nroots), scaled in place.
+        nroots (int, optional): Column count. Defaults to adc.nroots.
+        energies: Optional pole energies in Hartree. Equal-energy
+            columns are resolved in the charged metric when supplied.
+
+    Returns:
+        tuple: Spin-summed pole strengths P of shape (nroots,) and
+        spectroscopic amplitudes X of shape (nmo, nroots). The factor
+        of two counts equivalent spin channels of the restricted
+        reference.
+
+    References:
+        Banerjee and Sokolov (2022), doi:10.1021/acs.jctc.2c00565,
+        Eqs. (4)-(8). U holds the columns called Y in the paper.
+    """
+    if nroots is None:
+        nroots = adc.nroots
+    if U.shape != (adc.vector_size(), nroots):
+        raise ValueError('U must have shape (vector_size(), nroots).')
+    T = adc.get_trans_moments(kshift)
+    adc.renormalize_eigenvectors(kshift, U, nroots)
+    X = T @ U
+    kadc_rhf.resolve_degenerate_poles(adc, kshift, energies, U, X)
+    return 2.0 * einsum('pi,pi->i', X.conj(), X).real, X
+
+
 class KRADCIP(kadc_rhf.KRADCBase):
     r"""Solve IP-ADC in the 1h and 2h1p basis for a KRHF reference.
 
@@ -1046,10 +1046,10 @@ class KRADCIP(kadc_rhf.KRADCBase):
 
     # Davidson guesses, shared intermediates and result storage.
     _project_guess = kadc_rhf._project_guess
-    _shared_imds = kadc_rhf._shared_imds
-    _worker_extra_bytes = kadc_rhf._worker_extra_bytes
+    get_shared_imds = kadc_rhf.get_shared_imds
+    estimate_worker_memory = kadc_rhf.estimate_worker_memory
     _transition_shape = kadc_rhf._transition_shape
-    _prepare_root_vectors = kadc_rhf._prepare_root_vectors
+    _root_columns = kadc_rhf._root_columns
 
     def _worker_blocks(self):
         """Keep the hole ladder and higher-order IP coupling blocks."""
@@ -1071,9 +1071,9 @@ class KRADCIP(kadc_rhf.KRADCBase):
     _apply_doubles_interaction = staticmethod(_apply_doubles_interaction)
     _apply_third_order_coupling = staticmethod(_apply_third_order_coupling)
     _metric_overlap = _metric_overlap
-    get_properties = get_properties
     get_trans_moments = get_trans_moments
     get_trans_moments_orbital = get_trans_moments_orbital
+    get_properties = get_properties
 
     @property
     def singles_shape(self):

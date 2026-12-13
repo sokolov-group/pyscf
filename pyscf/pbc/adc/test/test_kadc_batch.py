@@ -50,7 +50,7 @@ class BatchTests(unittest.TestCase):
             for storage in ('density_fit', 'incore', 'outcore'):
                 model = self._model(cls)
                 with model.ao2mo(storage) as eris:
-                    model.ground_state_energy(eris)
+                    model.kernel_gs(eris)
                     size = model.vector_size()
                     x = rng.normal(size=size) + 1j * rng.normal(size=size)
                     original = x.copy()
@@ -102,7 +102,7 @@ class BatchTests(unittest.TestCase):
     def test_third_order_singles(self):
         model = self._model(adc.KRADCEE)
         with model.ao2mo() as eris:
-            model.ground_state_energy(eris)
+            model.kernel_gs(eris)
             for shift in (0, 1):
                 model.max_memory = 4000
                 result = model._get_adc1_ham(eris, shift)
@@ -117,7 +117,7 @@ class BatchTests(unittest.TestCase):
         """A zero budget must bypass the caches without changing results."""
         model = self._model(adc.KRADCIP)
         with model.ao2mo() as eris:
-            model.ground_state_energy(eris)
+            model.kernel_gs(eris)
             context = MomentumContractions(model, eris, cache_bytes=0)
             term = (1., 'I->I', ('eo',))
             energy = context.contract(term, {'I': 1}, (0,))
@@ -146,7 +146,7 @@ class BatchTests(unittest.TestCase):
             size = model.vector_size()
             x = rng.normal(size=size) + 1j * rng.normal(size=size)
             with self.subTest(cls=cls), model.ao2mo() as eris:
-                model.ground_state_energy(eris)
+                model.kernel_gs(eris)
                 base, diag = model.gen_matvec(1, eris=eris)
                 expected = base(x)
                 model.tensor_backend = 'opt_einsum'

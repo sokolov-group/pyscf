@@ -22,6 +22,7 @@ import unittest
 import numpy as np
 
 from pyscf.pbc import adc
+from pyscf.pbc.adc import kadc_driver
 from pyscf.pbc.adc.kadc_momentum import start_sigma
 
 
@@ -32,18 +33,19 @@ class _TwoBlockModel(adc.KADCBase):
     max_memory = 64
 
     def __init__(self):
-        self._init_solver('test_kadc_')
+        self._init_solver_settings('test_kadc_')
         self.kpts = np.zeros((2, 3))
         self.alpha = np.array([1., 3.])
         self.beta = np.array([2.])
 
-    def _compute_reference(self, eris=None):
+    def _prepare_ground_state(self, eris=None):
         self.e_corr = -0.25
         return eris
 
     def vector_size(self):
         return self.alpha.size + self.beta.size
 
+    @property
     def _result_dtype(self):
         return np.dtype(complex)
 
@@ -89,6 +91,8 @@ class DriverTests(unittest.TestCase):
 
     def test_restricted_adc_types(self):
         """Each ADC type owns its Hamiltonian and transition operators."""
+        self.assertIs(adc.KADCBase.kernel, kadc_driver.kernel)
+        self.assertIs(adc.KADCBase.get_init_guess, kadc_driver.get_init_guess)
         for cls in (adc.KRADCIP, adc.KRADCEA, adc.KRADCEE):
             self.assertEqual(cls.__bases__, (adc.KRADCBase,))
             self.assertIs(cls.kernel, adc.KADCBase.kernel)

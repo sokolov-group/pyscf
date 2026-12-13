@@ -32,7 +32,7 @@ def setUpModule():
     mf.kernel()
     mykradc = adc.KRADCEE(mf)
     mykradc.compute_properties = False
-    mykradc.ground_state_energy()
+    mykradc.kernel_gs()
     eris = mykradc.ao2mo()
     mykradcee = KRADCEE(mykradc)
 

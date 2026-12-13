@@ -108,8 +108,8 @@ class ChargedPhases(unittest.TestCase):
             for model in (base, rotated):
                 model.set(method='adc(3)', chunk_size=1)
             with base.ao2mo() as eris, rotated.ao2mo() as other:
-                base.ground_state_energy(eris)
-                rotated.ground_state_energy(other)
+                base.kernel_gs(eris)
+                rotated.kernel_gs(other)
                 orbital, config = _configuration_phases(base, phase, shift)
                 trial = (rng.normal(size=config.size)
                          + 1j * rng.normal(size=config.size))

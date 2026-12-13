@@ -89,11 +89,11 @@ def worker_count(adc, shifts, nroots, guess, arrays=None):
     if count <= 1:
         return 1
 
-    item = adc._result_dtype().itemsize
+    item = adc._result_dtype.itemsize
     vector = item * adc.vector_size()
     space = adc.max_space + 6 * (nroots - 1)
     private = 192_000_000 + (2 * space + 8 * nroots + 4) * vector
-    private += adc._worker_extra_bytes(item)
+    private += adc.estimate_worker_memory(item)
     if arrays is None:
         data = reference_arrays(adc, getattr(adc, 'eris', None), guess)
         arrays = worker_arrays(adc, data, None)

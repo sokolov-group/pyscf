@@ -132,7 +132,7 @@ def _iter_momentum_assignments(context, equation, names, chunk, matrix):
             yield rows, momenta
 
 
-def _stream(context, term, target, signs):
+def _stream_contraction(context, term, target, signs):
     """Use the scalar momentum planner when a batch cannot fit."""
     ka_by_ki, _, kconserv_r2 = context.adc._momentum_maps(context.kshift)
     output = term[1].split('->')[1]
@@ -204,7 +204,7 @@ def accumulate(context, terms, target, *, signs=(1, -1), matrix=False):
         cost = 512 + 16 * (2 * len(names) + 4) * max(adc.nocc, adc.nvir)**rank
         chunk = int(available // cost)
         if chunk < 1 and not matrix:
-            _stream(context, term, target, signs)
+            _stream_contraction(context, term, target, signs)
             continue
         chunk = max(1, min(chunk, adc.momentum_chunk_size or chunk))
         conjugate = context.conjugation_flags(equation, names, signs)

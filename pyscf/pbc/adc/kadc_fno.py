@@ -75,7 +75,7 @@ class _KRADCFNO(KRADCBase):
     arrays correspond to the final run, rather than a list of all runs.
 
     Methods:
-        ground_state_energy: Generate FNO spaces and compute their reference
+        kernel_gs: Generate FNO spaces and compute their reference
             correlation energies.
         kernel: Generate ground/state-specific FNO spaces and charged
             excitation corrections.
@@ -106,7 +106,7 @@ class _KRADCFNO(KRADCBase):
         ...     cell, cell.make_kpts([1, 1, 2]),
         ...     exxdiv=None).density_fit().run()
         >>> mykradc_fno = KRADCIPFNO(kmf)
-        >>> energy = mykradc_fno.ground_state_energy(nvir_act=1)
+        >>> energy = mykradc_fno.kernel_gs(nvir_act=1)
         >>> round(energy, 8), round(mykradc_fno.correct_corr(energy), 8)
         (-0.00416766, -0.00416766)
         >>> int(mykradc_fno.nvir), len(mykradc_fno.mo_coeff)
@@ -150,8 +150,7 @@ class _KRADCFNO(KRADCBase):
         self.ref_state = None
         self.e_corr_fno = None
 
-    def ground_state_energy(self, *, thresh=1e-4,
-                            pct_occ=None, nvir_act=None):
+    def kernel_gs(self, *, thresh=1e-4, pct_occ=None, nvir_act=None):
         r"""Generate FNO spaces and compute their reference correlation
         energies.
 
@@ -192,7 +191,7 @@ class _KRADCFNO(KRADCBase):
             ...     cell, cell.make_kpts([1, 1, 2]),
             ...     exxdiv=None).density_fit().run()
             >>> mykradc_fno = KRADCIPFNO(kmf)
-            >>> energies = mykradc_fno.ground_state_energy(nvir_act=[1, 1])
+            >>> energies = mykradc_fno.kernel_gs(nvir_act=[1, 1])
             >>> np.round(energies, 8).tolist()
             [-0.00416766, -0.00416766]
             >>> len(mykradc_fno.mo_coeff), len(mykradc_fno.delta_e_corr)
@@ -243,7 +242,7 @@ class _KRADCFNO(KRADCBase):
             e_ssfno/v_ssfno/p_ssfno, e_corr_fno and correction attributes and
             return None. Multiple settings produce per-run lists.
             Nonpositive-root runs return the scalar/list from
-            ground_state_energy() instead.
+            kernel_gs() instead.
 
         Raises:
             TypeError: nroots is not an integer.
@@ -277,7 +276,7 @@ class _KRADCFNO(KRADCBase):
             raise TypeError('nroots must be an integer.')
         # A reference-only calculation needs no state selection.
         if nroots < 1:
-            energy = self.ground_state_energy(
+            energy = self.kernel_gs(
                 thresh=thresh, pct_occ=pct_occ, nvir_act=nvir_act)
             self._set_results()
             logger.info(self, f'nroots = {nroots}; only the FNO ground state '
@@ -369,7 +368,7 @@ class _KRADCFNO(KRADCBase):
             ``solver.compute_correction(if_gs=True)`` for the energy offset.
         """
         if if_gs:
-            super().ground_state_energy()
+            super().kernel_gs()
         else:
             self.e_ssfno, self.v_ssfno, self.p_ssfno, _ = super().kernel(
                 nroots, guess=guess, kptlist=kptlist)
@@ -437,7 +436,7 @@ class _KRADCFNO(KRADCBase):
             ...     cell, cell.make_kpts([1, 1, 2]),
             ...     exxdiv=None).density_fit().run()
             >>> mykradc_fno = KRADCIPFNO(kmf)
-            >>> energy = mykradc_fno.ground_state_energy(nvir_act=1)
+            >>> energy = mykradc_fno.kernel_gs(nvir_act=1)
             >>> round(mykradc_fno.correct_corr(energy), 8)
             -0.00416766
         """
@@ -502,7 +501,7 @@ class _KRADCFNO(KRADCBase):
             selection = self._select_states(kptlist)
 
         if if_gs:
-            super().ground_state_energy()
+            super().kernel_gs()
         else:
             self.e_can, self.v_can, self.p_can, _ = super().kernel(
                 nroots, guess=guess, kptlist=kptlist)
@@ -742,7 +741,7 @@ class KRADCIPFNO(_ChargedFNO, KRADCIP):
     truncation/correction methods are documented by _KRADCFNO.
 
     Methods:
-        Inherits kernel, ground_state_energy, make_fno and correction methods
+        Inherits kernel, kernel_gs, make_fno and correction methods
             from _KRADCFNO.
     """
 
@@ -755,7 +754,7 @@ class KRADCEAFNO(_ChargedFNO, KRADCEA):
     truncation/correction methods are documented by _KRADCFNO.
 
     Methods:
-        Inherits kernel, ground_state_energy, make_fno and correction methods
+        Inherits kernel, kernel_gs, make_fno and correction methods
             from _KRADCFNO.
     """
 
@@ -767,7 +766,7 @@ class KRADCEEFNO(_KRADCFNO, KRADCEE):
     transition densities do not supply state-specific FNO densities.
 
     Methods:
-        Inherits kernel, ground_state_energy, make_fno and correction methods
+        Inherits kernel, kernel_gs, make_fno and correction methods
             from _KRADCFNO.
     """
 

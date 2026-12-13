@@ -67,7 +67,7 @@ class KnownValues(unittest.TestCase):
         self.assertAlmostEqual(ehf2, -6.1729762695142645, 4)
 
         mykradc = adc.KRADCIP(kmf)
-        e_mp2 = mykradc.ground_state_energy()
+        e_mp2 = mykradc.kernel_gs()
         t1 = mykradc.t1
         t2 = mykradc.t2
         self.assertAlmostEqual(e_mp2, -0.11464808675651168, 4)

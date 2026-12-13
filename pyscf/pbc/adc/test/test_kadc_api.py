@@ -109,7 +109,7 @@ class DriverAPI(unittest.TestCase):
             source = source_type(mf).set(method='adc(3)',
                                          approx_trans_moments=False)
             source.chunk_size = 2
-            source.ground_state_energy()
+            source.kernel_gs()
             amplitude = np.asarray(source.t2[0]).copy()
             # Populate sector caches to detect accidental result sharing.
             source.E = source.P = np.ones((1, 1))
@@ -164,7 +164,7 @@ class DriverAPI(unittest.TestCase):
                                       '_transition_cache'):
                             self.assertFalse(hasattr(target, field), field)
             # Recomputing the source must leave old amplitudes readable.
-            source.ground_state_energy()
+            source.kernel_gs()
             for target in converted:
                 np.testing.assert_array_equal(target.t2[0], amplitude)
             # Orbital/frozen-space overrides cannot retain old amplitudes.
@@ -174,7 +174,7 @@ class DriverAPI(unittest.TestCase):
             self.assertIsNone(changed.e_corr)
 
         temporary = adc.KRADCIP(mf)
-        temporary.ground_state_energy()
+        temporary.kernel_gs()
         amplitude = np.asarray(temporary.t2[0]).copy()
         retained = adc.KRADCEA(temporary)
         source_reference = weakref.ref(temporary)
@@ -303,7 +303,7 @@ class DriverAPI(unittest.TestCase):
             with self.assertRaises(TypeError):
                 model.kernel(1, eris=object())
             with self.assertRaises(TypeError):
-                model.ground_state_energy(eris=object())
+                model.kernel_gs(eris=object())
             solve.assert_not_called()
 
         model.ref_state = ([[0]], [0])
@@ -338,7 +338,7 @@ class DriverAPI(unittest.TestCase):
         """
         for solver_type in (adc.KRADCIP, adc.KRADCEA):
             solver = solver_type(mf).set(method='adc(3)')
-            solver.ground_state_energy()
+            solver.kernel_gs()
             amplitudes = np.asarray(solver.t2[0]).copy()
             with solver.ao2mo() as eris:
                 zeroth = solver._get_adc0_ham()
@@ -549,18 +549,18 @@ class DriverAPI(unittest.TestCase):
         """
         mykradc = adc.KRADCIP(mf)
         self.assertIs(type(mykradc), adc.KRADCIP)
-        energy = mykradc.ground_state_energy()
+        energy = mykradc.kernel_gs()
         self.assertIsInstance(energy, float)
         self.assertIsNotNone(mykradc.t2[0])
         with mykradc.ao2mo() as eris:
-            self.assertIsNone(mykradc.amplitudes(eris))
+            self.assertIsNone(mykradc.compute_amplitudes(eris))
             self.assertAlmostEqual(
                 mykradc.correlation_energy(eris), energy, 12)
             amplitude = np.asarray(mykradc.t2[0]).copy()
             mykradc.correlation_energy(eris)
             np.testing.assert_array_equal(mykradc.t2[0], amplitude)
         mykradc.if_corr = False
-        self.assertEqual(mykradc.ground_state_energy(), 0.0)
+        self.assertEqual(mykradc.kernel_gs(), 0.0)
         self.assertIsNotNone(mykradc.t2[0])
 
     def test_reference_only_and_stale_results(self):
@@ -578,7 +578,7 @@ class DriverAPI(unittest.TestCase):
         for solver_type in (adc.KRADCIP, adc.KRADCEA, adc.KRADCEE):
             with self.subTest(sector=solver_type.__name__):
                 mykradc = solver_type(mf)
-                expected = mykradc.ground_state_energy()
+                expected = mykradc.kernel_gs()
                 mykradc.nroots = 2
                 mykradc.kernel(kptlist=[0])
                 self.assertEqual(mykradc.E.shape, (1, 2))
@@ -628,7 +628,7 @@ class DriverAPI(unittest.TestCase):
             fails.
         """
         mykradc = adc.KRADCIP(mf)
-        expected = mykradc.ground_state_energy()
+        expected = mykradc.kernel_gs()
         mykradcee = adc.KRADCEE(mykradc)
         with mock.patch.object(
             mykradcee, 'gen_matvec', side_effect=AssertionError('matvec built')
@@ -655,7 +655,7 @@ class DriverAPI(unittest.TestCase):
             self.assertEqual(mykradc.chunk_size, 1)
             size.assert_called_once()
         mykradc.chunk_size = 2
-        mykradc.ground_state_energy()
+        mykradc.kernel_gs()
         self.assertEqual(mykradc.chunk_size, 2)
         mykradc.chunk_size = None
         self.assertGreaterEqual(mykradc.chunk_size, 1)
@@ -684,7 +684,7 @@ class DriverAPI(unittest.TestCase):
         self.assertEqual(mykradc.method, 'adc(2)-x')
         mykradc.method = 'ADC(2)'
         self.assertEqual(mykradc.method, 'adc(2)')
-        self.assertIsInstance(mykradc.ground_state_energy(), float)
+        self.assertIsInstance(mykradc.kernel_gs(), float)
         for kptlist in ([], [-1], [mykradc.nkpts], ['0']):
             with self.assertRaises(ValueError):
                 mykradc.kernel(1, kptlist=kptlist)
@@ -697,7 +697,7 @@ class DriverAPI(unittest.TestCase):
         """
         mykradc = adc.KRADCIP(mf)
         mykradc.compute_properties = False
-        mykradc.ground_state_energy()
+        mykradc.kernel_gs()
         for solver_type in (adc.KRADCIP, adc.KRADCEA, adc.KRADCEE):
             mykradc_es = solver_type(mykradc)
             helper = 'get_init_guess'
@@ -764,7 +764,7 @@ class DriverAPI(unittest.TestCase):
             # Complex phases exercise the conjugation in C D C^dagger.
             mykradc.mo_coeff = np.asarray(mykradc.mo_coeff) * np.exp(
                 1j * np.array([0.2, -0.3, 0.7])[:len(mykradc.mo_occ[0])])
-            mykradc.ground_state_energy()
+            mykradc.kernel_gs()
             for with_frozen in (False, True):
                 with self.subTest(frozen=frozen, with_frozen=with_frozen):
                     density = mykradc.make_ref_rdm1(with_frozen=with_frozen)
@@ -1001,7 +1001,7 @@ class LoggingAPI(unittest.TestCase):
         self.assertIn(',', lines[1])
         mykradc = adc.KRADCIP(mf)
         mykradc.stdout, mykradc.verbose = io.StringIO(), 4
-        mykradc.ground_state_energy()
+        mykradc.kernel_gs()
         settings = '******** KRADCIP /'
         self.assertEqual(mykradc.stdout.getvalue().count(settings), 1)
         mykradc.kernel(1, kptlist=[0])

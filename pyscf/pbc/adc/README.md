@@ -20,6 +20,27 @@ Use `KRADCEA` for attachment or `KRADCEE` for neutral excitations. For EE,
 `kptlist` selects momentum transfers and the last two results are oscillator
 strengths and transition densities.
 
+### Ground-state entry points
+
+For a ground-state calculation with a converged KRHF object, use
+
+```python
+from pyscf.pbc.adc import KRADCBase
+
+ground = KRADCBase(kmf)
+e_corr = ground.kernel_gs()
+```
+
+The return value is the correlation energy in Hartree per primitive cell.
+The amplitudes are stored in `ground.t1` and `ground.t2`. The ordinary
+`kernel(nroots=...)` already prepares the ground state before solving for
+roots. Calling `kernel_gs()` first would repeat that work. Use `kernel(0)`
+when you also want to clear previously saved excitation results.
+
+Scripts using the earlier periodic API should replace `ground_state_energy()`
+with `kernel_gs()` and `amplitudes(eris)` with `compute_amplitudes(eris)`.
+The latter is a lower-level operation that only updates the amplitudes.
+
 ## Read the package by responsibility
 
 Start with [`__init__.py`](__init__.py) for public imports. Choose an ADC
@@ -59,7 +80,8 @@ The three modules follow the same reading order.
 
 1. `get_imds` assembles the singles block from the perturbative corrections.
 2. `get_diag` and `matvec` supply the Davidson diagonal and matrix action.
-3. `get_properties` and `get_trans_moments` connect the roots to observables.
+3. `get_trans_moments` builds transition quantities and `get_properties`
+   uses them to evaluate the observables.
 4. The class defines the configuration shapes, worker requirements and
    bindings to these functions.
 
@@ -69,6 +91,13 @@ object copies the optical settings and starts with empty caches.
 
 ### Trace a calculation
 
+Start with `kernel` in [kadc_driver.py](kadc_driver.py). It calls
+`_prepare_ground_state` in [kadc_rhf.py](kadc_rhf.py). There, `_ensure_scf`
+runs KRHF only if orbital data are missing. The driver reuses supplied MO
+integrals or calls `ao2mo`, then calls `compute_amplitudes` and
+`correlation_energy` with the same integrals.
+
+Next, `solve_kpoints` calls `get_shared_imds` once for the pending jobs.
 For IP and EA, `get_imds` builds the singles blocks for all sectors
 together. EE shares occupied and virtual corrections
 when memory allows and calls `get_imds` for each momentum transfer.
@@ -78,11 +107,12 @@ correlation energy.
 
 ```mermaid
 flowchart TD
-    start["kadc_driver.py · kernel"] --> ref["kadc_rhf.py · _compute_reference"]
-    ref --> eri["kadc_ao2mo.py · AO2MO"]
-    eri --> amp["kadc_amplitudes.py · amplitudes and correlation_energy"]
+    start["kadc_driver.py · kernel"] --> ref["kadc_rhf.py · _prepare_ground_state"]
+    ref --> eri["Reuse integrals or call ao2mo"]
+    eri --> amp["compute_amplitudes and correlation_energy"]
+    amp -->|ground state only| corr["Return e_corr"]
     amp -->|positive root count| jobs["kadc_driver.py · solve_kpoints"]
-    jobs -->|pending sectors| common["Build shared intermediates"]
+    jobs -->|pending sectors| common["get_shared_imds"]
     common -->|serial| one["kadc_driver.py · solve_kpoint"]
     common -->|parallel| workers["kadc_parallel.py · workers"]
     workers --> one
@@ -139,7 +169,7 @@ flowchart TD
 ### Trace a worker request
 
 The driver declares its required integral blocks in `_worker_blocks` and
-estimates extra memory in `_worker_extra_bytes`. The scheduler accounts
+estimates extra memory in `estimate_worker_memory`. The scheduler accounts
 for the shared arrays and Davidson vectors separately. Only EE adds
 `density_gv` and `oscillator_strength_mode` to `_worker_options` and may
 pack small density-fitted `ovvv` blocks before export. The worker reopens
@@ -324,26 +354,26 @@ Start a future `KUADCBase` directly from `KADCBase` in a separate
 restricted reference.
 
 1. Bind the reference, mesh, logging and memory settings. Call
-   `_init_solver('adc_kadc_UADC_')` for a fresh object. Implement
-   `_compute_reference(eris)` to populate amplitudes and `e_corr` and return
+   `_init_solver_settings('adc_kadc_UADC_')` for a fresh object. Implement
+   `_prepare_ground_state(eris)` to populate amplitudes and `e_corr` and return
    the integral owner. Verify `kernel(0)` first.
 2. Define a packing order for each ADC type, including mixed-spin blocks,
    and document the momentum implied by every omitted index. Implement
-   `vector_size()`, `_result_dtype()` and `_transition_shape(nroots)`.
+   `vector_size()`, `_result_dtype` and `_transition_shape(nroots)`.
    The solver allocates one common vector length across requested sectors.
    Use `_project_guess(vector, kshift)` for inactive entries in padded
    layouts. The input is a private writable vector.
 3. Set `_strength_label` on each concrete excitation driver. Implement
    `gen_matvec(kshift, imds, eris)` returning an action and diagonal in
-   identical packing order. Override `_shared_imds` for reusable tensors
+   identical packing order. Override `get_shared_imds` for reusable tensors
    and `_reset_momentum_cache` for any cached maps. The two-block helper is
    optional. The molecular `pyscf.adc.uadc_ip` packs two singles and four
    doubles spin blocks, for example.
-4. Validate the metric in `_prepare_root_vectors` and implement
+4. Use `_root_columns` to expose root vectors in the intended metric. Implement
    `get_properties(kshift, U, nroots, *, energies)`. Evaluate spin channels
    explicitly. The factor of two in restricted charged pole strengths
    assumes equivalent channels.
-5. The default `_parallel_backend()` selects serial execution. A family
+5. The default `_parallel_backend` selects serial execution. A family
    enabling workers or checkpoints must supply `settings`,
    `reference_arrays`, `worker_arrays`, `worker_count` and `solve`.
    Include every spin block and packing convention in the checkpoint

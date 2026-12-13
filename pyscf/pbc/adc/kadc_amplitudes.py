@@ -33,241 +33,209 @@ from pyscf.pbc.lib import kpts_helper
 from pyscf.pbc.mp.kmp2 import padding_k_idx
 
 
-def second_order_doubles(adc, eris, t2, ladder, out, occ, vir):
-    """Build second-order ground-state doubles in the supplied buffers.
+def compute_amplitudes(self, eris=None):
+    r"""Populate self.t1, self.t2 and the ladder intermediate.
+
+    First-order doubles use :math:`t_{ij}^{ab,(1)} =
+    (ia|jb)^*/(\epsilon_i+\epsilon_j-\epsilon_a-\epsilon_b)`.
+    Three independent k axes fix the fourth by momentum conservation.
+    ADC(3) adds second-order doubles. Ground-state singles through the
+    orders needed for the requested transition-moment approximation
+    are retained in t1; omitted orders are None.
 
     Args:
-        adc: Restricted driver defining the mesh and memory limit.
-        eris: MO integrals or density-fitting factors.
-        t2: First-order doubles with axes (ki, kj, ka, i, j, a, b).
-            Momentum conservation fixes kb.
-        ladder: Output buffer for the particle-particle ladder.
-        out: Output buffer for the second-order doubles amplitudes.
-        occ: Active occupied positions in each padded k-point block.
-        vir: Active virtual positions in each padded k-point block.
+        eris (_ChemistsERIs, optional): Active-space integral container.
 
-    Notes:
-        The batched path requires uniform unpadded orbital spaces and
-        normalized virtual integrals. The streaming path also supports
-        padded orbitals and disk-backed buffers.
+    Returns:
+        None: Results remain on the driver. Doubles are backed by the
+        scratch file owned by this instance.
+
+    Examples:
+        Create the two-k-point helium reference below; lattice vectors
+        are in Angstrom and energies are in Hartree:
+
+        >>> import numpy as np
+        >>> from pyscf.pbc import gto, scf
+        >>> from pyscf.pbc.adc import KRADCBase
+        >>> cell = gto.M(
+        ...     atom='He 0 0 0',
+        ...     a=np.eye(3) * 3,
+        ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
+        ...     verbose=0)
+        >>> kmf = scf.KRHF(
+        ...     cell, cell.make_kpts([1, 1, 2]),
+        ...     exxdiv=None).density_fit().run()
+        >>> mykradcbase = KRADCBase(kmf)
+        >>> with mykradcbase.ao2mo() as eris:
+        ...     mykradcbase.compute_amplitudes(eris)
+        ...     print(mykradcbase.t2[0].shape)
+        (2, 2, 2, 1, 1, 1, 1)
     """
-    n, o, v = adc.nkpts, adc.nocc, adc.nvir
-    # Includes stored blocks, two gathered operands, maps and intermediates.
-    budget = n**3 * (t2.dtype.itemsize * (8*o**2*v**2 + 3*(o**4 + v**4)) + 128)
-    if (budget < (adc.max_memory - lib.current_memory()[0]) * 1e6 and
-            all(len(x) == o for x in occ) and all(len(x) == v for x in vir)
-            and hasattr(eris, 'vvvv_kpoint_normalized')):
-        _batched(adc, eris, np.asarray(t2), ladder, out)
-    else:
-        _stream(adc, eris, t2, ladder, out, occ, vir)
+    if eris is None:
+        eris = self.ao2mo()
 
+    cput0 = (time.process_time(), time.time())
+    log = logger.Logger(self.stdout, self.verbose)
 
-def _batched(adc, eris, t2, ladder, out):
-    """Fix ki and contract a batch p=(kj,ka) over internal momentum x.
+    nmo = self.nmo
+    nocc = self.nocc
+    nvir = nmo - nocc
+    nkpts = self.nkpts
 
-    The independent momenta of a stored amplitude are (ki,kj,ka). A
-    particle-particle integral is indexed by (kc,kd,ka). Reconstruct it
-    only once across all occupied momenta, including for DF references.
-    """
-    n = adc.nkpts
-    conserve = adc.khelper.kconserv
-    oooo, oovv, ovvo = map(np.asarray, (eris.oooo, eris.oovv, eris.ovvo))
-    if eris.vvvv is None:
-        blocks = eris.vvvv_kpoint_normalized
-        vvvv = np.empty(blocks.shape, dtype=blocks.dtype)
-        for triple in np.ndindex(blocks.shape[:3]):
-            vvvv[triple] = blocks[triple]
-    else:
-        vvvv = np.asarray(eris.vvvv)
+    # Release the scratch storage from the previous kernel call.
+    self._close_amp_scratch()
 
-    madelung = (0 if adc.exxdiv is None
-                else tools.madelung(adc.cell, adc.kpts))
-    kj, ka = np.indices((n, n)).reshape(2, -1, 1)
-    kk = np.arange(n)[None, :]
-    shape = t2.shape[1:]
-    for ki in range(n):
-        kb = conserve[ki, ka, kj]
-        # kk plays the role of kc in the particle-particle ladder.
-        kd = conserve[ki, kk, kj]
-        block = np.einsum('pxijcd,pxcdab->pijab', t2[ki, kj, kk],
-                          vvvv[kk, kd, ka].conj())
-        ladder[ki] = block.reshape(shape)
-        if madelung:
-            block -= 2 * madelung * t2[ki].reshape(block.shape)
+    # Save first-order doubles in momentum-resolved disk storage.
+    self._amp_storage = _AmplitudeStorage()
+    tf, f = self._amp_storage.temporary_file, self._amp_storage.file
+    # Keep scratch storage alive for solvers sharing these amplitudes.
+    self._amp_h5file = f
+    self._amp_tmpfile = tf
+    t2_1 = f.create_dataset(
+        't2_1',
+        (nkpts, nkpts, nkpts, nocc, nocc, nvir, nvir),
+        dtype=eris.ovov.dtype)
 
-        # Direct and exchange terms share particle momenta.
-        kc = conserve[ki, ka, kk]
-        block -= np.einsum('pxkjbc,pxkica->pijab', oovv[kk, kj, kb],
-                           t2[kk, ki, kc])
-        block += np.einsum('pxkcbj,pxkica->pijab', ovvo[kk, kc, kb],
-                           2*t2[kk, ki, kc] - t2[ki, kk, kc].swapaxes(2, 3))
-        kc = conserve[kk, ka, kj]
-        block -= np.einsum('pxkibc,pxjkca->pijab', oovv[kk, ki, kb],
-                           t2[kj, kk, kc])
-        kc = conserve[ka, kj, kk]
-        block -= np.einsum('pxkjac,pxikcb->pijab', oovv[kk, kj, ka],
-                           t2[ki, kk, kc])
-        kc = conserve[ka, ki, kk]
-        block -= np.einsum('pxkiac,pxkjcb->pijab', oovv[kk, ki, ka],
-                           t2[kk, kj, kc])
-        block += np.einsum('pxkcai,pxkjcb->pijab', ovvo[kk, kc, ka],
-                           2*t2[kk, kj, kc] - t2[kj, kk, kc].swapaxes(2, 3))
-        kl = conserve[kj, kk, ki]
-        block += np.einsum('pxkilj,pxklab->pijab', oooo[kk, ki, kl],
-                           t2[kk, kl, ka])
+    mo_e_o, mo_e_v = self.e_occ, self.e_vir
 
-        eia = adc.e_occ[ki, :, None] - adc.e_vir[None, :, None, :]
-        eb = adc.e_vir[kb.reshape(n, n)]
-        ejb = adc.e_occ[:, None, :, None] - eb[:, :, None]
-        out[ki] = block.reshape(shape) / (eia[:, :, :, None, :, None]
-                                          + ejb[:, :, None, :, None, :])
+    # Locate occupied and virtual elements that are not padding.
+    nonzero_opadding, nonzero_vpadding = padding_k_idx(self, kind='split')
 
+    _first_order_doubles(self, eris, t2_1, nonzero_opadding, nonzero_vpadding)
 
-def _stream(adc, eris, t2_1, t2_1_vvvv, t2_2, nonzero_opadding,
-            nonzero_vpadding):
-    """Retain block-wise disk access and padding sentinels for large meshes."""
-    nkpts, nocc, nvir = adc.nkpts, adc.nocc, adc.nvir
-    kconserv = adc.khelper.kconserv
-    mo_e_o, mo_e_v = adc.e_occ, adc.e_vir
-    eris_oooo = eris.oooo
-    eris_ovvo = eris.ovvo
-    eris_oovv = eris.oovv
+    cput0 = log.timer_debug1(
+        'Completed t2_1 amplitude calculation', *cput0)
 
-    # Store the particle-particle ladder for reuse in higher orders.
-    for ka, kb, kc in kpts_helper.loop_kkk(nkpts):
-        kd = kconserv[ka, kc, kb]
+    t1_2 = None
+    if self.approx_trans_moments is False or self.method == "adc(3)":
+        # Build second-order singles from the first-order doubles.
+        t1_2 = np.zeros((nkpts, nocc, nvir), dtype=t2_1.dtype)
+        _second_order_singles(self, eris, t2_1, t1_2)
         for ki in range(nkpts):
-            kj = kconserv[ka, ki, kb]
-            if isinstance(eris.vvvv, np.ndarray):
-                amplitude = t2_1[ki, kj, kc].reshape(
-                    nocc * nocc, nvir * nvir)
-                integral = eris.vvvv[kc, kd, ka].reshape(
-                    nvir * nvir, nvir * nvir)
-                t2_1_vvvv[ki, kj, ka] += (
-                    amplitude @ integral.conj()).reshape(
-                    nocc, nocc, nvir, nvir)
-            elif eris.vvvv is None:
-                t2_1_vvvv[ki, kj, ka] += adc._contract_ladder(
-                    t2_1[ki, kj, kc], eris.Lvv, ka, kb, kc)
-            else:
-                t2_1_vvvv[ki, kj, ka] += adc._contract_ladder(
-                    t2_1[ki, kj, kc], eris.vvvv, kc, kd, ka)
+            ka = ki
+            eia = _get_epq(
+                [0, nocc, ki, mo_e_o, nonzero_opadding],
+                [0, nvir, ka, mo_e_v, nonzero_vpadding],
+                fac=[1.0, -1.0])
+            t1_2[ki] = t1_2[ki] / eia
 
-    if adc.exxdiv is not None:
-        madelung = tools.madelung(adc.cell, adc.kpts)
-    for ki, kj, ka in kpts_helper.loop_kkk(nkpts):
-        amplitude = t2_1_vvvv[ki, kj, ka]
-        if adc.exxdiv is not None:
-            amplitude -= 2.0 * madelung * t2_1[ki, kj, ka]
-        for kk in range(nkpts):
+        cput0 = log.timer_debug1(
+            'Completed t1_2 amplitude calculation', *cput0)
 
-            kc = kconserv[ki, ka, kk]
-            kb = kconserv[kj, kk, kc]
-            amplitude -= einsum(
-                'kjbc,kica->ijab',
-                eris_oovv[kk, kj, kb], t2_1[kk, ki, kc])
+    t2_2 = None
+    t1_3 = None
+    t2_1_vvvv = None
 
-            kc = kconserv[kk, ka, kj]
-            kb = kconserv[ki, kk, kc]
-            amplitude -= einsum(
-                'kibc,jkca->ijab',
-                eris_oovv[kk, ki, kb], t2_1[kj, kk, kc])
+    if self._needs_t2_2:
+        # Build second-order doubles and retain the virtual ladder.
+        t2_1_vvvv = f.create_dataset(
+            't2_1_vvvv',
+            (nkpts, nkpts, nkpts, nocc, nocc, nvir, nvir),
+            dtype=eris.ovov.dtype)
+        t2_2 = f.create_dataset(
+            't2_2',
+            (nkpts, nkpts, nkpts, nocc, nocc, nvir, nvir),
+            dtype=eris.ovov.dtype)
+        second_order_doubles(
+            self, eris, t2_1, t2_1_vvvv, t2_2,
+            nonzero_opadding, nonzero_vpadding)
 
-            kc = kconserv[ka, kj, kk]
-            kb = kconserv[ki, kc, kk]
-            amplitude -= einsum(
-                'kjac,ikcb->ijab',
-                eris_oovv[kk, kj, ka], t2_1[ki, kk, kc])
+        cput0 = log.timer_debug1(
+            'Completed t2_2 amplitude calculation', *cput0)
 
-            kc = kconserv[ka, ki, kk]
-            kb = kconserv[kk, kc, kj]
-            amplitude -= einsum(
-                'kiac,kjcb->ijab',
-                eris_oovv[kk, ki, ka], t2_1[kk, kj, kc])
+        # Exact third-order transition moments also need third-order
+        # singles.
+        if (self.method == "adc(3)"
+                and self.approx_trans_moments is False):
+            context = MomentumContractions(
+                self, eris, t1=(t1_2, None), t2=(t2_1, t2_2))
+            t1_3 = np.zeros_like(t1_2)
+            for ki in range(nkpts):
+                for term in SINGLES_AMPLITUDES_3:
+                    value = context.contract(
+                        term, {'i': ki, 'a': ki}, (1, -1))
+                    if value is not None:
+                        t1_3[ki] += value
+                denominator = _get_epq(
+                    [0, nocc, ki, mo_e_o, nonzero_opadding],
+                    [0, nvir, ki, mo_e_v, nonzero_vpadding],
+                    fac=[1.0, -1.0])
+                t1_3[ki] /= denominator
 
-        for kl in range(nkpts):
-            kk = kconserv[kj, kl, ki]
-            amplitude += einsum(
-                'kilj,klab->ijab',
-                eris_oooo[kk, ki, kl], t2_1[kk, kl, ka])
-
-        for kk in range(nkpts):
-
-            kc = kconserv[ki, ka, kk]
-            kb = kconserv[kc, kk, kj]
-
-            amplitude += 2 * einsum(
-                'kcbj,kica->ijab',
-                eris_ovvo[kk, kc, kb], t2_1[kk, ki, kc])
-            kc = kconserv[kk, ka, ki]
-            amplitude -= einsum(
-                'kcbj,ikca->ijab',
-                eris_ovvo[kk, kc, kb], t2_1[ki, kk, kc])
-
-            kc = kconserv[kk, ki, ka]
-            kb = kconserv[kk, kj, kc]
-            amplitude += 2 * einsum(
-                'kcai,kjcb->ijab',
-                eris_ovvo[kk, kc, ka], t2_1[kk, kj, kc])
-
-            kc = kconserv[kk, ki, ka]
-            kb = kconserv[kj, kk, kc]
-            amplitude -= einsum(
-                'kcai,jkcb->ijab',
-                eris_ovvo[kk, kc, ka], t2_1[kj, kk, kc])
-
-        kb = kconserv[ki, ka, kj]
-        eia = _get_epq(
-            [0, nocc, ki, mo_e_o, nonzero_opadding],
-            [0, nvir, ka, mo_e_v, nonzero_vpadding],
-            fac=[1.0, -1.0])
-
-        ejb = _get_epq(
-            [0, nocc, kj, mo_e_o, nonzero_opadding],
-            [0, nvir, kb, mo_e_v, nonzero_vpadding],
-            fac=[1.0, -1.0])
-        eijab = eia[:, None, :, None] + ejb[:, None, :]
-
-        t2_2[ki, kj, ka] = amplitude / eijab
+    self.t1 = (t1_2, t1_3)
+    self.t2 = (t2_1, t2_2)
+    self.imds.t2_1_vvvv = t2_1_vvvv
 
 
-class _AmplitudeStorage:
-    r"""Own the HDF5 scratch arrays shared by converted periodic ADC objects.
+def correlation_energy(self, eris=None):
+    r"""Contract doubles with integrals and store the correlation energy.
 
-    ADC instances keep a reference to this owner rather than closing another
-    object's arrays. Storage is released when the last owner reference is
-    dropped, including after a source ADC recomputes its amplitudes.
+    With the stored, k-normalized integrals,
 
-    Methods:
-        __init__: Open the temporary amplitude file.
-        __del__: Release the file when its last owner exits.
+    .. math::
+        E_c = N_k^{-1} \sum_{k_i k_j k_a,ijab}
+        t_{ij}^{ab} [2(ia|jb) - (ja|ib)].
+
+    ADC(2)/ADC(2)-x use first-order doubles; ADC(3) also includes their
+    second-order correction. Only one orbital block is read at a time.
+
+    Args:
+        eris (_ChemistsERIs, optional): Active-space integrals. If
+            amplitudes are absent they are computed first. With
+            if_corr=False, the stored and returned contribution is zero.
+
+    Returns:
+        float: Correlation energy in Hartree per primitive cell.
+
+    Examples:
+        Create the two-k-point helium reference below; lattice vectors
+        are in Angstrom and energies are in Hartree:
+
+        >>> import numpy as np
+        >>> from pyscf.pbc import gto, scf
+        >>> from pyscf.pbc.adc import KRADCBase
+        >>> cell = gto.M(
+        ...     atom='He 0 0 0',
+        ...     a=np.eye(3) * 3,
+        ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
+        ...     verbose=0)
+        >>> kmf = scf.KRHF(
+        ...     cell, cell.make_kpts([1, 1, 2]),
+        ...     exxdiv=None).density_fit().run()
+        >>> mykradcbase = KRADCBase(kmf)
+        >>> with mykradcbase.ao2mo() as eris:
+        ...     mykradcbase.compute_amplitudes(eris)
+        ...     energy = mykradcbase.correlation_energy(eris)
+        >>> round(energy, 8)
+        -0.00416766
     """
-
-    def __init__(self):
-        r"""Open an anonymous scratch file and its HDF5 array container.
-
-        Attributes:
-            temporary_file: Binary temporary file removed on close.
-            file (h5py.File): Array storage; datasets remain valid while this
-                owner is retained by at least one ADC instance.
-        """
-        self.temporary_file = tempfile.TemporaryFile()
-        self.file = h5py.File(self.temporary_file, 'a')
-
-    def __del__(self):
-        r"""Close scratch handles after the last ADC releases this owner.
-
-        Returns:
-            None: Already-closed or partially initialized handles are ignored
-            so cleanup is safe during exception handling and interpreter exit.
-        """
-        for name in ('file', 'temporary_file'):
-            handle = getattr(self, name, None)
-            if handle is not None:
-                try:
-                    handle.close()
-                except (AttributeError, OSError, ValueError):
-                    pass
+    if eris is None:
+        eris = self.ao2mo()
+    if self.t2 is None:
+        self.compute_amplitudes(eris)
+    if not self.if_corr:
+        self.e_corr = 0.0
+        return self.e_corr
+    # Sum direct and exchange contractions over conserving k triples.
+    energy = 0.0
+    available = (self.max_memory - lib.current_memory()[0]) * 1e6
+    if 4 * self.t2[0].nbytes < available:
+        amplitude = np.asarray(self.t2[0])
+        if self.method == 'adc(3)':
+            amplitude = amplitude + self.t2[1][:]
+        ovov = np.asarray(eris.ovov)
+        energy = 2 * np.einsum('xyzijab,xzyiajb->', amplitude, ovov)
+        energy -= np.einsum('xyzijab,yzxjaib->', amplitude, ovov)
+        self.e_corr = float(energy.real / self.nkpts)
+        return self.e_corr
+    for ki, kj, ka in kpts_helper.loop_kkk(self.nkpts):
+        amplitude = self.t2[0][ki, kj, ka]
+        if self.method == 'adc(3)':
+            amplitude = amplitude + self.t2[1][ki, kj, ka]
+        energy += 2 * einsum('ijab,iajb', amplitude, eris.ovov[ki, ka, kj])
+        energy -= einsum('ijab,jaib', amplitude, eris.ovov[kj, ka, ki])
+    self.e_corr = float(energy.real / self.nkpts)
+    return self.e_corr
 
 
 def _first_order_doubles(self, eris, t2_1, nonzero_opadding, nonzero_vpadding):
@@ -440,222 +408,202 @@ def _stream_singles(self, eris, t2_1, t1_2):
                     eris_ovoo[kk, kc, kl], t2_1[kk, kl, ka])
 
 
-def amplitudes(self, eris=None):
-    r"""Populate self.t1, self.t2 and the ladder intermediate.
-
-    First-order doubles use :math:`t_{ij}^{ab,(1)} =
-    (ia|jb)^*/(\epsilon_i+\epsilon_j-\epsilon_a-\epsilon_b)`.
-    Three independent k axes fix the fourth by momentum conservation.
-    ADC(3) adds second-order doubles. Ground-state singles through the
-    orders needed for the requested transition-moment approximation
-    are retained in t1; omitted orders are None.
+def second_order_doubles(adc, eris, t2, ladder, out, occ, vir):
+    """Build second-order ground-state doubles in the supplied buffers.
 
     Args:
-        eris (_ChemistsERIs, optional): Active-space integral container.
+        adc: Restricted driver defining the mesh and memory limit.
+        eris: MO integrals or density-fitting factors.
+        t2: First-order doubles with axes (ki, kj, ka, i, j, a, b).
+            Momentum conservation fixes kb.
+        ladder: Output buffer for the particle-particle ladder.
+        out: Output buffer for the second-order doubles amplitudes.
+        occ: Active occupied positions in each padded k-point block.
+        vir: Active virtual positions in each padded k-point block.
 
-    Returns:
-        None: Results remain on the driver. Doubles are backed by the
-        scratch file owned by this instance.
-
-    Examples:
-        Create the two-k-point helium reference below; lattice vectors
-        are in Angstrom and energies are in Hartree:
-
-        >>> import numpy as np
-        >>> from pyscf.pbc import gto, scf
-        >>> from pyscf.pbc.adc import KRADCBase
-        >>> cell = gto.M(
-        ...     atom='He 0 0 0',
-        ...     a=np.eye(3) * 3,
-        ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
-        ...     verbose=0)
-        >>> kmf = scf.KRHF(
-        ...     cell, cell.make_kpts([1, 1, 2]),
-        ...     exxdiv=None).density_fit().run()
-        >>> mykradcbase = KRADCBase(kmf)
-        >>> with mykradcbase.ao2mo() as eris:
-        ...     mykradcbase.amplitudes(eris)
-        ...     print(mykradcbase.t2[0].shape)
-        (2, 2, 2, 1, 1, 1, 1)
+    Notes:
+        The batched path requires uniform unpadded orbital spaces and
+        normalized virtual integrals. The streaming path also supports
+        padded orbitals and disk-backed buffers.
     """
-    if eris is None:
-        eris = self.ao2mo()
+    n, o, v = adc.nkpts, adc.nocc, adc.nvir
+    # Includes stored blocks, two gathered operands, maps and intermediates.
+    budget = n**3 * (t2.dtype.itemsize * (8*o**2*v**2 + 3*(o**4 + v**4)) + 128)
+    if (budget < (adc.max_memory - lib.current_memory()[0]) * 1e6 and
+            all(len(x) == o for x in occ) and all(len(x) == v for x in vir)
+            and hasattr(eris, 'vvvv_kpoint_normalized')):
+        _batched_doubles(adc, eris, np.asarray(t2), ladder, out)
+    else:
+        _stream_doubles(adc, eris, t2, ladder, out, occ, vir)
 
-    cput0 = (time.process_time(), time.time())
-    log = logger.Logger(self.stdout, self.verbose)
 
-    nmo = self.nmo
-    nocc = self.nocc
-    nvir = nmo - nocc
-    nkpts = self.nkpts
+def _batched_doubles(adc, eris, t2, ladder, out):
+    """Fix ki and contract a batch p=(kj,ka) over internal momentum x.
 
-    # Release the scratch storage from the previous kernel call.
-    self._close_amp_scratch()
+    The independent momenta of a stored amplitude are (ki,kj,ka). A
+    particle-particle integral is indexed by (kc,kd,ka). Reconstruct it
+    only once across all occupied momenta, including for DF references.
+    """
+    n = adc.nkpts
+    conserve = adc.khelper.kconserv
+    oooo, oovv, ovvo = map(np.asarray, (eris.oooo, eris.oovv, eris.ovvo))
+    if eris.vvvv is None:
+        blocks = eris.vvvv_kpoint_normalized
+        vvvv = np.empty(blocks.shape, dtype=blocks.dtype)
+        for triple in np.ndindex(blocks.shape[:3]):
+            vvvv[triple] = blocks[triple]
+    else:
+        vvvv = np.asarray(eris.vvvv)
 
-    # Save first-order doubles in momentum-resolved disk storage.
-    self._amp_storage = _AmplitudeStorage()
-    tf, f = self._amp_storage.temporary_file, self._amp_storage.file
-    # Keep scratch storage alive for solvers sharing these amplitudes.
-    self._amp_h5file = f
-    self._amp_tmpfile = tf
-    t2_1 = f.create_dataset(
-        't2_1',
-        (nkpts, nkpts, nkpts, nocc, nocc, nvir, nvir),
-        dtype=eris.ovov.dtype)
+    madelung = (0 if adc.exxdiv is None
+                else tools.madelung(adc.cell, adc.kpts))
+    kj, ka = np.indices((n, n)).reshape(2, -1, 1)
+    kk = np.arange(n)[None, :]
+    shape = t2.shape[1:]
+    for ki in range(n):
+        kb = conserve[ki, ka, kj]
+        # kk plays the role of kc in the particle-particle ladder.
+        kd = conserve[ki, kk, kj]
+        block = np.einsum('pxijcd,pxcdab->pijab', t2[ki, kj, kk],
+                          vvvv[kk, kd, ka].conj())
+        ladder[ki] = block.reshape(shape)
+        if madelung:
+            block -= 2 * madelung * t2[ki].reshape(block.shape)
 
-    mo_e_o, mo_e_v = self.e_occ, self.e_vir
+        # Direct and exchange terms share particle momenta.
+        kc = conserve[ki, ka, kk]
+        block -= np.einsum('pxkjbc,pxkica->pijab', oovv[kk, kj, kb],
+                           t2[kk, ki, kc])
+        block += np.einsum('pxkcbj,pxkica->pijab', ovvo[kk, kc, kb],
+                           2*t2[kk, ki, kc] - t2[ki, kk, kc].swapaxes(2, 3))
+        kc = conserve[kk, ka, kj]
+        block -= np.einsum('pxkibc,pxjkca->pijab', oovv[kk, ki, kb],
+                           t2[kj, kk, kc])
+        kc = conserve[ka, kj, kk]
+        block -= np.einsum('pxkjac,pxikcb->pijab', oovv[kk, kj, ka],
+                           t2[ki, kk, kc])
+        kc = conserve[ka, ki, kk]
+        block -= np.einsum('pxkiac,pxkjcb->pijab', oovv[kk, ki, ka],
+                           t2[kk, kj, kc])
+        block += np.einsum('pxkcai,pxkjcb->pijab', ovvo[kk, kc, ka],
+                           2*t2[kk, kj, kc] - t2[kj, kk, kc].swapaxes(2, 3))
+        kl = conserve[kj, kk, ki]
+        block += np.einsum('pxkilj,pxklab->pijab', oooo[kk, ki, kl],
+                           t2[kk, kl, ka])
 
-    # Locate occupied and virtual elements that are not padding.
-    nonzero_opadding, nonzero_vpadding = padding_k_idx(self, kind='split')
+        eia = adc.e_occ[ki, :, None] - adc.e_vir[None, :, None, :]
+        eb = adc.e_vir[kb.reshape(n, n)]
+        ejb = adc.e_occ[:, None, :, None] - eb[:, :, None]
+        out[ki] = block.reshape(shape) / (eia[:, :, :, None, :, None]
+                                          + ejb[:, :, None, :, None, :])
 
-    _first_order_doubles(self, eris, t2_1, nonzero_opadding, nonzero_vpadding)
 
-    cput0 = log.timer_debug1(
-        'Completed t2_1 amplitude calculation', *cput0)
+def _stream_doubles(adc, eris, t2_1, t2_1_vvvv, t2_2, nonzero_opadding,
+                    nonzero_vpadding):
+    """Retain block-wise disk access and padding sentinels for large meshes."""
+    nkpts, nocc, nvir = adc.nkpts, adc.nocc, adc.nvir
+    kconserv = adc.khelper.kconserv
+    mo_e_o, mo_e_v = adc.e_occ, adc.e_vir
+    eris_oooo = eris.oooo
+    eris_ovvo = eris.ovvo
+    eris_oovv = eris.oovv
 
-    t1_2 = None
-    if self.approx_trans_moments is False or self.method == "adc(3)":
-        # Build second-order singles from the first-order doubles.
-        t1_2 = np.zeros((nkpts, nocc, nvir), dtype=t2_1.dtype)
-        _second_order_singles(self, eris, t2_1, t1_2)
+    # Store the particle-particle ladder for reuse in higher orders.
+    for ka, kb, kc in kpts_helper.loop_kkk(nkpts):
+        kd = kconserv[ka, kc, kb]
         for ki in range(nkpts):
-            ka = ki
-            eia = _get_epq(
-                [0, nocc, ki, mo_e_o, nonzero_opadding],
-                [0, nvir, ka, mo_e_v, nonzero_vpadding],
-                fac=[1.0, -1.0])
-            t1_2[ki] = t1_2[ki] / eia
+            kj = kconserv[ka, ki, kb]
+            if isinstance(eris.vvvv, np.ndarray):
+                amplitude = t2_1[ki, kj, kc].reshape(
+                    nocc * nocc, nvir * nvir)
+                integral = eris.vvvv[kc, kd, ka].reshape(
+                    nvir * nvir, nvir * nvir)
+                t2_1_vvvv[ki, kj, ka] += (
+                    amplitude @ integral.conj()).reshape(
+                    nocc, nocc, nvir, nvir)
+            elif eris.vvvv is None:
+                t2_1_vvvv[ki, kj, ka] += adc._contract_ladder(
+                    t2_1[ki, kj, kc], eris.Lvv, ka, kb, kc)
+            else:
+                t2_1_vvvv[ki, kj, ka] += adc._contract_ladder(
+                    t2_1[ki, kj, kc], eris.vvvv, kc, kd, ka)
 
-        cput0 = log.timer_debug1(
-            'Completed t1_2 amplitude calculation', *cput0)
+    if adc.exxdiv is not None:
+        madelung = tools.madelung(adc.cell, adc.kpts)
+    for ki, kj, ka in kpts_helper.loop_kkk(nkpts):
+        amplitude = t2_1_vvvv[ki, kj, ka]
+        if adc.exxdiv is not None:
+            amplitude -= 2.0 * madelung * t2_1[ki, kj, ka]
+        for kk in range(nkpts):
 
-    t2_2 = None
-    t1_3 = None
-    t2_1_vvvv = None
+            kc = kconserv[ki, ka, kk]
+            kb = kconserv[kj, kk, kc]
+            amplitude -= einsum(
+                'kjbc,kica->ijab',
+                eris_oovv[kk, kj, kb], t2_1[kk, ki, kc])
 
-    if self._needs_t2_2:
-        # Build second-order doubles and retain the virtual ladder.
-        t2_1_vvvv = f.create_dataset(
-            't2_1_vvvv',
-            (nkpts, nkpts, nkpts, nocc, nocc, nvir, nvir),
-            dtype=eris.ovov.dtype)
-        t2_2 = f.create_dataset(
-            't2_2',
-            (nkpts, nkpts, nkpts, nocc, nocc, nvir, nvir),
-            dtype=eris.ovov.dtype)
-        second_order_doubles(
-            self, eris, t2_1, t2_1_vvvv, t2_2,
-            nonzero_opadding, nonzero_vpadding)
+            kc = kconserv[kk, ka, kj]
+            kb = kconserv[ki, kk, kc]
+            amplitude -= einsum(
+                'kibc,jkca->ijab',
+                eris_oovv[kk, ki, kb], t2_1[kj, kk, kc])
 
-        cput0 = log.timer_debug1(
-            'Completed t2_2 amplitude calculation', *cput0)
+            kc = kconserv[ka, kj, kk]
+            kb = kconserv[ki, kc, kk]
+            amplitude -= einsum(
+                'kjac,ikcb->ijab',
+                eris_oovv[kk, kj, ka], t2_1[ki, kk, kc])
 
-        # Exact third-order transition moments also need third-order
-        # singles.
-        if (self.method == "adc(3)"
-                and self.approx_trans_moments is False):
-            context = MomentumContractions(
-                self, eris, t1=(t1_2, None), t2=(t2_1, t2_2))
-            t1_3 = np.zeros_like(t1_2)
-            for ki in range(nkpts):
-                for term in SINGLES_AMPLITUDES_3:
-                    value = context.contract(
-                        term, {'i': ki, 'a': ki}, (1, -1))
-                    if value is not None:
-                        t1_3[ki] += value
-                denominator = _get_epq(
-                    [0, nocc, ki, mo_e_o, nonzero_opadding],
-                    [0, nvir, ki, mo_e_v, nonzero_vpadding],
-                    fac=[1.0, -1.0])
-                t1_3[ki] /= denominator
+            kc = kconserv[ka, ki, kk]
+            kb = kconserv[kk, kc, kj]
+            amplitude -= einsum(
+                'kiac,kjcb->ijab',
+                eris_oovv[kk, ki, ka], t2_1[kk, kj, kc])
 
-    self.t1 = (t1_2, t1_3)
-    self.t2 = (t2_1, t2_2)
-    self.imds.t2_1_vvvv = t2_1_vvvv
+        for kl in range(nkpts):
+            kk = kconserv[kj, kl, ki]
+            amplitude += einsum(
+                'kilj,klab->ijab',
+                eris_oooo[kk, ki, kl], t2_1[kk, kl, ka])
 
+        for kk in range(nkpts):
 
-def correlation_energy(self, eris=None):
-    r"""Contract doubles with integrals and store the correlation energy.
+            kc = kconserv[ki, ka, kk]
+            kb = kconserv[kc, kk, kj]
 
-    With the stored, k-normalized integrals,
+            amplitude += 2 * einsum(
+                'kcbj,kica->ijab',
+                eris_ovvo[kk, kc, kb], t2_1[kk, ki, kc])
+            kc = kconserv[kk, ka, ki]
+            amplitude -= einsum(
+                'kcbj,ikca->ijab',
+                eris_ovvo[kk, kc, kb], t2_1[ki, kk, kc])
 
-    .. math::
-        E_c = N_k^{-1} \sum_{k_i k_j k_a,ijab}
-        t_{ij}^{ab} [2(ia|jb) - (ja|ib)].
+            kc = kconserv[kk, ki, ka]
+            kb = kconserv[kk, kj, kc]
+            amplitude += 2 * einsum(
+                'kcai,kjcb->ijab',
+                eris_ovvo[kk, kc, ka], t2_1[kk, kj, kc])
 
-    ADC(2)/ADC(2)-x use first-order doubles; ADC(3) also includes their
-    second-order correction. Only one orbital block is read at a time.
+            kc = kconserv[kk, ki, ka]
+            kb = kconserv[kj, kk, kc]
+            amplitude -= einsum(
+                'kcai,jkcb->ijab',
+                eris_ovvo[kk, kc, ka], t2_1[kj, kk, kc])
 
-    Args:
-        eris (_ChemistsERIs, optional): Active-space integrals. If
-            amplitudes are absent they are computed first. With
-            if_corr=False, the stored and returned contribution is zero.
+        kb = kconserv[ki, ka, kj]
+        eia = _get_epq(
+            [0, nocc, ki, mo_e_o, nonzero_opadding],
+            [0, nvir, ka, mo_e_v, nonzero_vpadding],
+            fac=[1.0, -1.0])
 
-    Returns:
-        float: Correlation energy in Hartree per primitive cell.
+        ejb = _get_epq(
+            [0, nocc, kj, mo_e_o, nonzero_opadding],
+            [0, nvir, kb, mo_e_v, nonzero_vpadding],
+            fac=[1.0, -1.0])
+        eijab = eia[:, None, :, None] + ejb[:, None, :]
 
-    Examples:
-        Create the two-k-point helium reference below; lattice vectors
-        are in Angstrom and energies are in Hartree:
-
-        >>> import numpy as np
-        >>> from pyscf.pbc import gto, scf
-        >>> from pyscf.pbc.adc import KRADCBase
-        >>> cell = gto.M(
-        ...     atom='He 0 0 0',
-        ...     a=np.eye(3) * 3,
-        ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
-        ...     verbose=0)
-        >>> kmf = scf.KRHF(
-        ...     cell, cell.make_kpts([1, 1, 2]),
-        ...     exxdiv=None).density_fit().run()
-        >>> mykradcbase = KRADCBase(kmf)
-        >>> with mykradcbase.ao2mo() as eris:
-        ...     mykradcbase.amplitudes(eris)
-        ...     energy = mykradcbase.correlation_energy(eris)
-        >>> round(energy, 8)
-        -0.00416766
-    """
-    if eris is None:
-        eris = self.ao2mo()
-    if self.t2 is None:
-        self.amplitudes(eris)
-    if not self.if_corr:
-        self.e_corr = 0.0
-        return self.e_corr
-    # Sum direct and exchange contractions over conserving k triples.
-    energy = 0.0
-    available = (self.max_memory - lib.current_memory()[0]) * 1e6
-    if 4 * self.t2[0].nbytes < available:
-        amplitude = np.asarray(self.t2[0])
-        if self.method == 'adc(3)':
-            amplitude = amplitude + self.t2[1][:]
-        ovov = np.asarray(eris.ovov)
-        energy = 2 * np.einsum('xyzijab,xzyiajb->', amplitude, ovov)
-        energy -= np.einsum('xyzijab,yzxjaib->', amplitude, ovov)
-        self.e_corr = float(energy.real / self.nkpts)
-        return self.e_corr
-    for ki, kj, ka in kpts_helper.loop_kkk(self.nkpts):
-        amplitude = self.t2[0][ki, kj, ka]
-        if self.method == 'adc(3)':
-            amplitude = amplitude + self.t2[1][ki, kj, ka]
-        energy += 2 * einsum('ijab,iajb', amplitude, eris.ovov[ki, ka, kj])
-        energy -= einsum('ijab,jaib', amplitude, eris.ovov[kj, ka, ki])
-    self.e_corr = float(energy.real / self.nkpts)
-    return self.e_corr
-
-
-def _close_amp_scratch(self):
-    r"""Release this instance's references to shared amplitude storage.
-
-    Returns:
-        None: Scratch storage closes after its last ADC owner releases it.
-        Converted objects retain valid amplitudes when the source reruns
-        or is deleted. Repeated cleanup is harmless.
-    """
-    self.__dict__.pop('_amp_h5file', None)
-    self.__dict__.pop('_amp_tmpfile', None)
-    self.__dict__.pop('_amp_storage', None)
+        t2_2[ki, kj, ka] = amplitude / eijab
 
 
 def _contract_ladder(self, t_amp, vvvv, ka, kb, kc):
@@ -717,6 +665,58 @@ def _contract_ladder(self, t_amp, vvvv, ka, kb, kc):
             a += k
 
     return t
+
+
+class _AmplitudeStorage:
+    r"""Own the HDF5 scratch arrays shared by converted periodic ADC objects.
+
+    ADC instances keep a reference to this owner rather than closing another
+    object's arrays. Storage is released when the last owner reference is
+    dropped, including after a source ADC recomputes its amplitudes.
+
+    Methods:
+        __init__: Open the temporary amplitude file.
+        __del__: Release the file when its last owner exits.
+    """
+
+    def __init__(self):
+        r"""Open an anonymous scratch file and its HDF5 array container.
+
+        Attributes:
+            temporary_file: Binary temporary file removed on close.
+            file (h5py.File): Array storage; datasets remain valid while this
+                owner is retained by at least one ADC instance.
+        """
+        self.temporary_file = tempfile.TemporaryFile()
+        self.file = h5py.File(self.temporary_file, 'a')
+
+    def __del__(self):
+        r"""Close scratch handles after the last ADC releases this owner.
+
+        Returns:
+            None: Already-closed or partially initialized handles are ignored
+            so cleanup is safe during exception handling and interpreter exit.
+        """
+        for name in ('file', 'temporary_file'):
+            handle = getattr(self, name, None)
+            if handle is not None:
+                try:
+                    handle.close()
+                except (AttributeError, OSError, ValueError):
+                    pass
+
+
+def _close_amp_scratch(self):
+    r"""Release this instance's references to shared amplitude storage.
+
+    Returns:
+        None: Scratch storage closes after its last ADC owner releases it.
+        Converted objects retain valid amplitudes when the source reruns
+        or is deleted. Repeated cleanup is harmless.
+    """
+    self.__dict__.pop('_amp_h5file', None)
+    self.__dict__.pop('_amp_tmpfile', None)
+    self.__dict__.pop('_amp_storage', None)
 
 
 # Ground-state singles through third order for full transition moments.

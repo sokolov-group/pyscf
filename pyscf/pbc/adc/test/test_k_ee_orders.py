@@ -77,7 +77,7 @@ class KnownValues(unittest.TestCase):
                 mykradc = adc.KRADCEE(mf)
                 mykradc.method = method
                 mykradc.approx_trans_moments = False
-                mykradc.ground_state_energy()
+                mykradc.kernel_gs()
                 eris = mykradc.ao2mo()
                 mykradcee = KRADCEE(mykradc)
                 # Strip the Gamma indices to build the molecular reference.
