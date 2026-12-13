@@ -672,12 +672,7 @@ class KRADCBase(KADCBase):
         return self.e_corr
 
     def __del__(self):
-        r"""Release owned amplitude scratch files during object finalization.
-
-        Returns:
-            None: Delegate to _close_amp_scratch(). Shared scratch arrays
-            remain valid while another converted ADC retains their owner.
-        """
+        """Release the reference to amplitude scratch storage."""
         self._close_amp_scratch()
 
     def density_fit(self, auxbasis=None, with_df=None):
@@ -726,35 +721,10 @@ class KRADCBase(KADCBase):
 
     @property
     def chunk_size(self):
-        r"""Get the cached number of orbitals reconstructed per integral chunk.
+        """Orbital slice size for memory-bounded contractions.
 
-        Returns:
-            int: Explicitly assigned positive size, or an automatic estimate
-            based on active virtual count, element size and remaining memory.
-            The automatic estimate is cached until orbital data are
-            invalidated;
-            assign None to request a new estimate. A manual size is not clamped
-            here, although consumers clamp it to the relevant orbital
-            dimension.
-
-        Examples:
-            >>> import numpy as np
-            >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import KRADCBase
-            >>> cell = gto.M(
-            ...     atom='He 0 0 0',
-            ...     a=np.eye(3) * 3,
-            ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
-            ...     verbose=0)
-            >>> kmf = scf.KRHF(
-            ...     cell, cell.make_kpts([1, 1, 2]),
-            ...     exxdiv=None).density_fit().run()
-            >>> mykradcbase = KRADCBase(kmf)
-            >>> print(mykradcbase.chunk_size)
-            1
-            >>> mykradcbase.chunk_size = 2
-            >>> mykradcbase.chunk_size
-            2
+        Set a positive integer to override the memory estimate or None
+        to restore automatic sizing.
         """
         if self._chunk_size is None:
             self._chunk_size = kadc_ao2mo.chunk_size(self)
@@ -762,21 +732,10 @@ class KRADCBase(KADCBase):
 
     @chunk_size.setter
     def chunk_size(self, value):
-        r"""Set a manual integral chunk size or restore automatic estimation.
+        """Orbital slice size for memory-bounded contractions.
 
-        Args:
-            value (int or None): Positive orbital count, or None to clear the
-                cached estimate and mark subsequent estimates as automatic.
-
-        Returns:
-            None: Update the cached size and its manual/automatic flag. Manual
-            choices survive orbital-cache invalidation.
-
-        Raises:
-            ValueError: value is nonintegral or less than one.
-
-        Examples:
-            Set ``solver.chunk_size = 1`` to transform one orbital per batch.
+        Set a positive integer to override the memory estimate or None
+        to restore automatic sizing.
         """
         if value is not None and (not isinstance(value, (int, np.integer))
                                   or value < 1):
@@ -786,177 +745,43 @@ class KRADCBase(KADCBase):
 
     @property
     def nocc(self):
-        r"""Return the padded active occupied count used by tensor storage.
+        """Padded active occupied dimension.
 
-        Returns:
-            int or numpy.integer: KMP2 occupied dimension after frozen-orbital
-            exclusion, normally
-            the maximum active occupied count across the mesh. Padding
-            represents
-            k points with fewer active occupied MOs. See get_nocc() for per-k
-            counts.
-
-        Examples:
-            >>> import numpy as np
-            >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import KRADCBase
-            >>> cell = gto.M(
-            ...     atom='He 0 0 0',
-            ...     a=np.eye(3) * 3,
-            ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
-            ...     verbose=0)
-            >>> kmf = scf.KRHF(
-            ...     cell, cell.make_kpts([1, 1, 2]),
-            ...     exxdiv=None).density_fit().run()
-            >>> mykradcbase = KRADCBase(kmf)
-            >>> int(mykradcbase.nocc)
-            1
+        Use get_nocc(per_kpoint=True) for counts before padding.
         """
         self._ensure_reference()
         return self.get_nocc()
 
     @property
     def nmo(self):
-        r"""Return the padded active MO dimension used by ADC tensor storage.
+        """Active MO dimension including occupied and virtual padding.
 
-        Returns:
-            int or numpy.integer: KMP2 active MO dimension, including padding
-            needed for both
-            occupied and virtual spaces across k points. Frozen orbitals are
-            excluded. This dimension may be smaller than the AO basis
-            dimension.
-
-        Examples:
-            >>> import numpy as np
-            >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import KRADCBase
-            >>> cell = gto.M(
-            ...     atom='He 0 0 0',
-            ...     a=np.eye(3) * 3,
-            ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
-            ...     verbose=0)
-            >>> kmf = scf.KRHF(
-            ...     cell, cell.make_kpts([1, 1, 2]),
-            ...     exxdiv=None).density_fit().run()
-            >>> mykradcbase = KRADCBase(kmf)
-            >>> int(mykradcbase.nmo)
-            2
+        Use get_nmo(per_kpoint=True) for unpadded counts.
         """
         self._ensure_reference()
         return self.get_nmo()
 
     @property
     def nvir(self):
-        r"""Return the padded active virtual dimension.
-
-        Returns:
-            int or numpy.integer: nmo - nocc, excluding frozen virtual orbitals
-            and including any
-            padding required to represent the full mesh with common tensor
-            shapes.
-
-        Examples:
-            >>> import numpy as np
-            >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import KRADCBase
-            >>> cell = gto.M(
-            ...     atom='He 0 0 0',
-            ...     a=np.eye(3) * 3,
-            ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
-            ...     verbose=0)
-            >>> kmf = scf.KRHF(
-            ...     cell, cell.make_kpts([1, 1, 2]),
-            ...     exxdiv=None).density_fit().run()
-            >>> mykradcbase = KRADCBase(kmf)
-            >>> int(mykradcbase.nvir)
-            1
-        """
+        """Padded active virtual dimension, equal to nmo minus nocc."""
         return self.nmo - self.nocc
 
     @property
     def padded_coeff(self):
-        r"""Get active MO coefficients in the common padded k-point layout.
+        """Cached active MO coefficients with zero columns for padding.
 
-        Returns:
-            ndarray: Cached coefficients, shape (nkpts, nao, nmo), with
-            occupied
-            columns before virtual columns. Frozen MOs are excluded and padding
-            columns are zero. The returned object is shared with integral
-            contexts.
-
-        Examples:
-            >>> import numpy as np
-            >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import KRADCBase
-            >>> cell = gto.M(
-            ...     atom='He 0 0 0',
-            ...     a=np.eye(3) * 3,
-            ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
-            ...     verbose=0)
-            >>> kmf = scf.KRHF(
-            ...     cell, cell.make_kpts([1, 1, 2]),
-            ...     exxdiv=None).density_fit().run()
-            >>> mykradcbase = KRADCBase(kmf)
-            >>> mykradcbase.padded_coeff.shape
-            (2, 2, 2)
+        Axes are (nkpts, nao, nmo). Treat the result as read-only.
         """
         return self._pad_orbitals()[0]
 
     @property
     def e_occ(self):
-        r"""Get cached active occupied orbital energies in Hartree.
-
-        Returns:
-            ndarray: Shape (nkpts, nocc), using the same padding/orbital
-            ordering
-            as padded_coeff. Amplitude routines combine these energies with
-            padding masks when forming orbital-energy denominators.
-
-        Examples:
-            >>> import numpy as np
-            >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import KRADCBase
-            >>> cell = gto.M(
-            ...     atom='He 0 0 0',
-            ...     a=np.eye(3) * 3,
-            ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
-            ...     verbose=0)
-            >>> kmf = scf.KRHF(
-            ...     cell, cell.make_kpts([1, 1, 2]),
-            ...     exxdiv=None).density_fit().run()
-            >>> mykradcbase = KRADCBase(kmf)
-            >>> mykradcbase.e_occ.shape
-            (2, 1)
-        """
+        """Cached occupied energies in Hartree, shape (nkpts, nocc)."""
         return self._pad_orbitals()[1]
 
     @property
     def e_vir(self):
-        r"""Get cached active virtual orbital energies in Hartree.
-
-        Returns:
-            ndarray: Shape (nkpts, nvir), corresponding to padded_coeff's
-            columns
-            nocc onward. Padding masks distinguish physical virtual entries
-            from
-            placeholders when constructing amplitude denominators.
-
-        Examples:
-            >>> import numpy as np
-            >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import KRADCBase
-            >>> cell = gto.M(
-            ...     atom='He 0 0 0',
-            ...     a=np.eye(3) * 3,
-            ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
-            ...     verbose=0)
-            >>> kmf = scf.KRHF(
-            ...     cell, cell.make_kpts([1, 1, 2]),
-            ...     exxdiv=None).density_fit().run()
-            >>> mykradcbase = KRADCBase(kmf)
-            >>> mykradcbase.e_vir.shape
-            (2, 1)
-        """
+        """Cached virtual energies in Hartree, shape (nkpts, nvir)."""
         return self._pad_orbitals()[2]
 
     make_ref_rdm1 = make_ref_rdm1

@@ -30,8 +30,7 @@ import numpy as np
 from pyscf import __config__, lib
 from pyscf.lib import logger
 from pyscf.lib.parameters import LOOSE_ZERO_TOL
-from pyscf.pbc.adc import kadc_solver
-from pyscf.pbc.adc.kadc_logging import log_roots
+from pyscf.pbc.adc import kadc_logging, kadc_solver
 
 
 class KADCBase(lib.StreamObject, ABC):
@@ -206,21 +205,22 @@ class KADCBase(lib.StreamObject, ABC):
         nroots = min(nroots, self.vector_size())
         kptlist, guess = kadc_solver.validate_sectors(
             self.nkpts, kptlist, guess)
-        evals, evecs, P, X, conv = self._solve_sectors(
-            eris, kptlist, nroots, guess)
+        results = kadc_solver.solve_sectors(self, eris, kptlist, nroots, guess)
+        energies, roots, strengths, transitions, converged = results
 
         # Publish results only after all selected sectors have been solved.
         self._kptlist = kptlist
-        self.E, self.U, self.P, self.converged = evals, evecs, P, conv
-        self._save_transitions(X)
-        nfalse = conv.size - np.count_nonzero(conv)
-        if nfalse:
-            log.warn('Davidson iterations for %d root(s) did not converge.',
-                     nfalse)
+        self.E, self.U, self.P = energies, roots, strengths
+        self.converged = converged
+        self._save_transitions(transitions)
+        n_unconverged = converged.size - np.count_nonzero(converged)
+        if n_unconverged:
+            log.warn('Davidson failed to converge for %d root(s).',
+                     n_unconverged)
         if self.verbose >= logger.INFO:
-            self._log_roots()
+            kadc_logging.log_roots(self)
         log.timer('ADC', *started)
-        return evals, evecs, P, X
+        return energies, roots, strengths, transitions
 
     def irreducible_sectors(self, space_group=False, time_reversal=True):
         """Return representatives, full-to-reduced indices and IBZ weights.
@@ -236,15 +236,9 @@ class KADCBase(lib.StreamObject, ABC):
                          time_reversal_symmetry=time_reversal)
         return mesh.ibz2bz, mesh.bz2ibz, mesh.weights_ibz
 
-    def _solve_sectors(self, eris, kptlist, nroots, guess):
-        """Solve the requested sectors in order, reusing shared IMDS."""
-        return kadc_solver.solve_sectors(self, eris, kptlist, nroots, guess)
-
     def _save_transitions(self, X):
         """Keep the complete set of transition arrays in kptlist order."""
         self.X = X
-
-    _log_roots = log_roots
 
     def _clear_excitations(self):
         r"""Clear saved excited-state data after a reference-only calculation.
@@ -259,29 +253,7 @@ class KADCBase(lib.StreamObject, ABC):
 
     @property
     def nkpts(self):
-        r"""Return the number of k points in the current reference mesh.
-
-        Returns:
-            int: len(kpts). This property reflects a changed mesh immediately;
-            cached orbital and momentum data still need invalidation after
-            changes.
-
-        Examples:
-            >>> import numpy as np
-            >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import KRADCBase
-            >>> cell = gto.M(
-            ...     atom='He 0 0 0',
-            ...     a=np.eye(3) * 3,
-            ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
-            ...     verbose=0)
-            >>> kmf = scf.KRHF(
-            ...     cell, cell.make_kpts([1, 1, 2]),
-            ...     exxdiv=None).density_fit().run()
-            >>> mykradcbase = KRADCBase(kmf)
-            >>> mykradcbase.nkpts
-            2
-        """
+        """Number of k points in the reference mesh."""
         return len(self.kpts)
 
     def _init_guess(self, nroots=None, diag=None, ascending=True,
@@ -327,12 +299,12 @@ class KADCBase(lib.StreamObject, ABC):
             raise ValueError('nroots must be between 1 and vector_size().')
         # Project supplied trial vectors onto the active orbital space.
         if guess is not None:
-            g = np.asarray(guess).T.copy()
-            if g.shape != (dim, nroots):
+            guesses = np.asarray(guess).T.copy()
+            if guesses.shape != (dim, nroots):
                 raise ValueError(
                     f'Expected trial vectors of shape ({nroots}, {dim}).')
             for root in range(nroots):
-                self._project_guess(g[:, root], kshift)
+                self._project_guess(guesses[:, root], kshift)
         else:
             # Seed Davidson with unit vectors at the selected diagonal entries.
             if diag is None:
@@ -340,13 +312,13 @@ class KADCBase(lib.StreamObject, ABC):
             order = np.argsort(diag)
             if not ascending:
                 order = order[::-1]
-            g = np.zeros((dim, nroots), dtype=diag.dtype)
-            g[order[:nroots], np.arange(nroots)] = 1
+            guesses = np.zeros((dim, nroots), dtype=diag.dtype)
+            guesses[order[:nroots], np.arange(nroots)] = 1
         for root in range(nroots):
-            if np.linalg.norm(g[:, root]) < LOOSE_ZERO_TOL:
+            if np.linalg.norm(guesses[:, root]) < LOOSE_ZERO_TOL:
                 raise ValueError(f'Guess vector {root} has zero norm; '
                                  'check frozen orbitals and the input.')
-        return [g[:, root] for root in range(nroots)]
+        return [guesses[:, root] for root in range(nroots)]
 
     def __setattr__(self, name, value):
         r"""Assign an attribute, rejecting the removed sector-string settings.

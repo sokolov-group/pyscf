@@ -805,8 +805,9 @@ class KRADCEE(_KRADCSector):
         context = kadc_ee_batch.EEContractions(self, eris, kshift)
 
         maps = self._momentum_maps(kshift)
-        if _fits_couplings(self):
-            add_couplings = _batched_couplings(context, maps)
+        chunk_size = _coupling_chunk(self)
+        if chunk_size > 0:
+            add_couplings = _batched_couplings(context, maps, chunk_size)
         else:
             add_couplings = _block_couplings(eris, context, maps)
 
@@ -1186,15 +1187,10 @@ def _coupling_chunk(adc):
     return min(count, capacity, adc.momentum_chunk_size or count)
 
 
-def _fits_couplings(adc):
-    return _coupling_chunk(adc) > 0
-
-
-def _batched_couplings(context, maps):
+def _batched_couplings(context, maps, chunk):
     """Gather conserving triples in doubles order, reusing small batches."""
     ia, ai, fourth = maps
     n = len(ia)
-    chunk = max(1, _coupling_chunk(context.adc))
     contract = context.contract_batch
     packed = None
 

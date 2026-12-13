@@ -46,39 +46,16 @@ class _KRADCSector(KRADCBase):
 
     @property
     def n_singles(self):
-        r"""Return the number of entries in the sector singles block.
-
-        Returns:
-            int: Product of singles_shape, including active-space padding.
-
-        Examples:
-            The singles part of a trial vector is
-            ``vector[:solver.n_singles]``.
-        """
+        """Number of packed singles entries, including padding."""
         return int(np.prod(self.singles_shape))
 
     @property
     def n_doubles(self):
-        r"""Return the number of entries in the sector doubles block.
-
-        Returns:
-            int: Product of doubles_shape, including active-space padding.
-
-        Examples:
-            Allocate a flat doubles vector with ``np.zeros(solver.n_doubles)``.
-        """
+        """Number of packed doubles entries, including padding."""
         return int(np.prod(self.doubles_shape))
 
     def vector_size(self):
-        r"""Return the flattened singles-plus-doubles excitation dimension.
-
-        Returns:
-            int: n_singles + n_doubles, in the concrete sector's C-order
-            layout.
-
-        Examples:
-            Use ``np.zeros(solver.vector_size())`` for one trial vector.
-        """
+        """Number of entries in a packed singles-then-doubles vector."""
         return self.n_singles + self.n_doubles
 
     def _normalize_columns(self, kshift, vectors, nroots):

@@ -330,36 +330,17 @@ class _ChemistsERIs:
 
     @property
     def ovvv_kpoint_normalized(self):
-        r"""Access stored or DF-reconstructed ovvv through three k indices.
+        """Access normalized ovvv blocks by (kp, kq, kr).
 
-        Returns:
-            _IntegralBlocks: Accessor with logical shape
-            (nkpts, nkpts, nkpts, nocc, nvir, nvir, nvir). Index as
-            ``ovvv_kpoint_normalized[kp, kq, kr, ...]``; the fourth k point
-            follows chemists' momentum conservation. Reading one block does not
-            fill raw ovvv.
-
-        Examples:
-            Read the Gamma block on a Gamma-centered mesh with
-            ``eris.ovvv_kpoint_normalized[0, 0, 0]``.
+        Reconstruct one block from DF factors when needed.
         """
         return _IntegralBlocks(self, 'ovvv', self._get_ovvv)
 
     @property
     def vvvv_kpoint_normalized(self):
-        r"""Access vvvv in particle-particle ordering without full expansion.
+        """Access normalized particle-pair vvvv blocks by (kp, kq, kr).
 
-        Returns:
-            _IntegralBlocks: Accessor with logical shape (nkpts,)*3 +
-            (nvir,)*4.
-            Index as ``vvvv_kpoint_normalized[kp, kq, kr, ...]``. The fourth
-            momentum is kconserv[kp, kr, kq]; the returned orbital order is
-            p,r,q,s relative
-            to the DF pair product. Reading a block does not fill raw vvvv.
-
-        Examples:
-            Read the Gamma block on a Gamma-centered mesh with
-            ``eris.vvvv_kpoint_normalized[0, 0, 0]``.
+        Reconstruct one block from DF factors when needed.
         """
         return _IntegralBlocks(self, 'vvvv', self._get_vvvv)
 
@@ -416,25 +397,11 @@ class _ChemistsERIs:
             self.feri = None
 
     def __enter__(self):
-        r"""Enter a context that releases integral scratch storage on exit.
-
-        Returns:
-            _ChemistsERIs: This container. Integrals may be read or allocated
-            inside the context; __exit__ calls close() even if an exception
-            occurs.
-        """
+        """Return the open integral container."""
         return self
 
     def __exit__(self, *exc):
-        r"""Release integral scratch storage when leaving a context.
-
-        Args:
-            *exc: Exception type, exception instance and traceback supplied by
-                Python's context-manager protocol, or three None values.
-
-        Returns:
-            None: Any exception from the context body propagates to the caller.
-        """
+        """Close scratch storage even if the calculation failed."""
         self.close()
 
 
