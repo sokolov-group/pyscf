@@ -105,6 +105,8 @@ data it uses. To trace a third-order EE term, start with `SIGMA_3`, find
 flowchart TD
     ip["kadc_rhf_ip.py"] --> charged["kadc_charged.py"]
     ea["kadc_rhf_ea.py"] --> charged
+    ip --> ipStream["kadc_rhf_ip_stream.py"]
+    ea --> eaStream["kadc_rhf_ea_stream.py"]
     ee["kadc_rhf_ee.py"] --> batch["kadc_ee_batch.py · EEContractions"]
     ee --> terms["kadc_ee_terms.py"]
     charged --> tensor["kadc_tensor.py"]
@@ -118,6 +120,8 @@ flowchart TD
 | [kadc_charged.py](kadc_charged.py) | IP and EA share the diagonal, frozen-space mask, singles assembly, action loop, spin metric, state-density interface and treatment of degenerate poles. |
 | [kadc_rhf_ip.py](kadc_rhf_ip.py) | Ionization blocks, hole exchange, removal sign, matrix contractions and orbital transition moments. |
 | [kadc_rhf_ea.py](kadc_rhf_ea.py) | Attachment blocks, particle exchange, virtual ladders, matrix contractions and orbital transition moments. |
+| [kadc_rhf_ip_stream.py](kadc_rhf_ip_stream.py) | Low-memory IP couplings and doubles interactions. |
+| [kadc_rhf_ea_stream.py](kadc_rhf_ea_stream.py) | Low-memory EA couplings, doubles interactions and virtual ladder. |
 | [kadc_rhf_ee.py](kadc_rhf_ee.py) | Neutral singlet momentum maps, particle–hole matrix, couplings, transition densities and oscillator strengths. |
 | [kadc_ee_terms.py](kadc_ee_terms.py) | Coefficients, index strings and operand names for neutral singles, matrix products and transition densities. |
 | [kadc_ee_batch.py](kadc_ee_batch.py) | Adds the neutral response momentum signs and evaluates EE terms in batches or by streaming. |

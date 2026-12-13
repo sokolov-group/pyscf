@@ -13,6 +13,7 @@ import numpy as np
 
 from pyscf.pbc import adc, gto, scf
 from pyscf.pbc.adc import kadc_ao2mo, kadc_base, kadc_logging
+from pyscf.pbc.adc.kadc_rhf_ea_stream import contract_virtual_ladder
 from pyscf.pbc.scf.hf import INVALID_ORBITAL_ENERGY
 
 
@@ -936,7 +937,7 @@ class IntegralAPI(unittest.TestCase):
         model = SimpleNamespace(nkpts=1, mo_coeff=[np.eye(nvir)],
                                 khelper=helper, chunk_size=2)
         r2 = rng.normal(size=(1, nvir, nvir))
-        actual = adc.KRADCEA.ea_contract_r_vvvv(model, r2, disk, 0, 0, 0)
+        actual = contract_virtual_ladder(model, r2, disk, 0, 0, 0)
         np.testing.assert_allclose(actual, np.einsum(
             'abcd,icd->iab', tensor[0, 0, 0], r2))
         expected = [mock.call((0, 0, 0, slice(a, a + 2)))

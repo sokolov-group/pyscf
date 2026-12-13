@@ -86,8 +86,8 @@ def make_action(adc, eris, shift, singles, madelung):
             the doubles block of ADC(2)-x and ADC(3).
 
     Returns:
-        callable or None: Apply M to a flat trial vector. None asks the
-        driver to stream orbital slices when a batch would exceed memory.
+        callable: Apply M to a flat trial vector. Stream orbital slices
+        when a single momentum assignment exceeds the batch budget.
 
     Notes:
         Pairs of free momenta identify unique doubles rows. The third
@@ -118,41 +118,49 @@ def make_action(adc, eris, shift, singles, madelung):
     available = (adc.max_memory - lib.current_memory()[0]) * 1e6
     bytes_per_assignment = 512 + 16 * 24 * block_size
     batch_size = int(min(128e6, available * 0.2) // bytes_per_assignment)
-    if batch_size < 1:
-        return None
-    batch_size = min(batch_size, adc.momentum_chunk_size or batch_size)
-    context = MomentumContractions(
-        adc, eris, shift, t1=adc.t1 or (None, None),
-        t2=adc.t2 or (None, None), cache_bytes=int(available * 0.1))
-    apply_base = adc._apply_base
-    apply_doubles = adc._apply_doubles
-    apply_coupling = adc._apply_third_order_coupling
+    streaming = batch_size < 1
+    if streaming:
+        stream = adc._stream
+    else:
+        batch_size = min(batch_size, adc.momentum_chunk_size or batch_size)
+        context = MomentumContractions(
+            adc, eris, shift, t1=adc.t1 or (None, None),
+            t2=adc.t2 or (None, None), cache_bytes=int(available * 0.1))
     pole_sign = adc._pole_sign
     singles_shape = adc.singles_shape
     doubles_shape = adc.doubles_shape
     log = logger.new_logger(adc)
 
-    def sigma(r):
+    def sigma(trial):
         """Apply all terms selected by the ADC order to one trial vector.
 
         Returns:
             ndarray: Complex singles followed by C-flattened doubles.
             The IP sign converts removal poles to ionization energies.
         """
-        trial = r
         start = logger.process_clock(), logger.perf_counter()
         dtype = np.result_type(singles, trial, complex)
         sigma_vector, r1, r2, sigma1, sigma2 = start_sigma(
-            singles, trial, singles_shape, doubles_shape, dtype)
-        for first, second in _grids(nkpts, 2, batch_size):
-            apply_base(context, first, second, r1, r2, sigma1, sigma2)
-        if method != 'adc(2)':
-            for indices in _grids(nkpts, 3, batch_size):
-                apply_doubles(context, *indices, r2, sigma2)
-                if method == 'adc(3)':
-                    apply_coupling(context, *indices, r1, r2, sigma1, sigma2)
-            if madelung is not None:
-                sigma2 -= pole_sign * madelung * r2
+            singles, trial, singles_shape, doubles_shape, dtype,
+            zero_doubles=streaming)
+        if streaming:
+            stream.apply_base(adc, eris, shift, r1, r2, sigma1, sigma2)
+            if method != 'adc(2)':
+                stream.apply_doubles(adc, eris, shift, r2, sigma2)
+            if method == 'adc(3)':
+                stream.apply_third_order_coupling(
+                    adc, eris, shift, r1, r2, sigma1, sigma2)
+        else:
+            for pair in _grids(nkpts, 2, batch_size):
+                adc._apply_base(context, *pair, r1, r2, sigma1, sigma2)
+            if method != 'adc(2)':
+                for triple in _grids(nkpts, 3, batch_size):
+                    adc._apply_doubles(context, *triple, r2, sigma2)
+                    if method == 'adc(3)':
+                        adc._apply_third_order_coupling(
+                            context, *triple, r1, r2, sigma1, sigma2)
+        if madelung is not None:
+            sigma2 -= pole_sign * madelung * r2
         if pole_sign < 0:
             sigma_vector *= pole_sign
         log.timer_debug1('completed sigma vector calculation', *start)
@@ -345,10 +353,7 @@ class _KRADCCharged(_KRADCSector):
         madelung = None
         if self.method != 'adc(2)' and self.exxdiv is not None:
             madelung = tools.madelung(self.cell, self.kpts)
-        action = make_action(self, eris, kshift, imds[kshift], madelung)
-        if action is None:
-            return self._stream_action(kshift, imds, eris, madelung)
-        return action
+        return make_action(self, eris, kshift, imds[kshift], madelung)
 
     def gen_matvec(self, kshift, imds=None, eris=None):
         r"""Prepare a sector action and Davidson diagonal from shared

@@ -17,6 +17,7 @@
 
 from importlib.util import find_spec
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
@@ -64,8 +65,14 @@ class BatchTests(unittest.TestCase):
                             model.max_memory = 0
                             model.chunk_size = 1
                             stream = model.matvec(1, m, eris)
+                            kernels = model._stream
+                            with patch.object(
+                                    kernels, 'apply_base',
+                                    wraps=kernels.apply_base) as base:
+                                actual = stream(x)
+                                base.assert_called_once()
                             np.testing.assert_allclose(
-                                stream(x), expected, atol=2e-12, rtol=0)
+                                actual, expected, atol=2e-12, rtol=0)
                             np.testing.assert_allclose(
                                 fast(1j * x), 1j * expected,
                                 atol=2e-12, rtol=0)
