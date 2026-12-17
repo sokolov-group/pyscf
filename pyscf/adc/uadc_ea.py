@@ -103,60 +103,53 @@ def get_imds(adc, eris=None):
     cput0 = log.timer_debug1("Completed M_ab second-order terms ADC(2) calculation", *cput0)
 
     if t1_1_a is not None:
-        if eris.OVVV is None:
-            chnk_size = uadc_ao2mo.calculate_chunk_size(adc)
-            eris_OVVV = []
-            for a, b in lib.prange(0, nocc_b, chnk_size):
-                eris_OVVV.append(dfadc.get_ovvv_spin_df(adc, eris.LOV, eris.LVV, a, chnk_size))
-            eris_OVVV = np.concatenate(eris_OVVV, axis=0)
-        else:
-            eris_OVVV = radc_ao2mo.unpack_eri_1(eris.OVVV, nvir_b)
-        if eris.OVvv is None:
-            chnk_size = uadc_ao2mo.calculate_chunk_size(adc)
-            eris_OVvv = []
-            for a, b in lib.prange(0, nocc_b, chnk_size):
-                eris_OVvv.append(dfadc.get_ovvv_spin_df(adc, eris.LOV, eris.Lvv, a, chnk_size))
-            eris_OVvv = np.concatenate(eris_OVvv, axis=0)
-        else:
-            eris_OVvv = radc_ao2mo.unpack_eri_1(eris.OVvv, nvir_a)
-        if eris.ovVV is None:
-            chnk_size = uadc_ao2mo.calculate_chunk_size(adc)
-            eris_ovVV = []
-            for a, b in lib.prange(0, nocc_a, chnk_size):
-                eris_ovVV.append(dfadc.get_ovvv_spin_df(adc, eris.Lov, eris.LVV, a, chnk_size))
-            eris_ovVV = np.concatenate(eris_ovVV, axis=0)
-        else:
-            eris_ovVV = radc_ao2mo.unpack_eri_1(eris.ovVV, nvir_b)
-        if eris.ovvv is None:
-            chnk_size = uadc_ao2mo.calculate_chunk_size(adc)
-            eris_ovvv = []
-            for a, b in lib.prange(0, nocc_a, chnk_size):
-                eris_ovvv.append(dfadc.get_ovvv_spin_df(adc, eris.Lov, eris.Lvv, a, chnk_size))
-            eris_ovvv = np.concatenate(eris_ovvv, axis=0)
-        else:
-            eris_ovvv = radc_ao2mo.unpack_eri_1(eris.ovvv, nvir_a)
         temp = lib.einsum('iA,iB->AB', f_ov_a, t1_1_a, optimize=True)
         M_ab_a -= temp + temp.T
-        temp = lib.einsum('ia,iABa->AB', t1_1_a, eris_ovvv, optimize=True)
-        M_ab_a -= temp + temp.T
-        temp = lib.einsum('ia,iaAB->AB', t1_1_a, eris_ovvv, optimize=True)
-        M_ab_a += temp + temp.T
-        temp = lib.einsum('ia,iaAB->AB', t1_1_b, eris_OVvv, optimize=True)
-        M_ab_a += temp + temp.T
         temp = lib.einsum('A,iA,iB->AB', e_vir_a, t1_1_a, t1_1_a, optimize=True)
         M_ab_a -= 1/2 * (temp + temp.T)
         M_ab_a += lib.einsum('i,iA,iB->AB', e_occ_a, t1_1_a, t1_1_a, optimize=True)
         temp = lib.einsum('iA,iB->AB', f_ov_b, t1_1_b, optimize=True)
         M_ab_b -= temp + temp.T
-        temp = lib.einsum('ia,iaAB->AB', t1_1_a, eris_ovVV, optimize=True)
-        M_ab_b += temp + temp.T
-        temp = lib.einsum('ia,iABa->AB', t1_1_b, eris_OVVV, optimize=True)
-        M_ab_b -= temp + temp.T
-        temp = lib.einsum('ia,iaAB->AB', t1_1_b, eris_OVVV, optimize=True)
-        M_ab_b += temp + temp.T
         temp = lib.einsum('A,iA,iB->AB', e_vir_b, t1_1_b, t1_1_b, optimize=True)
         M_ab_b -= 1/2 * (temp + temp.T)
         M_ab_b += lib.einsum('i,iA,iB->AB', e_occ_b, t1_1_b, t1_1_b, optimize=True)
+        chnk_size = uadc_ao2mo.calculate_chunk_size(adc)
+        for a, b in lib.prange(0, nocc_a, chnk_size):
+            if eris.ovvv is None:
+                eris_ovvv = dfadc.get_ovvv_spin_df(adc, eris.Lov, eris.Lvv, a, chnk_size)
+            else:
+                eris_ovvv = radc_ao2mo.unpack_eri_1(eris.ovvv[a:b], nvir_a)
+            temp = lib.einsum('ia,iABa->AB', t1_1_a[a:b], eris_ovvv, optimize=True)
+            M_ab_a -= temp + temp.T
+            temp = lib.einsum('ia,iaAB->AB', t1_1_a[a:b], eris_ovvv, optimize=True)
+            M_ab_a += temp + temp.T
+            del eris_ovvv
+        for a, b in lib.prange(0, nocc_b, chnk_size):
+            if eris.OVvv is None:
+                eris_OVvv = dfadc.get_ovvv_spin_df(adc, eris.LOV, eris.Lvv, a, chnk_size)
+            else:
+                eris_OVvv = radc_ao2mo.unpack_eri_1(eris.OVvv[a:b], nvir_a)
+            temp = lib.einsum('ia,iaAB->AB', t1_1_b[a:b], eris_OVvv, optimize=True)
+            M_ab_a += temp + temp.T
+            del eris_OVvv
+        for a, b in lib.prange(0, nocc_a, chnk_size):
+            if eris.ovVV is None:
+                eris_ovVV = dfadc.get_ovvv_spin_df(adc, eris.Lov, eris.LVV, a, chnk_size)
+            else:
+                eris_ovVV = radc_ao2mo.unpack_eri_1(eris.ovVV[a:b], nvir_b)
+            temp = lib.einsum('ia,iaAB->AB', t1_1_a[a:b], eris_ovVV, optimize=True)
+            M_ab_b += temp + temp.T
+            del eris_ovVV
+        for a, b in lib.prange(0, nocc_b, chnk_size):
+            if eris.OVVV is None:
+                eris_OVVV = dfadc.get_ovvv_spin_df(adc, eris.LOV, eris.LVV, a, chnk_size)
+            else:
+                eris_OVVV = radc_ao2mo.unpack_eri_1(eris.OVVV[a:b], nvir_b)
+            temp = lib.einsum('ia,iABa->AB', t1_1_b[a:b], eris_OVVV, optimize=True)
+            M_ab_b -= temp + temp.T
+            temp = lib.einsum('ia,iaAB->AB', t1_1_b[a:b], eris_OVVV, optimize=True)
+            M_ab_b += temp + temp.T
+            del eris_OVVV
 
     #Third-order terms
     if (method =='adc(3)'):
@@ -516,46 +509,8 @@ def get_imds(adc, eris=None):
             eris_oooo = eris.oooo
             eris_ovOO = eris.ovOO
             eris_ovoo = eris.ovoo
-            if eris.OVVV is None:
-                chnk_size = uadc_ao2mo.calculate_chunk_size(adc)
-                eris_OVVV = []
-                for a, b in lib.prange(0, nocc_b, chnk_size):
-                    eris_OVVV.append(dfadc.get_ovvv_spin_df(adc, eris.LOV, eris.LVV, a, chnk_size))
-                eris_OVVV = np.concatenate(eris_OVVV, axis=0)
-            else:
-                eris_OVVV = radc_ao2mo.unpack_eri_1(eris.OVVV, nvir_b)
-            if eris.OVvv is None:
-                chnk_size = uadc_ao2mo.calculate_chunk_size(adc)
-                eris_OVvv = []
-                for a, b in lib.prange(0, nocc_b, chnk_size):
-                    eris_OVvv.append(dfadc.get_ovvv_spin_df(adc, eris.LOV, eris.Lvv, a, chnk_size))
-                eris_OVvv = np.concatenate(eris_OVvv, axis=0)
-            else:
-                eris_OVvv = radc_ao2mo.unpack_eri_1(eris.OVvv, nvir_a)
-            if eris.ovVV is None:
-                chnk_size = uadc_ao2mo.calculate_chunk_size(adc)
-                eris_ovVV = []
-                for a, b in lib.prange(0, nocc_a, chnk_size):
-                    eris_ovVV.append(dfadc.get_ovvv_spin_df(adc, eris.Lov, eris.LVV, a, chnk_size))
-                eris_ovVV = np.concatenate(eris_ovVV, axis=0)
-            else:
-                eris_ovVV = radc_ao2mo.unpack_eri_1(eris.ovVV, nvir_b)
-            if eris.ovvv is None:
-                chnk_size = uadc_ao2mo.calculate_chunk_size(adc)
-                eris_ovvv = []
-                for a, b in lib.prange(0, nocc_a, chnk_size):
-                    eris_ovvv.append(dfadc.get_ovvv_spin_df(adc, eris.Lov, eris.Lvv, a, chnk_size))
-                eris_ovvv = np.concatenate(eris_ovvv, axis=0)
-            else:
-                eris_ovvv = radc_ao2mo.unpack_eri_1(eris.ovvv, nvir_a)
             temp = lib.einsum('iA,iB->AB', f_ov_a, t1_2_a, optimize=True)
             M_ab_a -= temp + temp.T
-            temp = lib.einsum('ia,iABa->AB', t1_2_a, eris_ovvv, optimize=True)
-            M_ab_a -= temp + temp.T
-            temp = lib.einsum('ia,iaAB->AB', t1_2_a, eris_ovvv, optimize=True)
-            M_ab_a += temp + temp.T
-            temp = lib.einsum('ia,iaAB->AB', t1_2_b, eris_OVvv, optimize=True)
-            M_ab_a += temp + temp.T
             temp = lib.einsum('ijAa,iBaj->AB', t2_2_a, eris_ovvo, optimize=True)
             M_ab_a -= 1/2 * (temp + temp.T)
             temp = lib.einsum('ijAa,jBai->AB', t2_2_a, eris_ovvo, optimize=True)
@@ -596,44 +551,18 @@ def get_imds(adc, eris=None):
             M_ab_a -= 1/2 * (temp + temp.T)
             temp = lib.einsum('iA,ja,iBaj->AB', t1_1_a, t1_1_b, eris_ovVO, optimize=True)
             M_ab_a -= 2 * (temp + temp.T)
-            temp = lib.einsum('iA,ijab,jaBb->AB', t1_1_a, t2_1_a, eris_ovvv, optimize=True)
-            M_ab_a += 1/4 * (temp + temp.T)
-            temp = lib.einsum('iA,ijab,jbBa->AB', t1_1_a, t2_1_a, eris_ovvv, optimize=True)
-            M_ab_a -= 1/4 * (temp + temp.T)
             temp = lib.einsum('iA,jkBa,kaji->AB', t1_1_a, t2_1_a, eris_ovoo, optimize=True)
             M_ab_a += 1/2 * (temp + temp.T)
             temp = lib.einsum('iA,jkBa,jaki->AB', t1_1_a, t2_1_a, eris_ovoo, optimize=True)
             M_ab_a -= 1/2 * (temp + temp.T)
-            temp = lib.einsum('ia,ijAb,jBab->AB', t1_1_a, t2_1_a, eris_ovvv, optimize=True)
-            M_ab_a += temp + temp.T
-            temp = lib.einsum('ia,ijAb,jbaB->AB', t1_1_a, t2_1_a, eris_ovvv, optimize=True)
-            M_ab_a -= temp + temp.T
-            temp = lib.einsum('ia,ijab,jABb->AB', t1_1_a, t2_1_a, eris_ovvv, optimize=True)
-            M_ab_a -= 1/2 * (temp + temp.T)
-            temp = lib.einsum('ia,ijab,jbAB->AB', t1_1_a, t2_1_a, eris_ovvv, optimize=True)
-            M_ab_a += 1/2 * (temp + temp.T)
             temp = lib.einsum('ia,jkAa,kBji->AB', t1_1_a, t2_1_a, eris_ovoo, optimize=True)
             M_ab_a -= 1/2 * (temp + temp.T)
             temp = lib.einsum('ia,jkAa,jBki->AB', t1_1_a, t2_1_a, eris_ovoo, optimize=True)
             M_ab_a += 1/2 * (temp + temp.T)
-            temp = lib.einsum('iA,ijab,jbBa->AB', t1_1_a, t2_1_ab, eris_OVvv, optimize=True)
-            M_ab_a -= 1/2 * (temp + temp.T)
             temp = lib.einsum('iA,jkBa,kaji->AB', t1_1_a, t2_1_ab, eris_OVoo, optimize=True)
             M_ab_a += temp + temp.T
-            temp = lib.einsum('ia,ijAb,jbaB->AB', t1_1_a, t2_1_ab, eris_OVvv, optimize=True)
-            M_ab_a -= temp + temp.T
-            temp = lib.einsum('ia,ijab,jbAB->AB', t1_1_a, t2_1_ab, eris_OVvv, optimize=True)
-            M_ab_a += 1/2 * (temp + temp.T)
-            temp = lib.einsum('ia,jiAb,jBab->AB', t1_1_b, t2_1_ab, eris_ovVV, optimize=True)
-            M_ab_a -= temp + temp.T
-            temp = lib.einsum('ia,jiba,jABb->AB', t1_1_b, t2_1_ab, eris_ovvv, optimize=True)
-            M_ab_a -= 1/2 * (temp + temp.T)
-            temp = lib.einsum('ia,jiba,jbAB->AB', t1_1_b, t2_1_ab, eris_ovvv, optimize=True)
-            M_ab_a += 1/2 * (temp + temp.T)
             temp = lib.einsum('ia,jkAa,jBki->AB', t1_1_b, t2_1_ab, eris_ovOO, optimize=True)
             M_ab_a += temp + temp.T
-            temp = lib.einsum('ia,ijab,jbAB->AB', t1_1_b, t2_1_b, eris_OVvv, optimize=True)
-            M_ab_a += 1/2 * (temp + temp.T)
             temp = lib.einsum('ijAa,ikBb,jabk->AB', t2_1_a, t2_1_ab, eris_ovVO, optimize=True)
             M_ab_a -= temp + temp.T
             temp = lib.einsum('ijAa,ikab,jBbk->AB', t2_1_a, t2_1_ab, eris_ovVO, optimize=True)
@@ -695,12 +624,6 @@ def get_imds(adc, eris=None):
             M_ab_a -= 1/2 * (temp + temp.T)
             temp = lib.einsum('iA,iB->AB', f_ov_b, t1_2_b, optimize=True)
             M_ab_b -= temp + temp.T
-            temp = lib.einsum('ia,iaAB->AB', t1_2_a, eris_ovVV, optimize=True)
-            M_ab_b += temp + temp.T
-            temp = lib.einsum('ia,iABa->AB', t1_2_b, eris_OVVV, optimize=True)
-            M_ab_b -= temp + temp.T
-            temp = lib.einsum('ia,iaAB->AB', t1_2_b, eris_OVVV, optimize=True)
-            M_ab_b += temp + temp.T
             temp = lib.einsum('ijaA,jBai->AB', t2_2_ab, eris_OVvo, optimize=True)
             M_ab_b -= temp + temp.T
             temp = lib.einsum('ijAa,iBaj->AB', t2_2_b, eris_OVVO, optimize=True)
@@ -741,44 +664,107 @@ def get_imds(adc, eris=None):
             M_ab_b += 1/2 * (temp + temp.T)
             temp = lib.einsum('ia,jA,jBai->AB', t1_1_a, t1_1_b, eris_OVvo, optimize=True)
             M_ab_b -= 2 * (temp + temp.T)
-            temp = lib.einsum('ia,ijab,jbAB->AB', t1_1_a, t2_1_a, eris_ovVV, optimize=True)
-            M_ab_b += 1/2 * (temp + temp.T)
-            temp = lib.einsum('ia,ijab,jABb->AB', t1_1_a, t2_1_ab, eris_OVVV, optimize=True)
-            M_ab_b -= 1/2 * (temp + temp.T)
-            temp = lib.einsum('ia,ijab,jbAB->AB', t1_1_a, t2_1_ab, eris_OVVV, optimize=True)
-            M_ab_b += 1/2 * (temp + temp.T)
-            temp = lib.einsum('ia,ijbA,jBab->AB', t1_1_a, t2_1_ab, eris_OVvv, optimize=True)
-            M_ab_b -= temp + temp.T
             temp = lib.einsum('ia,jkaA,kBji->AB', t1_1_a, t2_1_ab, eris_OVoo, optimize=True)
             M_ab_b += temp + temp.T
-            temp = lib.einsum('iA,jiab,jaBb->AB', t1_1_b, t2_1_ab, eris_ovVV, optimize=True)
-            M_ab_b -= 1/2 * (temp + temp.T)
             temp = lib.einsum('iA,jkaB,jaki->AB', t1_1_b, t2_1_ab, eris_ovOO, optimize=True)
             M_ab_b += temp + temp.T
-            temp = lib.einsum('ia,jibA,jbaB->AB', t1_1_b, t2_1_ab, eris_ovVV, optimize=True)
-            M_ab_b -= temp + temp.T
-            temp = lib.einsum('ia,jiba,jbAB->AB', t1_1_b, t2_1_ab, eris_ovVV, optimize=True)
-            M_ab_b += 1/2 * (temp + temp.T)
-            temp = lib.einsum('iA,ijab,jaBb->AB', t1_1_b, t2_1_b, eris_OVVV, optimize=True)
-            M_ab_b += 1/4 * (temp + temp.T)
-            temp = lib.einsum('iA,ijab,jbBa->AB', t1_1_b, t2_1_b, eris_OVVV, optimize=True)
-            M_ab_b -= 1/4 * (temp + temp.T)
             temp = lib.einsum('iA,jkBa,kaji->AB', t1_1_b, t2_1_b, eris_OVOO, optimize=True)
             M_ab_b += 1/2 * (temp + temp.T)
             temp = lib.einsum('iA,jkBa,jaki->AB', t1_1_b, t2_1_b, eris_OVOO, optimize=True)
             M_ab_b -= 1/2 * (temp + temp.T)
-            temp = lib.einsum('ia,ijAb,jBab->AB', t1_1_b, t2_1_b, eris_OVVV, optimize=True)
-            M_ab_b += temp + temp.T
-            temp = lib.einsum('ia,ijAb,jbaB->AB', t1_1_b, t2_1_b, eris_OVVV, optimize=True)
-            M_ab_b -= temp + temp.T
-            temp = lib.einsum('ia,ijab,jABb->AB', t1_1_b, t2_1_b, eris_OVVV, optimize=True)
-            M_ab_b -= 1/2 * (temp + temp.T)
-            temp = lib.einsum('ia,ijab,jbAB->AB', t1_1_b, t2_1_b, eris_OVVV, optimize=True)
-            M_ab_b += 1/2 * (temp + temp.T)
             temp = lib.einsum('ia,jkAa,kBji->AB', t1_1_b, t2_1_b, eris_OVOO, optimize=True)
             M_ab_b -= 1/2 * (temp + temp.T)
             temp = lib.einsum('ia,jkAa,jBki->AB', t1_1_b, t2_1_b, eris_OVOO, optimize=True)
             M_ab_b += 1/2 * (temp + temp.T)
+            chnk_size = uadc_ao2mo.calculate_chunk_size(adc)
+            for a, b in lib.prange(0, nocc_a, chnk_size):
+                if eris.ovvv is None:
+                    eris_ovvv = dfadc.get_ovvv_spin_df(adc, eris.Lov, eris.Lvv, a, chnk_size)
+                else:
+                    eris_ovvv = radc_ao2mo.unpack_eri_1(eris.ovvv[a:b], nvir_a)
+                temp = lib.einsum('ia,iABa->AB', t1_2_a[a:b], eris_ovvv, optimize=True)
+                M_ab_a -= temp + temp.T
+                temp = lib.einsum('ia,iaAB->AB', t1_2_a[a:b], eris_ovvv, optimize=True)
+                M_ab_a += temp + temp.T
+                temp = lib.einsum('iA,ijab,jaBb->AB', t1_1_a, t2_1_a[:, a:b], eris_ovvv, optimize=True)
+                M_ab_a += 1/4 * (temp + temp.T)
+                temp = lib.einsum('iA,ijab,jbBa->AB', t1_1_a, t2_1_a[:, a:b], eris_ovvv, optimize=True)
+                M_ab_a -= 1/4 * (temp + temp.T)
+                temp = lib.einsum('ia,ijAb,jBab->AB', t1_1_a, t2_1_a[:, a:b], eris_ovvv, optimize=True)
+                M_ab_a += temp + temp.T
+                temp = lib.einsum('ia,ijAb,jbaB->AB', t1_1_a, t2_1_a[:, a:b], eris_ovvv, optimize=True)
+                M_ab_a -= temp + temp.T
+                temp = lib.einsum('ia,ijab,jABb->AB', t1_1_a, t2_1_a[:, a:b], eris_ovvv, optimize=True)
+                M_ab_a -= 1/2 * (temp + temp.T)
+                temp = lib.einsum('ia,ijab,jbAB->AB', t1_1_a, t2_1_a[:, a:b], eris_ovvv, optimize=True)
+                M_ab_a += 1/2 * (temp + temp.T)
+                temp = lib.einsum('ia,jiba,jABb->AB', t1_1_b, t2_1_ab[a:b], eris_ovvv, optimize=True)
+                M_ab_a -= 1/2 * (temp + temp.T)
+                temp = lib.einsum('ia,jiba,jbAB->AB', t1_1_b, t2_1_ab[a:b], eris_ovvv, optimize=True)
+                M_ab_a += 1/2 * (temp + temp.T)
+                del eris_ovvv
+            for a, b in lib.prange(0, nocc_b, chnk_size):
+                if eris.OVvv is None:
+                    eris_OVvv = dfadc.get_ovvv_spin_df(adc, eris.LOV, eris.Lvv, a, chnk_size)
+                else:
+                    eris_OVvv = radc_ao2mo.unpack_eri_1(eris.OVvv[a:b], nvir_a)
+                temp = lib.einsum('ia,iaAB->AB', t1_2_b[a:b], eris_OVvv, optimize=True)
+                M_ab_a += temp + temp.T
+                temp = lib.einsum('iA,ijab,jbBa->AB', t1_1_a, t2_1_ab[:, a:b], eris_OVvv, optimize=True)
+                M_ab_a -= 1/2 * (temp + temp.T)
+                temp = lib.einsum('ia,ijAb,jbaB->AB', t1_1_a, t2_1_ab[:, a:b], eris_OVvv, optimize=True)
+                M_ab_a -= temp + temp.T
+                temp = lib.einsum('ia,ijab,jbAB->AB', t1_1_a, t2_1_ab[:, a:b], eris_OVvv, optimize=True)
+                M_ab_a += 1/2 * (temp + temp.T)
+                temp = lib.einsum('ia,ijab,jbAB->AB', t1_1_b, t2_1_b[:, a:b], eris_OVvv, optimize=True)
+                M_ab_a += 1/2 * (temp + temp.T)
+                temp = lib.einsum('ia,ijbA,jBab->AB', t1_1_a, t2_1_ab[:, a:b], eris_OVvv, optimize=True)
+                M_ab_b -= temp + temp.T
+                del eris_OVvv
+            for a, b in lib.prange(0, nocc_a, chnk_size):
+                if eris.ovVV is None:
+                    eris_ovVV = dfadc.get_ovvv_spin_df(adc, eris.Lov, eris.LVV, a, chnk_size)
+                else:
+                    eris_ovVV = radc_ao2mo.unpack_eri_1(eris.ovVV[a:b], nvir_b)
+                temp = lib.einsum('ia,iaAB->AB', t1_2_a[a:b], eris_ovVV, optimize=True)
+                M_ab_b += temp + temp.T
+                temp = lib.einsum('ia,jiAb,jBab->AB', t1_1_b, t2_1_ab[a:b], eris_ovVV, optimize=True)
+                M_ab_a -= temp + temp.T
+                temp = lib.einsum('ia,ijab,jbAB->AB', t1_1_a, t2_1_a[:, a:b], eris_ovVV, optimize=True)
+                M_ab_b += 1/2 * (temp + temp.T)
+                temp = lib.einsum('iA,jiab,jaBb->AB', t1_1_b, t2_1_ab[a:b], eris_ovVV, optimize=True)
+                M_ab_b -= 1/2 * (temp + temp.T)
+                temp = lib.einsum('ia,jibA,jbaB->AB', t1_1_b, t2_1_ab[a:b], eris_ovVV, optimize=True)
+                M_ab_b -= temp + temp.T
+                temp = lib.einsum('ia,jiba,jbAB->AB', t1_1_b, t2_1_ab[a:b], eris_ovVV, optimize=True)
+                M_ab_b += 1/2 * (temp + temp.T)
+                del eris_ovVV
+            for a, b in lib.prange(0, nocc_b, chnk_size):
+                if eris.OVVV is None:
+                    eris_OVVV = dfadc.get_ovvv_spin_df(adc, eris.LOV, eris.LVV, a, chnk_size)
+                else:
+                    eris_OVVV = radc_ao2mo.unpack_eri_1(eris.OVVV[a:b], nvir_b)
+                temp = lib.einsum('ia,iABa->AB', t1_2_b[a:b], eris_OVVV, optimize=True)
+                M_ab_b -= temp + temp.T
+                temp = lib.einsum('ia,iaAB->AB', t1_2_b[a:b], eris_OVVV, optimize=True)
+                M_ab_b += temp + temp.T
+                temp = lib.einsum('ia,ijab,jABb->AB', t1_1_a, t2_1_ab[:, a:b], eris_OVVV, optimize=True)
+                M_ab_b -= 1/2 * (temp + temp.T)
+                temp = lib.einsum('ia,ijab,jbAB->AB', t1_1_a, t2_1_ab[:, a:b], eris_OVVV, optimize=True)
+                M_ab_b += 1/2 * (temp + temp.T)
+                temp = lib.einsum('iA,ijab,jaBb->AB', t1_1_b, t2_1_b[:, a:b], eris_OVVV, optimize=True)
+                M_ab_b += 1/4 * (temp + temp.T)
+                temp = lib.einsum('iA,ijab,jbBa->AB', t1_1_b, t2_1_b[:, a:b], eris_OVVV, optimize=True)
+                M_ab_b -= 1/4 * (temp + temp.T)
+                temp = lib.einsum('ia,ijAb,jBab->AB', t1_1_b, t2_1_b[:, a:b], eris_OVVV, optimize=True)
+                M_ab_b += temp + temp.T
+                temp = lib.einsum('ia,ijAb,jbaB->AB', t1_1_b, t2_1_b[:, a:b], eris_OVVV, optimize=True)
+                M_ab_b -= temp + temp.T
+                temp = lib.einsum('ia,ijab,jABb->AB', t1_1_b, t2_1_b[:, a:b], eris_OVVV, optimize=True)
+                M_ab_b -= 1/2 * (temp + temp.T)
+                temp = lib.einsum('ia,ijab,jbAB->AB', t1_1_b, t2_1_b[:, a:b], eris_OVVV, optimize=True)
+                M_ab_b += 1/2 * (temp + temp.T)
+                del eris_OVVV
             temp = lib.einsum('ijab,ikaA,kBbj->AB', t2_1_a, t2_1_ab, eris_OVvo, optimize=True)
             M_ab_b -= temp + temp.T
             temp = lib.einsum('ijaA,jkBb,iabk->AB', t2_1_ab, t2_1_b, eris_ovVO, optimize=True)
@@ -1799,38 +1785,6 @@ def matvec(adc, M_ab=None, eris=None):
                 eris_ovVO = eris.ovVO
                 eris_ovoo = eris.ovoo
                 eris_ovvo = eris.ovvo
-                if eris.OVVV is None:
-                    chnk_size = uadc_ao2mo.calculate_chunk_size(adc)
-                    eris_OVVV = []
-                    for a, b in lib.prange(0, nocc_b, chnk_size):
-                        eris_OVVV.append(dfadc.get_ovvv_spin_df(adc, eris.LOV, eris.LVV, a, chnk_size))
-                    eris_OVVV = np.concatenate(eris_OVVV, axis=0)
-                else:
-                    eris_OVVV = radc_ao2mo.unpack_eri_1(eris.OVVV, nvir_b)
-                if eris.OVvv is None:
-                    chnk_size = uadc_ao2mo.calculate_chunk_size(adc)
-                    eris_OVvv = []
-                    for a, b in lib.prange(0, nocc_b, chnk_size):
-                        eris_OVvv.append(dfadc.get_ovvv_spin_df(adc, eris.LOV, eris.Lvv, a, chnk_size))
-                    eris_OVvv = np.concatenate(eris_OVvv, axis=0)
-                else:
-                    eris_OVvv = radc_ao2mo.unpack_eri_1(eris.OVvv, nvir_a)
-                if eris.ovVV is None:
-                    chnk_size = uadc_ao2mo.calculate_chunk_size(adc)
-                    eris_ovVV = []
-                    for a, b in lib.prange(0, nocc_a, chnk_size):
-                        eris_ovVV.append(dfadc.get_ovvv_spin_df(adc, eris.Lov, eris.LVV, a, chnk_size))
-                    eris_ovVV = np.concatenate(eris_ovVV, axis=0)
-                else:
-                    eris_ovVV = radc_ao2mo.unpack_eri_1(eris.ovVV, nvir_b)
-                if eris.ovvv is None:
-                    chnk_size = uadc_ao2mo.calculate_chunk_size(adc)
-                    eris_ovvv = []
-                    for a, b in lib.prange(0, nocc_a, chnk_size):
-                        eris_ovvv.append(dfadc.get_ovvv_spin_df(adc, eris.Lov, eris.Lvv, a, chnk_size))
-                    eris_ovvv = np.concatenate(eris_ovvv, axis=0)
-                else:
-                    eris_ovvv = radc_ao2mo.unpack_eri_1(eris.ovvv, nvir_a)
                 s[s_a:f_a] += lib.einsum('iAa,a,ia->A', r_aaa_, e_vir_a, t1_2_a, optimize=True)
                 s[s_a:f_a] -= lib.einsum('iAa,i,ia->A', r_aaa_, e_occ_a, t1_2_a, optimize=True)
                 s[s_a:f_a] += lib.einsum('iAa,jb,ijab->A', r_aaa_, f_ov_a, t2_1_a, optimize=True)
@@ -1843,17 +1797,11 @@ def matvec(adc, M_ab=None, eris=None):
                 s[s_a:f_a] += lib.einsum('iab,ja,ijAb->A', r_aaa_, t1_1_a, eris_oovv, optimize=True)
                 s[s_a:f_a] -= lib.einsum('iab,ja,jAbi->A', r_aaa_, t1_1_a, eris_ovvo, optimize=True)
                 s[s_a:f_a] += 2 *  lib.einsum('iAa,jb,iabj->A', r_aaa_, t1_1_b, eris_ovVO, optimize=True)
-                s[s_a:f_a] -= 1/2 *  lib.einsum('iAa,ijbc,jbac->A', r_aaa_, t2_1_a, eris_ovvv, optimize=True)
-                s[s_a:f_a] += 1/2 *  lib.einsum('iAa,ijbc,jcab->A', r_aaa_, t2_1_a, eris_ovvv, optimize=True)
                 s[s_a:f_a] -= 1/2 *  lib.einsum('iAa,jkab,kbji->A', r_aaa_, t2_1_a, eris_ovoo, optimize=True)
                 s[s_a:f_a] += 1/2 *  lib.einsum('iAa,jkab,jbki->A', r_aaa_, t2_1_a, eris_ovoo, optimize=True)
-                s[s_a:f_a] += lib.einsum('iab,ijac,jAbc->A', r_aaa_, t2_1_a, eris_ovvv, optimize=True)
-                s[s_a:f_a] -= lib.einsum('iab,ijac,jcbA->A', r_aaa_, t2_1_a, eris_ovvv, optimize=True)
                 s[s_a:f_a] -= 1/4 *  lib.einsum('iab,jkab,kAji->A', r_aaa_, t2_1_a, eris_ovoo, optimize=True)
                 s[s_a:f_a] += 1/4 *  lib.einsum('iab,jkab,jAki->A', r_aaa_, t2_1_a, eris_ovoo, optimize=True)
-                s[s_a:f_a] += lib.einsum('iAa,ijbc,jcab->A', r_aaa_, t2_1_ab, eris_OVvv, optimize=True)
                 s[s_a:f_a] -= lib.einsum('iAa,jkab,kbji->A', r_aaa_, t2_1_ab, eris_OVoo, optimize=True)
-                s[s_a:f_a] -= lib.einsum('iab,ijac,jcbA->A', r_aaa_, t2_1_ab, eris_OVvv, optimize=True)
                 s[s_a:f_a] += lib.einsum('iAa,a,ia->A', r_bab, e_vir_b, t1_2_b, optimize=True)
                 s[s_a:f_a] -= lib.einsum('iAa,i,ia->A', r_bab, e_occ_b, t1_2_b, optimize=True)
                 s[s_a:f_a] += lib.einsum('iAa,jb,jiba->A', r_bab, f_ov_a, t2_1_ab, optimize=True)
@@ -1866,17 +1814,10 @@ def matvec(adc, M_ab=None, eris=None):
                 s[s_a:f_a] -= lib.einsum('iAa,jb,ibaj->A', r_bab, t1_1_b, eris_OVVO, optimize=True)
                 s[s_a:f_a] -= lib.einsum('iAa,jb,ijba->A', r_bab, t1_1_b, eris_OOVV, optimize=True)
                 s[s_a:f_a] -= lib.einsum('iab,jb,ijAa->A', r_bab, t1_1_b, eris_OOvv, optimize=True)
-                s[s_a:f_a] += lib.einsum('iAa,jibc,jbac->A', r_bab, t2_1_ab, eris_ovVV, optimize=True)
                 s[s_a:f_a] -= lib.einsum('iAa,jkba,jbki->A', r_bab, t2_1_ab, eris_ovOO, optimize=True)
-                s[s_a:f_a] -= lib.einsum('iab,jiac,jAbc->A', r_bab, t2_1_ab, eris_ovVV, optimize=True)
-                s[s_a:f_a] -= lib.einsum('iab,jicb,jAac->A', r_bab, t2_1_ab, eris_ovvv, optimize=True)
-                s[s_a:f_a] += lib.einsum('iab,jicb,jcaA->A', r_bab, t2_1_ab, eris_ovvv, optimize=True)
                 s[s_a:f_a] += lib.einsum('iab,jkab,jAki->A', r_bab, t2_1_ab, eris_ovOO, optimize=True)
-                s[s_a:f_a] -= 1/2 *  lib.einsum('iAa,ijbc,jbac->A', r_bab, t2_1_b, eris_OVVV, optimize=True)
-                s[s_a:f_a] += 1/2 *  lib.einsum('iAa,ijbc,jcab->A', r_bab, t2_1_b, eris_OVVV, optimize=True)
                 s[s_a:f_a] -= 1/2 *  lib.einsum('iAa,jkab,kbji->A', r_bab, t2_1_b, eris_OVOO, optimize=True)
                 s[s_a:f_a] += 1/2 *  lib.einsum('iAa,jkab,jbki->A', r_bab, t2_1_b, eris_OVOO, optimize=True)
-                s[s_a:f_a] += lib.einsum('iab,ijbc,jcaA->A', r_bab, t2_1_b, eris_OVvv, optimize=True)
                 s[s_a:f_a] += 1/2 *  lib.einsum('iAa,a,jb,ijab->A', r_aaa_, e_vir_a, t1_1_a, t2_1_a, optimize=True)
                 s[s_a:f_a] += lib.einsum('iAa,b,jb,ijab->A', r_aaa_, e_vir_a, t1_1_a, t2_1_a, optimize=True)
                 s[s_a:f_a] -= 1/2 *  lib.einsum('iAa,i,jb,ijab->A', r_aaa_, e_occ_a, t1_1_a, t2_1_a, optimize=True)
@@ -1914,16 +1855,9 @@ def matvec(adc, M_ab=None, eris=None):
                 s[s_b:f_b] += 2 *  lib.einsum('iAa,jb,iabj->A', r_aba, t1_1_b, eris_ovVO, optimize=True)
                 s[s_b:f_b] -= lib.einsum('iab,jA,ibaj->A', r_aba, t1_1_b, eris_ovVO, optimize=True)
                 s[s_b:f_b] -= lib.einsum('iab,ja,jAbi->A', r_aba, t1_1_b, eris_OVvo, optimize=True)
-                s[s_b:f_b] -= 1/2 *  lib.einsum('iAa,ijbc,jbac->A', r_aba, t2_1_a, eris_ovvv, optimize=True)
-                s[s_b:f_b] += 1/2 *  lib.einsum('iAa,ijbc,jcab->A', r_aba, t2_1_a, eris_ovvv, optimize=True)
                 s[s_b:f_b] -= 1/2 *  lib.einsum('iAa,jkab,kbji->A', r_aba, t2_1_a, eris_ovoo, optimize=True)
                 s[s_b:f_b] += 1/2 *  lib.einsum('iAa,jkab,jbki->A', r_aba, t2_1_a, eris_ovoo, optimize=True)
-                s[s_b:f_b] += lib.einsum('iab,ijbc,jcaA->A', r_aba, t2_1_a, eris_ovVV, optimize=True)
-                s[s_b:f_b] += lib.einsum('iAa,ijbc,jcab->A', r_aba, t2_1_ab, eris_OVvv, optimize=True)
                 s[s_b:f_b] -= lib.einsum('iAa,jkab,kbji->A', r_aba, t2_1_ab, eris_OVoo, optimize=True)
-                s[s_b:f_b] -= lib.einsum('iab,ijbc,jAac->A', r_aba, t2_1_ab, eris_OVVV, optimize=True)
-                s[s_b:f_b] += lib.einsum('iab,ijbc,jcaA->A', r_aba, t2_1_ab, eris_OVVV, optimize=True)
-                s[s_b:f_b] -= lib.einsum('iab,ijca,jAbc->A', r_aba, t2_1_ab, eris_OVvv, optimize=True)
                 s[s_b:f_b] += lib.einsum('iab,jkba,kAji->A', r_aba, t2_1_ab, eris_OVoo, optimize=True)
                 s[s_b:f_b] += lib.einsum('iAa,a,ia->A', r_bbb_, e_vir_b, t1_2_b, optimize=True)
                 s[s_b:f_b] -= lib.einsum('iAa,i,ia->A', r_bbb_, e_occ_b, t1_2_b, optimize=True)
@@ -1937,15 +1871,9 @@ def matvec(adc, M_ab=None, eris=None):
                 s[s_b:f_b] += lib.einsum('iab,jA,iabj->A', r_bbb_, t1_1_b, eris_OVVO, optimize=True)
                 s[s_b:f_b] += lib.einsum('iab,ja,ijAb->A', r_bbb_, t1_1_b, eris_OOVV, optimize=True)
                 s[s_b:f_b] -= lib.einsum('iab,ja,jAbi->A', r_bbb_, t1_1_b, eris_OVVO, optimize=True)
-                s[s_b:f_b] += lib.einsum('iAa,jibc,jbac->A', r_bbb_, t2_1_ab, eris_ovVV, optimize=True)
                 s[s_b:f_b] -= lib.einsum('iAa,jkba,jbki->A', r_bbb_, t2_1_ab, eris_ovOO, optimize=True)
-                s[s_b:f_b] -= lib.einsum('iab,jica,jcbA->A', r_bbb_, t2_1_ab, eris_ovVV, optimize=True)
-                s[s_b:f_b] -= 1/2 *  lib.einsum('iAa,ijbc,jbac->A', r_bbb_, t2_1_b, eris_OVVV, optimize=True)
-                s[s_b:f_b] += 1/2 *  lib.einsum('iAa,ijbc,jcab->A', r_bbb_, t2_1_b, eris_OVVV, optimize=True)
                 s[s_b:f_b] -= 1/2 *  lib.einsum('iAa,jkab,kbji->A', r_bbb_, t2_1_b, eris_OVOO, optimize=True)
                 s[s_b:f_b] += 1/2 *  lib.einsum('iAa,jkab,jbki->A', r_bbb_, t2_1_b, eris_OVOO, optimize=True)
-                s[s_b:f_b] += lib.einsum('iab,ijac,jAbc->A', r_bbb_, t2_1_b, eris_OVVV, optimize=True)
-                s[s_b:f_b] -= lib.einsum('iab,ijac,jcbA->A', r_bbb_, t2_1_b, eris_OVVV, optimize=True)
                 s[s_b:f_b] -= 1/4 *  lib.einsum('iab,jkab,kAji->A', r_bbb_, t2_1_b, eris_OVOO, optimize=True)
                 s[s_b:f_b] += 1/4 *  lib.einsum('iab,jkab,jAki->A', r_bbb_, t2_1_b, eris_OVOO, optimize=True)
                 s[s_b:f_b] += 1/2 *  lib.einsum('iAa,a,jb,ijab->A', r_aba, e_vir_a, t1_1_a, t2_1_a, optimize=True)
@@ -1987,21 +1915,9 @@ def matvec(adc, M_ab=None, eris=None):
                     ab_ind_a[1]].reshape(-1)
                 s[s_aaa:f_aaa] -= lib.einsum('a,ia,ACBi->ABC', r_a, t1_1_a, eris_ovvo, optimize=True)[:, ab_ind_a[0],
                     ab_ind_a[1]].reshape(-1)
-                s[s_aaa:f_aaa] += lib.einsum('a,AiBb,iaCb->ABC', r_a, t2_1_a, eris_ovvv, optimize=True)[:,
-                    ab_ind_a[0], ab_ind_a[1]].reshape(-1)
-                s[s_aaa:f_aaa] -= lib.einsum('a,AiBb,ibCa->ABC', r_a, t2_1_a, eris_ovvv, optimize=True)[:,
-                    ab_ind_a[0], ab_ind_a[1]].reshape(-1)
-                s[s_aaa:f_aaa] -= lib.einsum('a,AiCb,iaBb->ABC', r_a, t2_1_a, eris_ovvv, optimize=True)[:,
-                    ab_ind_a[0], ab_ind_a[1]].reshape(-1)
-                s[s_aaa:f_aaa] += lib.einsum('a,AiCb,ibBa->ABC', r_a, t2_1_a, eris_ovvv, optimize=True)[:,
-                    ab_ind_a[0], ab_ind_a[1]].reshape(-1)
                 s[s_aaa:f_aaa] -= 1/2 *  lib.einsum('a,ijBC,jaiA->ABC', r_a, t2_1_a, eris_ovoo, optimize=True)[:,
                     ab_ind_a[0], ab_ind_a[1]].reshape(-1)
                 s[s_aaa:f_aaa] += 1/2 *  lib.einsum('a,ijBC,iajA->ABC', r_a, t2_1_a, eris_ovoo, optimize=True)[:,
-                    ab_ind_a[0], ab_ind_a[1]].reshape(-1)
-                s[s_aaa:f_aaa] -= lib.einsum('a,AiBb,ibCa->ABC', r_a, t2_1_ab, eris_OVvv, optimize=True)[:,
-                    ab_ind_a[0], ab_ind_a[1]].reshape(-1)
-                s[s_aaa:f_aaa] += lib.einsum('a,AiCb,ibBa->ABC', r_a, t2_1_ab, eris_OVvv, optimize=True)[:,
                     ab_ind_a[0], ab_ind_a[1]].reshape(-1)
                 s[s_aaa:f_aaa] -= 1/2 *  lib.einsum('a,A,ia,AiBC->ABC', r_a, e_occ_a, t1_1_a, t2_1_a,
                     optimize=True)[:, ab_ind_a[0], ab_ind_a[1]].reshape(-1)
@@ -2017,11 +1933,7 @@ def matvec(adc, M_ab=None, eris=None):
                 s[s_bab:f_bab] -= lib.einsum('a,iB,ACai->ABC', r_a, t1_1_a, eris_OVvo, optimize=True).reshape(-1)
                 s[s_bab:f_bab] -= lib.einsum('a,ia,ACBi->ABC', r_a, t1_1_a, eris_OVvo, optimize=True).reshape(-1)
                 s[s_bab:f_bab] -= lib.einsum('a,iC,AiaB->ABC', r_a, t1_1_b, eris_OOvv, optimize=True).reshape(-1)
-                s[s_bab:f_bab] -= lib.einsum('a,iABb,iaCb->ABC', r_a, t2_1_ab, eris_ovVV, optimize=True).reshape(-1)
-                s[s_bab:f_bab] -= lib.einsum('a,iAbC,iaBb->ABC', r_a, t2_1_ab, eris_ovvv, optimize=True).reshape(-1)
-                s[s_bab:f_bab] += lib.einsum('a,iAbC,ibBa->ABC', r_a, t2_1_ab, eris_ovvv, optimize=True).reshape(-1)
                 s[s_bab:f_bab] += lib.einsum('a,ijBC,iajA->ABC', r_a, t2_1_ab, eris_ovOO, optimize=True).reshape(-1)
-                s[s_bab:f_bab] += lib.einsum('a,AiCb,ibBa->ABC', r_a, t2_1_b, eris_OVvv, optimize=True).reshape(-1)
                 s[s_bab:f_bab] += 1/2 *  lib.einsum('a,A,ia,iABC->ABC', r_a, e_occ_b, t1_1_a, t2_1_ab,
                     optimize=True).reshape(-1)
                 s[s_bab:f_bab] -= 1/2 *  lib.einsum('a,B,ia,iABC->ABC', r_a, e_vir_a, t1_1_a, t2_1_ab,
@@ -2036,10 +1948,6 @@ def matvec(adc, M_ab=None, eris=None):
                 s[s_aba:f_aba] -= lib.einsum('a,iC,AiaB->ABC', r_b, t1_1_a, eris_ooVV, optimize=True).reshape(-1)
                 s[s_aba:f_aba] -= lib.einsum('a,iB,ACai->ABC', r_b, t1_1_b, eris_ovVO, optimize=True).reshape(-1)
                 s[s_aba:f_aba] -= lib.einsum('a,ia,ACBi->ABC', r_b, t1_1_b, eris_ovVO, optimize=True).reshape(-1)
-                s[s_aba:f_aba] += lib.einsum('a,AiCb,ibBa->ABC', r_b, t2_1_a, eris_ovVV, optimize=True).reshape(-1)
-                s[s_aba:f_aba] -= lib.einsum('a,AiCb,iaBb->ABC', r_b, t2_1_ab, eris_OVVV, optimize=True).reshape(-1)
-                s[s_aba:f_aba] += lib.einsum('a,AiCb,ibBa->ABC', r_b, t2_1_ab, eris_OVVV, optimize=True).reshape(-1)
-                s[s_aba:f_aba] -= lib.einsum('a,AibB,iaCb->ABC', r_b, t2_1_ab, eris_OVvv, optimize=True).reshape(-1)
                 s[s_aba:f_aba] += lib.einsum('a,ijCB,jaiA->ABC', r_b, t2_1_ab, eris_OVoo, optimize=True).reshape(-1)
                 s[s_aba:f_aba] += 1/2 *  lib.einsum('a,A,ia,AiCB->ABC', r_b, e_occ_a, t1_1_b, t2_1_ab,
                     optimize=True).reshape(-1)
@@ -2065,22 +1973,101 @@ def matvec(adc, M_ab=None, eris=None):
                     ab_ind_b[1]].reshape(-1)
                 s[s_bbb:f_bbb] -= lib.einsum('a,ia,ACBi->ABC', r_b, t1_1_b, eris_OVVO, optimize=True)[:, ab_ind_b[0],
                     ab_ind_b[1]].reshape(-1)
-                s[s_bbb:f_bbb] -= lib.einsum('a,iAbB,ibCa->ABC', r_b, t2_1_ab, eris_ovVV, optimize=True)[:,
-                    ab_ind_b[0], ab_ind_b[1]].reshape(-1)
-                s[s_bbb:f_bbb] += lib.einsum('a,iAbC,ibBa->ABC', r_b, t2_1_ab, eris_ovVV, optimize=True)[:,
-                    ab_ind_b[0], ab_ind_b[1]].reshape(-1)
-                s[s_bbb:f_bbb] += lib.einsum('a,AiBb,iaCb->ABC', r_b, t2_1_b, eris_OVVV, optimize=True)[:,
-                    ab_ind_b[0], ab_ind_b[1]].reshape(-1)
-                s[s_bbb:f_bbb] -= lib.einsum('a,AiBb,ibCa->ABC', r_b, t2_1_b, eris_OVVV, optimize=True)[:,
-                    ab_ind_b[0], ab_ind_b[1]].reshape(-1)
-                s[s_bbb:f_bbb] -= lib.einsum('a,AiCb,iaBb->ABC', r_b, t2_1_b, eris_OVVV, optimize=True)[:,
-                    ab_ind_b[0], ab_ind_b[1]].reshape(-1)
-                s[s_bbb:f_bbb] += lib.einsum('a,AiCb,ibBa->ABC', r_b, t2_1_b, eris_OVVV, optimize=True)[:,
-                    ab_ind_b[0], ab_ind_b[1]].reshape(-1)
                 s[s_bbb:f_bbb] -= 1/2 *  lib.einsum('a,ijBC,jaiA->ABC', r_b, t2_1_b, eris_OVOO, optimize=True)[:,
                     ab_ind_b[0], ab_ind_b[1]].reshape(-1)
                 s[s_bbb:f_bbb] += 1/2 *  lib.einsum('a,ijBC,iajA->ABC', r_b, t2_1_b, eris_OVOO, optimize=True)[:,
                     ab_ind_b[0], ab_ind_b[1]].reshape(-1)
+                chnk_size = uadc_ao2mo.calculate_chunk_size(adc)
+                for a, b in lib.prange(0, nocc_a, chnk_size):
+                    if eris.ovvv is None:
+                        eris_ovvv = dfadc.get_ovvv_spin_df(adc, eris.Lov, eris.Lvv, a, chnk_size)
+                    else:
+                        eris_ovvv = radc_ao2mo.unpack_eri_1(eris.ovvv[a:b], nvir_a)
+                    s[s_a:f_a] -= 1/2 * lib.einsum('iAa,ijbc,jbac->A', r_aaa_, t2_1_a[:, a:b], eris_ovvv, optimize=True)
+                    s[s_a:f_a] += 1/2 * lib.einsum('iAa,ijbc,jcab->A', r_aaa_, t2_1_a[:, a:b], eris_ovvv, optimize=True)
+                    s[s_a:f_a] += lib.einsum('iab,ijac,jAbc->A', r_aaa_, t2_1_a[:, a:b], eris_ovvv, optimize=True)
+                    s[s_a:f_a] -= lib.einsum('iab,ijac,jcbA->A', r_aaa_, t2_1_a[:, a:b], eris_ovvv, optimize=True)
+                    s[s_a:f_a] -= lib.einsum('iab,jicb,jAac->A', r_bab, t2_1_ab[a:b], eris_ovvv, optimize=True)
+                    s[s_a:f_a] += lib.einsum('iab,jicb,jcaA->A', r_bab, t2_1_ab[a:b], eris_ovvv, optimize=True)
+                    s[s_b:f_b] -= 1/2 * lib.einsum('iAa,ijbc,jbac->A', r_aba, t2_1_a[:, a:b], eris_ovvv, optimize=True)
+                    s[s_b:f_b] += 1/2 * lib.einsum('iAa,ijbc,jcab->A', r_aba, t2_1_a[:, a:b], eris_ovvv, optimize=True)
+                    s[s_aaa:f_aaa] += lib.einsum('a,AiBb,iaCb->ABC', r_a, t2_1_a[:, a:b], eris_ovvv, optimize=True)[:,
+                        ab_ind_a[0], ab_ind_a[1]].reshape(-1)
+                    s[s_aaa:f_aaa] -= lib.einsum('a,AiBb,ibCa->ABC', r_a, t2_1_a[:, a:b], eris_ovvv, optimize=True)[:,
+                        ab_ind_a[0], ab_ind_a[1]].reshape(-1)
+                    s[s_aaa:f_aaa] -= lib.einsum('a,AiCb,iaBb->ABC', r_a, t2_1_a[:, a:b], eris_ovvv, optimize=True)[:,
+                        ab_ind_a[0], ab_ind_a[1]].reshape(-1)
+                    s[s_aaa:f_aaa] += lib.einsum('a,AiCb,ibBa->ABC', r_a, t2_1_a[:, a:b], eris_ovvv, optimize=True)[:,
+                        ab_ind_a[0], ab_ind_a[1]].reshape(-1)
+                    s[s_bab:f_bab] -= lib.einsum(
+                        'a,iAbC,iaBb->ABC', r_a, t2_1_ab[a:b], eris_ovvv, optimize=True).reshape(-1)
+                    s[s_bab:f_bab] += lib.einsum(
+                        'a,iAbC,ibBa->ABC', r_a, t2_1_ab[a:b], eris_ovvv, optimize=True).reshape(-1)
+                    del eris_ovvv
+                for a, b in lib.prange(0, nocc_b, chnk_size):
+                    if eris.OVvv is None:
+                        eris_OVvv = dfadc.get_ovvv_spin_df(adc, eris.LOV, eris.Lvv, a, chnk_size)
+                    else:
+                        eris_OVvv = radc_ao2mo.unpack_eri_1(eris.OVvv[a:b], nvir_a)
+                    s[s_a:f_a] += lib.einsum('iAa,ijbc,jcab->A', r_aaa_, t2_1_ab[:, a:b], eris_OVvv, optimize=True)
+                    s[s_a:f_a] -= lib.einsum('iab,ijac,jcbA->A', r_aaa_, t2_1_ab[:, a:b], eris_OVvv, optimize=True)
+                    s[s_a:f_a] += lib.einsum('iab,ijbc,jcaA->A', r_bab, t2_1_b[:, a:b], eris_OVvv, optimize=True)
+                    s[s_b:f_b] += lib.einsum('iAa,ijbc,jcab->A', r_aba, t2_1_ab[:, a:b], eris_OVvv, optimize=True)
+                    s[s_b:f_b] -= lib.einsum('iab,ijca,jAbc->A', r_aba, t2_1_ab[:, a:b], eris_OVvv, optimize=True)
+                    s[s_aaa:f_aaa] -= lib.einsum('a,AiBb,ibCa->ABC', r_a, t2_1_ab[:, a:b], eris_OVvv, optimize=True)[:,
+                        ab_ind_a[0], ab_ind_a[1]].reshape(-1)
+                    s[s_aaa:f_aaa] += lib.einsum('a,AiCb,ibBa->ABC', r_a, t2_1_ab[:, a:b], eris_OVvv, optimize=True)[:,
+                        ab_ind_a[0], ab_ind_a[1]].reshape(-1)
+                    s[s_bab:f_bab] += lib.einsum(
+                        'a,AiCb,ibBa->ABC', r_a, t2_1_b[:, a:b], eris_OVvv, optimize=True).reshape(-1)
+                    s[s_aba:f_aba] -= lib.einsum(
+                        'a,AibB,iaCb->ABC', r_b, t2_1_ab[:, a:b], eris_OVvv, optimize=True).reshape(-1)
+                    del eris_OVvv
+                for a, b in lib.prange(0, nocc_a, chnk_size):
+                    if eris.ovVV is None:
+                        eris_ovVV = dfadc.get_ovvv_spin_df(adc, eris.Lov, eris.LVV, a, chnk_size)
+                    else:
+                        eris_ovVV = radc_ao2mo.unpack_eri_1(eris.ovVV[a:b], nvir_b)
+                    s[s_a:f_a] += lib.einsum('iAa,jibc,jbac->A', r_bab, t2_1_ab[a:b], eris_ovVV, optimize=True)
+                    s[s_a:f_a] -= lib.einsum('iab,jiac,jAbc->A', r_bab, t2_1_ab[a:b], eris_ovVV, optimize=True)
+                    s[s_b:f_b] += lib.einsum('iab,ijbc,jcaA->A', r_aba, t2_1_a[:, a:b], eris_ovVV, optimize=True)
+                    s[s_b:f_b] += lib.einsum('iAa,jibc,jbac->A', r_bbb_, t2_1_ab[a:b], eris_ovVV, optimize=True)
+                    s[s_b:f_b] -= lib.einsum('iab,jica,jcbA->A', r_bbb_, t2_1_ab[a:b], eris_ovVV, optimize=True)
+                    s[s_bab:f_bab] -= lib.einsum(
+                        'a,iABb,iaCb->ABC', r_a, t2_1_ab[a:b], eris_ovVV, optimize=True).reshape(-1)
+                    s[s_aba:f_aba] += lib.einsum(
+                        'a,AiCb,ibBa->ABC', r_b, t2_1_a[:, a:b], eris_ovVV, optimize=True).reshape(-1)
+                    s[s_bbb:f_bbb] -= lib.einsum('a,iAbB,ibCa->ABC', r_b, t2_1_ab[a:b], eris_ovVV, optimize=True)[:,
+                        ab_ind_b[0], ab_ind_b[1]].reshape(-1)
+                    s[s_bbb:f_bbb] += lib.einsum('a,iAbC,ibBa->ABC', r_b, t2_1_ab[a:b], eris_ovVV, optimize=True)[:,
+                        ab_ind_b[0], ab_ind_b[1]].reshape(-1)
+                    del eris_ovVV
+                for a, b in lib.prange(0, nocc_b, chnk_size):
+                    if eris.OVVV is None:
+                        eris_OVVV = dfadc.get_ovvv_spin_df(adc, eris.LOV, eris.LVV, a, chnk_size)
+                    else:
+                        eris_OVVV = radc_ao2mo.unpack_eri_1(eris.OVVV[a:b], nvir_b)
+                    s[s_a:f_a] -= 1/2 * lib.einsum('iAa,ijbc,jbac->A', r_bab, t2_1_b[:, a:b], eris_OVVV, optimize=True)
+                    s[s_a:f_a] += 1/2 * lib.einsum('iAa,ijbc,jcab->A', r_bab, t2_1_b[:, a:b], eris_OVVV, optimize=True)
+                    s[s_b:f_b] -= lib.einsum('iab,ijbc,jAac->A', r_aba, t2_1_ab[:, a:b], eris_OVVV, optimize=True)
+                    s[s_b:f_b] += lib.einsum('iab,ijbc,jcaA->A', r_aba, t2_1_ab[:, a:b], eris_OVVV, optimize=True)
+                    s[s_b:f_b] -= 1/2 * lib.einsum('iAa,ijbc,jbac->A', r_bbb_, t2_1_b[:, a:b], eris_OVVV, optimize=True)
+                    s[s_b:f_b] += 1/2 * lib.einsum('iAa,ijbc,jcab->A', r_bbb_, t2_1_b[:, a:b], eris_OVVV, optimize=True)
+                    s[s_b:f_b] += lib.einsum('iab,ijac,jAbc->A', r_bbb_, t2_1_b[:, a:b], eris_OVVV, optimize=True)
+                    s[s_b:f_b] -= lib.einsum('iab,ijac,jcbA->A', r_bbb_, t2_1_b[:, a:b], eris_OVVV, optimize=True)
+                    s[s_aba:f_aba] -= lib.einsum(
+                        'a,AiCb,iaBb->ABC', r_b, t2_1_ab[:, a:b], eris_OVVV, optimize=True).reshape(-1)
+                    s[s_aba:f_aba] += lib.einsum(
+                        'a,AiCb,ibBa->ABC', r_b, t2_1_ab[:, a:b], eris_OVVV, optimize=True).reshape(-1)
+                    s[s_bbb:f_bbb] += lib.einsum('a,AiBb,iaCb->ABC', r_b, t2_1_b[:, a:b], eris_OVVV, optimize=True)[:,
+                        ab_ind_b[0], ab_ind_b[1]].reshape(-1)
+                    s[s_bbb:f_bbb] -= lib.einsum('a,AiBb,ibCa->ABC', r_b, t2_1_b[:, a:b], eris_OVVV, optimize=True)[:,
+                        ab_ind_b[0], ab_ind_b[1]].reshape(-1)
+                    s[s_bbb:f_bbb] -= lib.einsum('a,AiCb,iaBb->ABC', r_b, t2_1_b[:, a:b], eris_OVVV, optimize=True)[:,
+                        ab_ind_b[0], ab_ind_b[1]].reshape(-1)
+                    s[s_bbb:f_bbb] += lib.einsum('a,AiCb,ibBa->ABC', r_b, t2_1_b[:, a:b], eris_OVVV, optimize=True)[:,
+                        ab_ind_b[0], ab_ind_b[1]].reshape(-1)
+                    del eris_OVVV
                 s[s_bbb:f_bbb] -= 1/2 *  lib.einsum('a,A,ia,AiBC->ABC', r_b, e_occ_b, t1_1_b, t2_1_b,
                     optimize=True)[:, ab_ind_b[0], ab_ind_b[1]].reshape(-1)
                 s[s_bbb:f_bbb] += 1/2 *  lib.einsum('a,B,ia,AiBC->ABC', r_b, e_vir_b, t1_1_b, t2_1_b,

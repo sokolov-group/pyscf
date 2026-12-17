@@ -459,7 +459,6 @@ def matvec(adc, M_ij=None, eris=None):
                 chnk_size = nocc
             a = 0
             temp_singles = np.zeros(ncvs)
-            temp_doubles = np.zeros((nvir,nvir,nvir))
             for p in range(0,ncvs,chnk_size):
                 if getattr(adc, 'with_df', None):
                     eris_ceee = dfadc.get_ovvv_df(
@@ -480,15 +479,16 @@ def matvec(adc, M_ij=None, eris=None):
                 temp_singles[a:a+k] += lib.einsum('abc,icab->i',
                                                   temp_1_evc, eris_ceee, optimize=True)
                 temp_doubles = lib.einsum('i,icab->cba',r1[a:a+k],eris_ceee,optimize=True)
-                s[s1:f1] += temp_singles
                 s[s2_ecc:f2_ecc] += lib.einsum('cba,kjcb->ajk',
                                                temp_doubles, t2_1_ccee, optimize=True).reshape(-1)
                 s[s2_ecv:f2_ecv] += lib.einsum('cba,kjcb->ajk',
                                                temp_doubles, t2_1_vcee, optimize=True).reshape(-1)
                 s[s2_evc:f2_evc] += lib.einsum('cba,kjcb->ajk',
                                                temp_doubles, t2_1_cvee, optimize=True).reshape(-1)
-                del eris_ceee, temp_singles, temp_doubles
+                del eris_ceee, temp_doubles
                 a += k
+            s[s1:f1] += temp_singles
+            del temp_singles
 
             # ADC(3) jka-i
             temp_1_c_a  = lib.einsum('I,lbIK->Kbl',r1,eris_oecc, optimize=True)
