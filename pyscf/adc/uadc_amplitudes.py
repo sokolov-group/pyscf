@@ -949,7 +949,7 @@ def compute_amplitudes(myadc, eris):
                 for a,b in lib.prange(0,nocc_b,chnk_size):
                     eris_OVvv = dfadc.get_ovvv_spin_df(
                         myadc, eris.LOV, eris.Lvv, a, chnk_size).reshape(-1,nvir_b,nvir_a,nvir_a)
-                    t1_3_a += 2*lib.einsum('Ia,ib,ibAa->IA',t1_1_a,t1_1_b,eris_OVvv,optimize=True)
+                    t1_3_a += 2*lib.einsum('Ia,ib,ibAa->IA',t1_1_a,t1_1_b[a:b],eris_OVvv,optimize=True)
                     t1_3_b[a:b] += lib.einsum('IAab,ib,ia->IA',eris_OVvv,t1_1_a,t1_1_a,optimize=True)
                     del eris_OVvv
             else :
@@ -965,9 +965,9 @@ def compute_amplitudes(myadc, eris):
                         myadc, eris.Lov, eris.Lvv, a, chnk_size).reshape(-1,nvir_a,nvir_a,nvir_a)
                     t1_3_a[a:b] += lib.einsum('IAab,ib,ia->IA',eris_ovvv,t1_1_a,t1_1_a,optimize=True)
                     t1_3_a[a:b] -= lib.einsum('IabA,ia,ib->IA',eris_ovvv,t1_1_a,t1_1_a,optimize=True)
-                    t1_3_a -= lib.einsum('iAab,ib,Ia->IA',eris_ovvv,t1_1_a,t1_1_a,optimize=True)
-                    t1_3_a += 2*lib.einsum('iaAb,ia,Ib->IA',eris_ovvv,t1_1_a,t1_1_a,optimize=True)
-                    t1_3_a -= lib.einsum('iaAb,ib,Ia->IA',eris_ovvv,t1_1_a,t1_1_a,optimize=True)
+                    t1_3_a -= lib.einsum('iAab,ib,Ia->IA',eris_ovvv,t1_1_a[a:b],t1_1_a,optimize=True)
+                    t1_3_a += 2*lib.einsum('iaAb,ia,Ib->IA',eris_ovvv,t1_1_a[a:b],t1_1_a,optimize=True)
+                    t1_3_a -= lib.einsum('iaAb,ib,Ia->IA',eris_ovvv,t1_1_a[a:b],t1_1_a,optimize=True)
                     del eris_ovvv
             else :
                 eris_ovvv = radc_ao2mo.unpack_eri_1(eris.ovvv, nvir_a)
@@ -984,7 +984,7 @@ def compute_amplitudes(myadc, eris):
                     eris_ovVV = dfadc.get_ovvv_spin_df(
                         myadc, eris.Lov, eris.LVV, a, chnk_size).reshape(-1,nvir_a,nvir_b,nvir_b)
                     t1_3_a[a:b] += lib.einsum('IAab,ib,ia->IA',eris_ovVV,t1_1_b,t1_1_b,optimize=True)
-                    t1_3_b += 2*lib.einsum('ia,Ib,iaAb->IA',t1_1_a,t1_1_b,eris_ovVV,optimize=True)
+                    t1_3_b += 2*lib.einsum('ia,Ib,iaAb->IA',t1_1_a[a:b],t1_1_b,eris_ovVV,optimize=True)
                     del eris_ovVV
             else :
                 eris_ovVV = radc_ao2mo.unpack_eri_1(eris.ovVV, nvir_b)
@@ -999,9 +999,9 @@ def compute_amplitudes(myadc, eris):
                         myadc, eris.LOV, eris.LVV, a, chnk_size).reshape(-1,nvir_b,nvir_b,nvir_b)
                     t1_3_b[a:b] += lib.einsum('IAab,ib,ia->IA',eris_OVVV,t1_1_b,t1_1_b,optimize=True)
                     t1_3_b[a:b] -= lib.einsum('IabA,ia,ib->IA',eris_OVVV,t1_1_b,t1_1_b,optimize=True)
-                    t1_3_b -= lib.einsum('iAab,ib,Ia->IA',eris_OVVV,t1_1_b,t1_1_b,optimize=True)
-                    t1_3_b += 2*lib.einsum('iaAb,ia,Ib->IA',eris_OVVV,t1_1_b,t1_1_b,optimize=True)
-                    t1_3_b -= lib.einsum('iaAb,ib,Ia->IA',eris_OVVV,t1_1_b,t1_1_b,optimize=True)
+                    t1_3_b -= lib.einsum('iAab,ib,Ia->IA',eris_OVVV,t1_1_b[a:b],t1_1_b,optimize=True)
+                    t1_3_b += 2*lib.einsum('iaAb,ia,Ib->IA',eris_OVVV,t1_1_b[a:b],t1_1_b,optimize=True)
+                    t1_3_b -= lib.einsum('iaAb,ib,Ia->IA',eris_OVVV,t1_1_b[a:b],t1_1_b,optimize=True)
                     del eris_OVVV
             else :
                 eris_OVVV = radc_ao2mo.unpack_eri_1(eris.OVVV, nvir_b)
