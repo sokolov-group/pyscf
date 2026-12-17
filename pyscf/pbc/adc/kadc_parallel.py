@@ -24,6 +24,7 @@ a time. Only child processes change their native thread settings.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from importlib import import_module
 import json
 import os
 from pathlib import Path
@@ -39,6 +40,7 @@ from pyscf.lib import logger
 from pyscf.pbc import gto
 from pyscf.pbc.adc import kadc_driver
 from pyscf.pbc.adc.kadc_ao2mo import _ChemistsERIs
+from pyscf.pbc.adc.kadc_rhf_lib import einsum
 
 _ORBITALS = ('mo_coeff', 'mo_energy', 'mo_occ')
 _THREADS = ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS',
@@ -53,6 +55,20 @@ def _worker_class(name):
     drivers = (adc.KRADCIP, adc.KRADCEA, adc.KRADCEE)
     if isinstance(cls, type) and issubclass(cls, drivers):
         return cls
+    return None
+
+
+def _tensor_backend_ref(adc):
+    """Identify the default or a module-level callable for fresh workers."""
+    backend = adc.tensor_backend
+    if backend is einsum:
+        return ()
+    module = getattr(backend, '__module__', None)
+    name = getattr(backend, '__name__', None)
+    owner = sys.modules.get(module)
+    if (module != '__main__' and getattr(owner, '__spec__', None) is not None
+            and name is not None and getattr(owner, name, None) is backend):
+        return module, name
     return None
 
 
@@ -79,7 +95,9 @@ def worker_count(adc, shifts, nroots, guess, arrays=None):
     small = adc.nkpts < 8 and adc.vector_size() < 10000
     if (len(shifts) < 2 or limit == 1 or
             _worker_class(type(adc).__name__) is not type(adc) or
-            any(callable(getattr(type(adc), k, None)) for k in vars(adc)) or
+            _tensor_backend_ref(adc) is None or
+            any(callable(getattr(type(adc), k, None))
+                for k in vars(adc) if k != 'tensor_backend') or
             (limit is None and small and adc.method != 'adc(3)')):
         return 1
     threads = lib.num_threads()
@@ -93,7 +111,7 @@ def worker_count(adc, shifts, nroots, guess, arrays=None):
     vector = item * adc.vector_size()
     space = adc.max_space + 6 * (nroots - 1)
     private = 192_000_000 + (2 * space + 8 * nroots + 4) * vector
-    private += adc.estimate_worker_memory(item)
+    private += adc._worker_workspace_bytes
     if arrays is None:
         data = reference_arrays(adc, getattr(adc, 'eris', None), guess)
         arrays = worker_arrays(adc, data, None)
@@ -129,7 +147,7 @@ def reference_arrays(adc, eris, guess):
 
 def worker_arrays(adc, reference, shared):
     """Skip integral blocks that only the parent needs to build IMDS."""
-    blocks = adc._worker_blocks()
+    blocks = adc._worker_eri_blocks()
     arrays = {key: value for key, value in reference.items()
               if key not in _ChemistsERIs.block_names or key in blocks}
     if isinstance(shared, tuple):
@@ -161,13 +179,18 @@ def settings(adc):
         adc: Parent driver whose reference arrays are exported separately.
 
     Returns:
-        dict: Solver, contraction and sector options. Workers recompute
-            automatic chunk sizes locally.
+        dict or None: Serializable options for workers and checkpoints,
+            or None for a callback local to the current process. Workers
+            recompute automatic chunk sizes locally.
     """
+    backend = _tensor_backend_ref(adc)
+    if backend is None:
+        return None
     keys = ('method', 'exxdiv', 'conv_tol', 'tol_residual', 'max_space',
             'max_cycle', 'compute_properties', 'approx_trans_moments',
-            'momentum_chunk_size', 'tensor_backend')
+            'momentum_chunk_size')
     options = {key: getattr(adc, key) for key in keys + adc._worker_options}
+    options['tensor_backend'] = backend
     if adc._chunk_size_manual:
         options['chunk_size'] = adc.chunk_size
     return options
@@ -234,6 +257,10 @@ def _worker(folder, cell, driver, frozen, options, jobs, nroots):
                          [data[f'{key}-{k}'] for k in range(len(kpts))])
     cls = _worker_class(driver)
     adc = cls(gto.Cell.loads(cell), kpts=kpts, frozen=frozen, **orbitals)
+    backend = options.pop('tensor_backend')
+    if backend:
+        module, name = backend
+        adc.tensor_backend = getattr(import_module(module), name)
     adc.set(**options)
     adc.t1 = data.get('t1_2'), data.get('t1_3')
     adc.t2 = data['t2_1'], data.get('t2_2')

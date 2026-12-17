@@ -22,8 +22,5 @@ KADCBase is the abstract driver interface for additional reference families.
 For frozen natural orbitals, select KRADCIPFNO, KRADCEAFNO or KRADCEEFNO.
 """
 from pyscf.pbc.adc.kadc_driver import KADCBase
-from pyscf.pbc.adc.kadc_rhf import KRADCBase
-from pyscf.pbc.adc.kadc_rhf_ip import KRADCIP
-from pyscf.pbc.adc.kadc_rhf_ea import KRADCEA
-from pyscf.pbc.adc.kadc_rhf_ee import KRADCEE
+from pyscf.pbc.adc.kadc_rhf import KRADCBase, KRADCEA, KRADCEE, KRADCIP
 from pyscf.pbc.adc.kadc_fno import KRADCIPFNO, KRADCEAFNO, KRADCEEFNO

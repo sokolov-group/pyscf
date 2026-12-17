@@ -30,10 +30,8 @@ import numpy as np
 
 from pyscf import lib
 from pyscf.lib import logger
-from pyscf.pbc.adc.kadc_rhf import KRADCBase, mo_splitter
-from pyscf.pbc.adc.kadc_rhf_ip import KRADCIP
-from pyscf.pbc.adc.kadc_rhf_ea import KRADCEA
-from pyscf.pbc.adc.kadc_rhf_ee import KRADCEE
+from pyscf.pbc.adc.kadc_ao2mo import mo_splitter
+from pyscf.pbc.adc.kadc_rhf import KRADCBase, KRADCEA, KRADCEE, KRADCIP
 from pyscf.pbc.mp.kmp2 import padding_k_idx
 
 
@@ -75,9 +73,7 @@ class _KRADCFNO(KRADCBase):
     arrays correspond to the final run, rather than a list of all runs.
 
     Methods:
-        kernel_gs: Generate FNO spaces and compute their reference
-            correlation energies.
-        kernel: Generate ground/state-specific FNO spaces and charged
+        kernel: Build FNO spaces and compute correlation energies or
             excitation corrections.
         compute_correction: Calculate canonical-minus-FNO corrections with the
             current ADC method.
@@ -106,7 +102,7 @@ class _KRADCFNO(KRADCBase):
         ...     cell, cell.make_kpts([1, 1, 2]),
         ...     exxdiv=None).density_fit().run()
         >>> mykradc_fno = KRADCIPFNO(kmf)
-        >>> energy = mykradc_fno.kernel_gs(nvir_act=1)
+        >>> energy = mykradc_fno.kernel(nroots=0, nvir_act=1)
         >>> round(energy, 8), round(mykradc_fno.correct_corr(energy), 8)
         (-0.00416766, -0.00416766)
         >>> int(mykradc_fno.nvir), len(mykradc_fno.mo_coeff)
@@ -150,65 +146,6 @@ class _KRADCFNO(KRADCBase):
         self.ref_state = None
         self.e_corr_fno = None
 
-    def kernel_gs(self, *, thresh=1e-4, pct_occ=None, nvir_act=None):
-        r"""Generate FNO spaces and compute their reference correlation
-        energies.
-
-        Compute one canonical reference density, then construct each requested
-        truncation from the same canonical MOs. Record the per-cell additive
-        correction :math:`\Delta E_c=E_c^{can}-E_c^{FNO}` separately from the
-        returned active-space energy. This method selects ground-density FNOs,
-        setting ref_state to None.
-
-        Args:
-            thresh (float or sequence): Natural occupation cutoff, default
-                1e-4;
-                retain occupations strictly greater than this cutoff when no
-                higher-priority selection is given.
-            pct_occ (float or sequence, optional): Fraction in [0,1] used by
-                the cumulative-occupation rule documented in make_fno().
-            nvir_act (int or sequence, optional): Explicit virtual count,
-                taking precedence over both pct_occ and thresh.
-
-        Returns:
-            float or list[float]: Active-space correlation energy in Hartree
-            per primitive cell for each run. Store it as e_corr_fno;
-            delta_e_corr is separate. With multiple runs, MO coefficients,
-            energies, occupations and frozen lists become per-run collections.
-            Amplitudes remain those of the last run. correct_corr() adds the
-            corresponding correction.
-
-        Examples:
-            >>> import numpy as np
-            >>> from pyscf.pbc import gto, scf
-            >>> from pyscf.pbc.adc import KRADCIPFNO
-            >>> cell = gto.M(
-            ...     atom='He 0 0 0',
-            ...     a=np.eye(3) * 3,
-            ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
-            ...     verbose=0)
-            >>> kmf = scf.KRHF(
-            ...     cell, cell.make_kpts([1, 1, 2]),
-            ...     exxdiv=None).density_fit().run()
-            >>> mykradc_fno = KRADCIPFNO(kmf)
-            >>> energies = mykradc_fno.kernel_gs(nvir_act=[1, 1])
-            >>> np.round(energies, 8).tolist()
-            [-0.00416766, -0.00416766]
-            >>> len(mykradc_fno.mo_coeff), len(mykradc_fno.delta_e_corr)
-            (2, 2)
-        """
-        cput0 = (logger.process_clock(), logger.perf_counter())
-        log = logger.Logger(self.stdout, self.verbose)
-        logger.info(self, 'generate fno with correction for the ground state')
-        self.ref_state = None
-
-        # Build the reference density once for the entire threshold scan.
-        self.make_ss_rdm1(log, cput0, if_gs=True)
-
-        self._scan_thresholds(thresh, pct_occ, nvir_act, if_gs=True)
-        log.timer('gs FNO', *cput0)
-        return self.e_corr_fno
-
     def kernel(self, nroots=None, guess=None, *, thresh=1e-4,
                pct_occ=None, nvir_act=None, kptlist=None):
         r"""Generate ground/state-specific FNO spaces and excitation
@@ -241,8 +178,9 @@ class _KRADCFNO(KRADCBase):
             None or float or list[float]: Positive-root runs store results in
             e_ssfno/v_ssfno/p_ssfno, e_corr_fno and correction attributes and
             return None. Multiple settings produce per-run lists.
-            Nonpositive-root runs return the scalar/list from
-            kernel_gs() instead.
+            For nroots=0, use the ground-state density and return the
+            truncated correlation energy per cell in Hartree, or a list
+            for multiple cutoffs. Apply correct_corr() separately.
 
         Raises:
             TypeError: nroots is not an integer.
@@ -274,23 +212,22 @@ class _KRADCFNO(KRADCBase):
             nroots = self.nroots
         if not isinstance(nroots, (int, np.integer)):
             raise TypeError('nroots must be an integer.')
-        # A reference-only calculation needs no state selection.
-        if nroots < 1:
-            energy = self.kernel_gs(
-                thresh=thresh, pct_occ=pct_occ, nvir_act=nvir_act)
-            self._set_results()
-            logger.info(self, f'nroots = {nroots}; only the FNO ground state '
-                        'was calculated.')
-            return energy
         cput0 = (logger.process_clock(), logger.perf_counter())
         log = logger.Logger(self.stdout, self.verbose)
-        kptlist = list(range(self.nkpts) if kptlist is None else kptlist)
+        reference_only = nroots < 1
+        if reference_only:
+            self.ref_state = None
+        else:
+            kptlist = list(range(self.nkpts) if kptlist is None else kptlist)
 
         # Use the same canonical density for every virtual-space cutoff.
-        self.make_ss_rdm1(log, cput0, kptlist, nroots, guess)
-
-        self._scan_thresholds(thresh, pct_occ, nvir_act, kptlist=kptlist,
-                              nroots=nroots, guess=guess)
+        self.make_ss_rdm1(log, cput0, kptlist, nroots, guess,
+                          if_gs=reference_only)
+        self._scan_thresholds(thresh, pct_occ, nvir_act, if_gs=reference_only,
+                              kptlist=kptlist, nroots=nroots, guess=guess)
+        if reference_only:
+            log.timer('gs FNO', *cput0)
+            return self.e_corr_fno
         log.timer('es FNO', *cput0)
 
     def _scan_thresholds(self, thresh, pct_occ, nvir_act, *, if_gs=False,
@@ -368,7 +305,7 @@ class _KRADCFNO(KRADCBase):
             ``solver.compute_correction(if_gs=True)`` for the energy offset.
         """
         if if_gs:
-            super().kernel_gs()
+            super().kernel(nroots=0)
         else:
             self.e_ssfno, self.v_ssfno, self.p_ssfno, _ = super().kernel(
                 nroots, guess=guess, kptlist=kptlist)
@@ -436,7 +373,7 @@ class _KRADCFNO(KRADCBase):
             ...     cell, cell.make_kpts([1, 1, 2]),
             ...     exxdiv=None).density_fit().run()
             >>> mykradc_fno = KRADCIPFNO(kmf)
-            >>> energy = mykradc_fno.kernel_gs(nvir_act=1)
+            >>> energy = mykradc_fno.kernel(nroots=0, nvir_act=1)
             >>> round(mykradc_fno.correct_corr(energy), 8)
             -0.00416766
         """
@@ -501,7 +438,7 @@ class _KRADCFNO(KRADCBase):
             selection = self._select_states(kptlist)
 
         if if_gs:
-            super().kernel_gs()
+            super().kernel(nroots=0)
         else:
             self.e_can, self.v_can, self.p_can, _ = super().kernel(
                 nroots, guess=guess, kptlist=kptlist)
@@ -741,7 +678,7 @@ class KRADCIPFNO(_ChargedFNO, KRADCIP):
     truncation/correction methods are documented by _KRADCFNO.
 
     Methods:
-        Inherits kernel, kernel_gs, make_fno and correction methods
+        Inherits kernel, make_fno and correction methods
             from _KRADCFNO.
     """
 
@@ -754,7 +691,7 @@ class KRADCEAFNO(_ChargedFNO, KRADCEA):
     truncation/correction methods are documented by _KRADCFNO.
 
     Methods:
-        Inherits kernel, kernel_gs, make_fno and correction methods
+        Inherits kernel, make_fno and correction methods
             from _KRADCFNO.
     """
 
@@ -766,7 +703,7 @@ class KRADCEEFNO(_KRADCFNO, KRADCEE):
     transition densities do not supply state-specific FNO densities.
 
     Methods:
-        Inherits kernel, kernel_gs, make_fno and correction methods
+        Inherits kernel, make_fno and correction methods
             from _KRADCFNO.
     """
 

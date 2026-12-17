@@ -16,12 +16,13 @@
 #         Alexander Sokolov <alexander.y.sokolov@gmail.com>
 #
 
-"""Reference and state one-particle densities for periodic ADC."""
+"""Restricted ADC reference densities and shared IP/EA properties."""
 
 import numpy as np
+from scipy.linalg import eigh
 
 from pyscf.lib import logger
-from pyscf.pbc.adc.kadc_momentum import einsum
+from pyscf.pbc.adc.kadc_rhf_lib import einsum
 from pyscf.pbc.mp.kmp2 import get_frozen_mask, padded_mo_coeff, padding_k_idx
 
 
@@ -608,3 +609,80 @@ def _add_ea_mixed_density(ov, ki, kshift, L2, R1, direct):
     ov[ki] -= 2 * einsum(
         'kiab,b,kIiAa->IA',
         L2_isb, R1, direct[:, ki])
+
+
+# Transition properties shared by IP and EA
+
+
+def charged_transition_moments(adc, kshift):
+    """Assemble the IP/EA transition matrix, one row per active MO."""
+    nmo = adc.nmo
+    # Fill rows directly to avoid duplicating a full transition matrix.
+    moments = np.empty((nmo, adc.vector_size()), dtype=complex)
+    for orb in range(nmo):
+        moments[orb] = adc.get_trans_moments_orbital(orb, kshift)
+    return moments
+
+
+def charged_properties(adc, kshift, U, nroots=None, *, energies=None):
+    """Project normalized IP/EA roots onto transition orbitals.
+
+    U holds the root columns. P includes both spin channels.
+    See Banerjee and Sokolov (2022), DOI 10.1021/acs.jctc.2c00565,
+    Eqs. (4)–(8).
+    """
+    if nroots is None:
+        nroots = adc.nroots
+    if U.shape != (adc.vector_size(), nroots):
+        raise ValueError('U must have shape (vector_size(), nroots).')
+    T = adc.get_trans_moments(kshift)
+    adc.renormalize_eigenvectors(kshift, U, nroots)
+    X = T @ U
+    _resolve_degenerate_poles(adc, kshift, energies, U, X)
+    return 2.0 * einsum('pi,pi->i', X.conj(), X).real, X
+
+
+def _resolve_degenerate_poles(adc, kshift, energies, vectors, amplitudes):
+    """Choose metric-orthonormal roots ordered by decreasing strength.
+
+    Davidson can return nonorthogonal right eigenvectors inside a
+    degenerate eigenspace. Diagonalize the transition overlap in the
+    small root space using the charged metric as its Gram matrix.
+    This fixes a reproducible strength convention within a complete
+    multiplet. Rotate both the states and their transition amplitudes.
+    """
+    if energies is None:
+        return
+    energies = np.asarray(energies)
+    if energies.shape != (vectors.shape[1],):
+        raise ValueError('Expected one energy per root.')
+    # Only rotate numerical degeneracies, never use the much looser
+    # Davidson convergence threshold to merge nearby physical poles.
+    start = 0
+    while start < len(energies):
+        stop = start + 1
+        while (stop < len(energies) and
+               abs(energies[stop] - energies[start]) <= 1e-10):
+            stop += 1
+        if stop - start > 1:
+            roots = vectors[:, start:stop]
+            poles = amplitudes[:, start:stop]
+            gram = np.array([
+                [adc._metric_overlap(kshift, u, v) for v in roots.T]
+                for u in roots.T])
+            _, rotation = eigh(poles.conj().T @ poles, gram)
+            rotation = rotation[:, ::-1]
+            roots[:] = roots @ rotation
+            poles[:] = poles @ rotation
+        start = stop
+
+
+@property
+def charged_transition_axes(self):
+    """Return the orbital-by-root axes of the charged amplitudes."""
+    return (self.nmo, None)
+
+
+def charged_root_columns(self, kshift, roots):
+    """Expose writable IP/EA roots when computing properties."""
+    return roots.T if self.compute_properties else None

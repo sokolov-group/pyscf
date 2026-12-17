@@ -20,79 +20,55 @@ Use `KRADCEA` for attachment or `KRADCEE` for neutral excitations. For EE,
 `kptlist` selects momentum transfers and the last two results are oscillator
 strengths and transition densities.
 
-### Ground-state entry points
+### Inspect the ground-state amplitudes
 
-For a ground-state calculation with a converged KRHF object, use
+Every excitation calculation computes the reference amplitudes and
+correlation energy. After the run above, inspect `model.t1`, `model.t2`
+and `model.e_corr` directly. No separate preparation call is needed.
 
-```python
-from pyscf.pbc.adc import KRADCBase
-
-ground = KRADCBase(kmf)
-e_corr = ground.kernel_gs()
-```
-
-The return value is the correlation energy in Hartree per primitive cell.
-The amplitudes are stored in `ground.t1` and `ground.t2`. The ordinary
-`kernel(nroots=...)` already prepares the ground state before solving for
-roots. Calling `kernel_gs()` first would repeat that work. Use `kernel(0)`
-when you also want to clear previously saved excitation results.
-
-Scripts using the earlier periodic API should replace `ground_state_energy()`
-with `kernel_gs()` and `amplitudes(eris)` with `compute_amplitudes(eris)`.
-The latter is a lower-level operation that only updates the amplitudes.
+For a reference check without Davidson iteration, use
+`model.kernel(nroots=0)`. This returns the correlation energy in Hartree
+per primitive cell and clears any saved excitation results. For an FNO
+driver, zero roots select the ground-state density and return the
+truncated correlation energy for each cutoff.
 
 ## Read the package by responsibility
 
-Start with [`__init__.py`](__init__.py) for public imports. Choose an ADC
-type first, then set `model.method` to `'adc(2)'`, `'adc(2)-x'` or
-`'adc(3)'`. The first diagram shows inheritance, with each arrow pointing
-from a base class to a more specialized class.
+Import the solvers from `pyscf.pbc.adc`. All three inherit directly from
+`KRADCBase` in [kadc_rhf.py](kadc_rhf.py). Choose a solver, then set
+`method` to `'adc(2)'`, `'adc(2)-x'` or `'adc(3)'`.
 
-```mermaid
-flowchart TD
-    driver["KADCBase · kadc_driver.py"] --> base["KRADCBase · kadc_rhf.py"]
-    base --> ip["KRADCIP · kadc_rhf_ip.py"]
-    base --> ea["KRADCEA · kadc_rhf_ea.py"]
-    base --> ee["KRADCEE · kadc_rhf_ee.py"]
-```
-
-### Where a new operation belongs
-
-| Who uses it? | Owner | Examples |
+| Solver | Packed blocks | Meaning of `kshift` |
 | --- | --- | --- |
-| Any spin reference | `KADCBase` | Root requests, guesses and result order |
-| Any KRHF calculation, including the ground state | `KRADCBase` | Orbital padding, integrals and amplitude storage |
-| All three ADC types | Functions in `kadc_rhf.py` | Packed vector sizes and normalization using each type's metric |
-| One ADC type | `KRADCIP`, `KRADCEA` or `KRADCEE` | Hamiltonian, spin metric, transition operator and property definitions |
+| `KRADCIP` | 1h and 2h1p | Removed electron momentum |
+| `KRADCEA` | 1p and 2p1h | Attached electron momentum |
+| `KRADCEE` | 1h1p and 2h2p | Hole-minus-particle momentum transfer |
 
-The ADC type specifies the physical problem. A momentum sector is one
-entry in `kptlist` for that problem. IP exchanges the two holes in a
-2h1p configuration. EA exchanges the two particles in a 2p1h configuration.
-Each class spells out its own orbital indices, padding and energy sign.
-Each type module follows the numerical-function layout in
-[periodic EOM-CC](../cc/eom_kccsd_rhf.py). Start at the top for the
-equations and at the class near the end for the solver interface.
-The class binds the numerical functions directly. For example,
-`KRADCIP.matvec` is the function `kadc_rhf_ip.matvec`. Calling
-`model.matvec(kshift, imds, eris)` supplies the model as the first argument.
+`solve_kpoint` runs the same three stages for each sector.
 
-The three modules follow the same reading order.
+1. **Prepare the ADC matrix action.** `get_imds` builds the stored
+   singles intermediate. IP applies the removal-pole sign when forming
+   the matrix action. EE-ADC(3) also accumulates singles terms during
+   the matrix product. `gen_matvec` supplies the complete action and a
+   Davidson preconditioner.
+2. **Solve for the requested roots.** Davidson applies the matrix action
+   to successive trial vectors. The full singles–doubles matrix stays
+   implicit.
+3. **Evaluate properties.** `get_properties` projects IP and EA roots
+   onto transition orbitals. For EE, it builds singlet transition
+   densities and evaluates the selected oscillator strength operator.
 
-1. `get_imds` assembles the singles block from the perturbative corrections.
-2. `get_diag` and `matvec` supply the Davidson diagonal and matrix action.
-3. `get_trans_moments` builds transition quantities and `get_properties`
-   uses them to evaluate the observables.
-4. The class defines the configuration shapes, worker requirements and
-   bindings to these functions.
-
-Only EE stores the flattened transition density `T`, the
-momentum maps and optical settings. Converting an EE object to another EE
-object copies the optical settings and starts with empty caches.
+The charged workflow follows Banerjee and Sokolov
+([2019, Sec. III A](https://doi.org/10.1063/1.5131771) and
+[2022, Sec. 2](https://doi.org/10.1021/acs.jctc.2c00565)).
+The neutral terms use the spin-free contractions in `pyscf.adc.radc_ee`.
+The intermediate-state representation is described by
+[Schirmer and Trofimov (2004)](https://doi.org/10.1063/1.1752875).
 
 ### Trace a calculation
 
 Start with `kernel` in [kadc_driver.py](kadc_driver.py). It calls
-`_prepare_ground_state` in [kadc_rhf.py](kadc_rhf.py). There, `_ensure_scf`
+`_compute_amplitudes_and_energy` in [kadc_rhf.py](kadc_rhf.py). There, `_ensure_scf`
 runs KRHF only if orbital data are missing. The driver reuses supplied MO
 integrals or calls `ao2mo`, then calls `compute_amplitudes` and
 `correlation_energy` with the same integrals.
@@ -107,7 +83,7 @@ correlation energy.
 
 ```mermaid
 flowchart TD
-    start["kadc_driver.py · kernel"] --> ref["kadc_rhf.py · _prepare_ground_state"]
+    start["kadc_driver.py · kernel"] --> ref["kadc_rhf.py · _compute_amplitudes_and_energy"]
     ref --> eri["Reuse integrals or call ao2mo"]
     eri --> amp["compute_amplitudes and correlation_energy"]
     amp -->|ground state only| corr["Return e_corr"]
@@ -121,66 +97,57 @@ flowchart TD
     davidson -->|trial vector| sigma["Apply matrix to vector"]
     sigma -->|matrix product| davidson
     davidson --> roots["Normalize roots and evaluate requested properties"]
-    roots --> output["kadc_driver.py · _set_results"]
+    roots --> output["kernel stores the results"]
     jobs -->|all rows restored| output
-    output --> log["kadc_logging.py · log_roots"]
+    output --> log["Report roots"]
 ```
 
 | File | Where to look |
 | --- | --- |
-| [kadc_driver.py](kadc_driver.py) | `kernel` controls the run. `solve_kpoints` restores checkpoints and schedules momenta. `solve_kpoint` prepares the action, calls Davidson and evaluates properties. |
+| [kadc_driver.py](kadc_driver.py) | `kernel` controls the run. `solve_kpoints` restores checkpoints and schedules momenta. `solve_kpoint` prepares the action, calls Davidson and evaluates properties. Reporting supports aligned tables and CSV. |
 | [kadc_rhf.py](kadc_rhf.py) | `KRADCBase` prepares KRHF orbitals, frozen masks, padding and reference data. |
 | [kadc_ao2mo.py](kadc_ao2mo.py) | `AO2MO` transforms integrals in memory, on disk or by density fitting. `_ChemistsERIs` owns the resulting blocks. |
-| [kadc_amplitudes.py](kadc_amplitudes.py) | Ground-state singles and doubles, including `SINGLES_AMPLITUDES_3`, the virtual ladder, scratch storage and correlation energy. |
+| [kadc_amplitudes.py](kadc_amplitudes.py) | Ground-state singles and doubles, the virtual ladder, scratch storage and correlation energy. |
 | [kadc_parallel.py](kadc_parallel.py) | Estimates worker memory, shares arrays and launches independent sector jobs. A single sector runs in the main process. |
-| [kadc_logging.py](kadc_logging.py) | Formats orbital information and root summaries as aligned tables or CSV. |
 
 ### Follow a tensor contraction
 
-Arrows point from the code performing a calculation to the helpers or
-data it uses. To trace a third-order EE term, find `SIGMA_3` in the term
-tables and follow its use in `matvec` through `kadc_ee_batch.accumulate`.
+[kadc_rhf_terms.py](kadc_rhf_terms.py) contains the restricted IP and EA
+singles, matrix-action and transition contractions, the analogous EE
+terms, and the third-order ground-state singles table. Sections are
+labeled by ADC type and calculation stage. For example, follow
+`EE_SIGMA_3` from `KRADCEE.matvec` through `accumulate_ee_terms` to see
+how the term coefficients, orbital indices and Bloch momenta enter the
+matrix product.
 
-```mermaid
-flowchart TD
-    ip["kadc_rhf_ip.py"] --> contract["build_sigma_contraction"]
-    ea["kadc_rhf_ea.py"] --> contract
-    ip --> ipStream["kadc_rhf_ip_stream.py"]
-    ea --> eaStream["kadc_rhf_ea_stream.py"]
-    ee["kadc_rhf_ee.py"] --> batch["kadc_ee_batch.py · EEContractions"]
-    ee --> terms["kadc_ee_terms.py"]
-    contract --> tensor["kadc_momentum.py · start_sigma"]
-    ee --> tensor
-    contract --> context["kadc_momentum.py · MomentumContractions"]
-    batch --> context
-```
-
-| File | Where to look |
-| --- | --- |
-| [kadc_rhf_ip.py](kadc_rhf_ip.py) | Ionization blocks, hole exchange, removal sign, matrix contractions and orbital transition moments. |
-| [kadc_rhf_ea.py](kadc_rhf_ea.py) | Attachment blocks, particle exchange, virtual ladders, matrix contractions and orbital transition moments. |
-| [kadc_rhf_ip_stream.py](kadc_rhf_ip_stream.py) | Low-memory IP couplings and doubles interactions. |
-| [kadc_rhf_ea_stream.py](kadc_rhf_ea_stream.py) | Low-memory EA couplings, doubles interactions and virtual ladder. |
-| [kadc_rhf_ee.py](kadc_rhf_ee.py) | Neutral singlet momentum maps, particle–hole matrix, couplings, transition densities and oscillator strengths. |
-| [kadc_ee_terms.py](kadc_ee_terms.py) | Coefficients, index strings and operand names for neutral singles, matrix products and transition densities. |
-| [kadc_ee_batch.py](kadc_ee_batch.py) | Adds the neutral response momentum signs and evaluates EE terms in batches or by streaming. |
-| [kadc_momentum.py](kadc_momentum.py) | `MomentumContractions` resolves momentum constraints and caches plans and tensor blocks. `get_contract` selects the backend. `start_sigma` applies the singles block and returns views of the packed tensors. |
+[kadc_rhf_lib.py](kadc_rhf_lib.py) contains the shared vector packing,
+charged matrix action and default contraction callable. All three solvers
+use `MomentumContractions` from [kadc_momentum.py](kadc_momentum.py) for
+k-conserving tensor operations.
 
 ### Trace a worker request
 
-The driver declares its required integral blocks in `_worker_blocks` and
-estimates extra memory in `estimate_worker_memory`. The scheduler accounts
+The driver declares its required integral blocks in `_worker_eri_blocks()` and
+estimates extra memory via `_worker_workspace_bytes`. The scheduler accounts
 for the shared arrays and Davidson vectors separately. Only EE adds
 `density_gv` and `oscillator_strength_mode` to `_worker_options` and may
 pack small density-fitted `ovvv` blocks before export. The worker reopens
 the arrays, reconstructs the public driver and calls `solve_kpoint` directly.
 
-For IP or EA, `build_sigma_contraction` in `kadc_momentum.py` selects a
-size for `iter_kpoint_batches`. If one assignment exceeds the budget, the
-`_stream` module reads orbital slices. Both paths first apply the ADC(2)
+For IP or EA, `build_sigma_contraction` in `kadc_rhf_lib.py` selects a
+size for `iter_kpoint_batches`. If one assignment exceeds the budget,
+the driver applies the streamed contractions, using orbital slices
+where needed. Both paths first apply the ADC(2)
 terms, then the doubles interactions for ADC(2)-x and ADC(3), and
 finally the ADC(3) corrections to the singles–doubles couplings.
-Each driver applies the finite-size correction and pole sign once.
+The shared charged action applies the finite-size correction and pole sign once.
+
+Momentum contractions use optimized PySCF `einsum` by default. To select
+another backend, assign an einsum-compatible callable, for example
+`model.tensor_backend = np.einsum`. To set a class-wide default, assign
+`KRADCBase.tensor_backend = staticmethod(my_einsum)`. Module-level functions
+can run in subprocess workers and are recorded in checkpoints by import
+path. Local callbacks run in the parent process without checkpoint reuse.
 
 ### Follow the density and frozen natural orbital workflow
 
@@ -194,8 +161,8 @@ of equal length for settings that vary together.
 
 ```mermaid
 flowchart TD
-    ref["kadc_fno.py · make_ss_rdm1"] -->|ground density| gs["kadc_rdm.py · make_ref_rdm1"]
-    ref -->|selected charged roots| states["kadc_rdm.py · make_rdm1"]
+    ref["kadc_fno.py · make_ss_rdm1"] -->|ground density| gs["kadc_rhf_properties.py · make_ref_rdm1"]
+    ref -->|selected charged roots| states["kadc_rhf_properties.py · make_rdm1"]
     states --> ip["add_ip_density"]
     states --> ea["add_ea_density"]
     ip --> avg["Average selected densities"]
@@ -208,7 +175,7 @@ flowchart TD
 
 | File | Where to look |
 | --- | --- |
-| [kadc_rdm.py](kadc_rdm.py) | `make_rdm1` selects saved roots and restores frozen orbitals. `add_ip_density` and `add_ea_density` contract the respective state vectors. Both share the reference doubles trace. |
+| [kadc_rhf_properties.py](kadc_rhf_properties.py) | Shared IP/EA transition moments and pole strengths. `make_rdm1` selects saved roots for state densities, using the separate IP and EA contractions and a shared reference doubles trace. |
 | [kadc_fno.py](kadc_fno.py) | Selects densities, diagonalizes the virtual density block, truncates and semicanonicalizes orbitals, and calls `compute_correction` for each cutoff. |
 
 `_KRADCFNO._scan_thresholds` reuses a canonical density across cutoffs.
@@ -307,14 +274,14 @@ model.set(verbose=4, table_format='csv')
 
 This changes only table records. Other PySCF messages still use the
 driver's output stream. To obtain just a table as a list of strings, use
-`pyscf.pbc.adc.kadc_logging.table_lines(data, table_format='csv')`.
+`pyscf.pbc.adc.kadc_driver.table_lines(data, table_format='csv')`.
 Short columns are padded with empty fields.
 
 ## Find a physical quantity
 
 | Quantity at one momentum | IP or EA | Singlet EE |
 | --- | --- | --- |
-| Singles block of the effective Hamiltonian | `get_imds(eris)[kshift]` | `get_imds(eris, kshift)` |
+| Stored singles intermediate | `get_imds(eris)[kshift]` | `get_imds(eris, kshift)` |
 | Transition operator | `get_trans_moments(kshift)` gives one row per MO | `get_trans_moments(kshift, U)` gives transition densities for the supplied roots |
 | Properties `P, X` | Spectroscopic factors and amplitudes | Oscillator strengths and transition densities |
 | Saved root vectors as columns | `model.U[row].T` | `model.U[row].T` |
@@ -355,11 +322,13 @@ restricted reference.
 
 1. Bind the reference, mesh, logging and memory settings. Call
    `_init_solver_settings('adc_kadc_UADC_')` for a fresh object. Implement
-   `_prepare_ground_state(eris)` to populate amplitudes and `e_corr` and return
+   `_compute_amplitudes_and_energy(eris)` to populate amplitudes and `e_corr` and return
    the integral owner. Verify `kernel(0)` first.
 2. Define a packing order for each ADC type, including mixed-spin blocks,
    and document the momentum implied by every omitted index. Implement
    `vector_size()`, `_result_dtype` and `_transition_shape(nroots)`.
+   The restricted drivers declare `_transition_axes` with `None` for
+   the root axis, which is filled with the requested root count.
    The solver allocates one common vector length across requested sectors.
    Use `_project_guess(vector, kshift)` for inactive entries in padded
    layouts. The input is a private writable vector.

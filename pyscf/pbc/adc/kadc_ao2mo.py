@@ -36,6 +36,40 @@ from pyscf import lib
 from pyscf.ao2mo import _ao2mo
 from pyscf.lib import logger
 from pyscf.pbc.df import FFTDF, df
+from pyscf.pbc.mp.kmp2 import get_frozen_mask
+from pyscf.pbc.scf.hf import INVALID_ORBITAL_ENERGY
+
+
+def mo_splitter(adc, kpt=0):
+    """Return frozen and active occupied/virtual masks at kpt."""
+    if not isinstance(kpt, (int, np.integer)):
+        raise TypeError('kpt must be an integer.')
+    if not 0 <= kpt < adc.nkpts:
+        raise IndexError('kpt must be between zero and nkpts - 1.')
+    active = get_frozen_mask(adc)[kpt]
+    occupied = np.asarray(adc.mo_occ[kpt]) > 1e-6
+    return [occupied & ~active, occupied & active,
+            ~occupied & active, ~occupied & ~active]
+
+
+def orbital_number_lists(adc):
+    """Count frozen and active occupied/virtual MOs at every k point."""
+    nocc_fr, nocc_ar, nvir_ar, nvir_fr, nremoved = [], [], [], [], []
+    for kpt in range(adc.nkpts):
+        frz_occ, act_occ, act_vir, frz_vir = mo_splitter(adc, kpt)
+        # Count removed FNO columns separately from frozen virtual orbitals.
+        if getattr(adc, 'mo_energy', None) is not None:
+            energy = np.asarray(adc.mo_energy[kpt])
+            valid_k = energy != INVALID_ORBITAL_ENERGY
+        else:
+            valid_k = np.ones(frz_vir.size, dtype=bool)
+        nocc_fr.append(np.count_nonzero(frz_occ))
+        nocc_ar.append(np.count_nonzero(act_occ))
+        nvir_ar.append(np.count_nonzero(act_vir))
+        nvir_fr.append(np.count_nonzero(frz_vir & valid_k))
+        nremoved.append(np.count_nonzero(~valid_k))
+    return (np.array(nocc_fr), np.array(nocc_ar),
+            np.array(nvir_ar), np.array(nvir_fr), np.array(nremoved))
 
 
 class _IntegralBlocks:

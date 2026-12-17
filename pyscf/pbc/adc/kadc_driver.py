@@ -24,7 +24,10 @@ The Davidson solver sees only these vectors and the matrix action.
 """
 
 from abc import ABC, abstractmethod
+import csv
 import hashlib
+from io import StringIO
+from itertools import zip_longest
 import json
 import os
 from pathlib import Path
@@ -34,84 +37,21 @@ from zipfile import BadZipFile
 import numpy as np
 
 from pyscf import __config__, lib
+from pyscf.data.nist import HARTREE2EV
 from pyscf.lib import logger
 from pyscf.lib.parameters import LOOSE_ZERO_TOL
-from pyscf.pbc.adc import kadc_logging
-from pyscf.pbc.adc.kadc_momentum import get_contract
 
 
+DEFAULT_WIDTH = getattr(__config__, 'pbc_adc_line_width', 79)
 SUPPORTED_METHODS = frozenset({'adc(2)', 'adc(2)-x', 'adc(3)'})
 
 
 def kernel(adc, nroots=None, guess=None, eris=None, kptlist=None):
-    r"""Prepare the ground state and solve :math:`M(k) U_n=E_n U_n`.
+    """Run the ADC reference and requested momentum sectors.
 
-    Args:
-        adc: Driver providing the ground state and the ADC matrix action.
-        nroots (int, optional): Roots per selected momentum sector, capped
-            at vector_size(). None uses adc.nroots. A nonpositive value
-            requests only the ground-state calculation.
-        guess (array_like, optional): Trial vectors with shape
-            (len(kptlist), nroots, vector_size()), in kptlist order.
-        eris (optional): Pretransformed integrals for this reference.
-        kptlist: Momentum-sector indices, defaulting to every k point.
-
-    Returns:
-        tuple: E, U, P, X for an excited-state run; these are also stored
-            on the driver. E/P have shape (nsectors, nroots), and U has
-            shape (nsectors, nroots, vector_size()). For restricted ADC,
-            X has shape (nsectors, nmo, nroots) for IP/EA, or
-            (nsectors, nroots, nkpts, nmo, nmo) for EE. E is in Hartree.
-            P contains spectral factors (IP/EA) or oscillator strengths
-            (EE). With properties disabled, P and X are zero arrays.
-            A reference-only run returns scalar e_corr in Hartree and
-            clears all excitation results.
-
-    Raises:
-        TypeError: nroots is not an integer.
-        ValueError: A momentum index or trial vector is invalid.
-        NotImplementedError: Positive roots require an excitation solver
-            and array-like trial vectors.
-
-    Notes:
-        Charged sectors share a singles intermediate across all k points.
-        EE builds one per momentum transfer and stores metric-normalized
-        eigenvectors. Read E, U, P and X from the solver after kernel().
-
-        With nworkers=None the standard IP, EA and EE drivers use the
-        PySCF thread count and CPU affinity as upper limits. Small jobs,
-        custom actions and jobs with limited memory or scratch run
-        serially. Each worker uses one native thread. Use nworkers=1
-        to disable sector multiprocessing.
-
-        Drivers without a worker backend run serially. Explicit worker
-        counts above one and checkpoints require such a backend.
-        Set checkpoint_dir to reuse converged sectors on a later run.
-        Each file contains roots and properties in NumPy format. Keep
-        enough free space for the eigenvectors. The reference is still
-        calculated and compared byte for byte before a restart.
-
-    Examples:
-        Create the two-k-point helium reference below; lattice vectors
-        are in Angstrom and energies are in Hartree:
-
-        >>> import numpy as np
-        >>> from pyscf.pbc import gto, scf
-        >>> from pyscf.pbc.adc import KRADCEE
-        >>> cell = gto.M(
-        ...     atom='He 0 0 0',
-        ...     a=np.eye(3) * 3,
-        ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
-        ...     verbose=0)
-        >>> kmf = scf.KRHF(
-        ...     cell, cell.make_kpts([1, 1, 2]),
-        ...     exxdiv=None).density_fit().run()
-        >>> mykradcee = KRADCEE(kmf)
-        >>> round(mykradcee.kernel(nroots=0), 8)
-        -0.00416766
-        >>> excitation_results = mykradcee.kernel(nroots=2, kptlist=[0])
-        >>> mykradcee.E.round(6).tolist()
-        [[1.756312, 2.102047]]
+    Return E, U, P and X in kptlist order. A nonpositive root count
+    clears the excitation results and returns e_corr. Energies are
+    in Hartree. Set nworkers=1 for serial execution.
     """
     if nroots is None:
         nroots = adc.nroots
@@ -125,10 +65,11 @@ def kernel(adc, nroots=None, guess=None, eris=None, kptlist=None):
     adc._reset_momentum_cache()
     start = logger.process_clock(), logger.perf_counter()
     adc.dump_flags()
-    eris = adc._prepare_ground_state(eris)
+    eris = adc._compute_amplitudes_and_energy(eris)
     logger.timer_debug1(adc, 'ADC reference', *start)
     if nroots < 1:
-        adc._set_results()
+        adc._kptlist = None
+        adc.E = adc.U = adc.P = adc.X = adc.converged = None
         return adc.e_corr
 
     # Solve the requested momenta, preserving the order of kptlist.
@@ -136,35 +77,22 @@ def kernel(adc, nroots=None, guess=None, eris=None, kptlist=None):
     log = logger.Logger(adc.stdout, adc.verbose)
     nroots = min(nroots, adc.vector_size())
     kptlist, guess = validate_kpoints(adc.nkpts, kptlist, guess)
-    results = solve_kpoints(adc, eris, kptlist, nroots, guess)
-
     # Publish only after all requested momenta have been solved.
-    adc._set_results(kptlist, results)
+    adc.E, adc.U, adc.P, adc.X, adc.converged = solve_kpoints(
+        adc, eris, kptlist, nroots, guess)
+    adc._kptlist = kptlist
     n_unconverged = adc.converged.size - np.count_nonzero(adc.converged)
     if n_unconverged:
         log.warn('Davidson failed to converge for %d root(s).',
                  n_unconverged)
     if adc.verbose >= logger.INFO:
-        kadc_logging.log_roots(adc)
+        _log_roots(adc)
     log.timer('ADC', *started)
     return adc.E, adc.U, adc.P, adc.X
 
 
 def solve_kpoints(adc, eris, kptlist, nroots, guess):
-    """Share reference intermediates across serial or concurrent jobs.
-
-    Args:
-        adc: Driver with amplitudes already evaluated.
-        eris: Integral owner for the active orbital space.
-        kptlist (list): Validated mesh indices, including repeats.
-        nroots (int): Roots per sector.
-        guess (ndarray or None): Initial vectors in request order.
-
-    Returns:
-        tuple: Arrays from allocate_results() in request order. Restored
-        sectors bypass both Hamiltonian preparation and diagonalization.
-        Only pending sectors enter the worker-count estimate.
-    """
+    """Reuse reference intermediates across pending momentum sectors."""
     backend = adc._parallel_backend
     if backend is None and (adc.checkpoint_dir is not None or
                             adc.nworkers not in (None, 1)):
@@ -198,37 +126,34 @@ def solve_kpoints(adc, eris, kptlist, nroots, guess):
 
 
 def solve_kpoint(adc, eris, shared, shift, nroots, guess):
-    """Prepare one matrix action and calculate its roots and properties.
+    """Build the ADC action, solve for roots and compute their properties.
 
-    Args:
-        adc: ADC driver with a prepared ground state.
-        eris: Active integral container.
-        shared: Charged singles matrix for all momenta, a pair of EE
-            one-body corrections or None.
-        shift (int): Physical mesh index, independent of result position.
-        nroots (int): Number of eigenpairs.
-        guess (ndarray or None): Initial vectors for this sector only.
-
-    Returns:
-        tuple: One row of the arrays described by allocate_results().
-        The Hamiltonian action is prepared once and reused by Davidson.
+    See Banerjee and Sokolov (2019), Sec. III A,
+    DOI 10.1063/1.5131771, for the conventional charged ADC algorithm.
     """
     log = logger.new_logger(adc)
     start = logger.process_clock(), logger.perf_counter()
-    action, diag = adc.gen_matvec(shift, shared, eris)
-    initial = adc.get_init_guess(nroots, diag, kshift=shift, guess=guess)
+    # 1. Prepare the ADC matrix action and preconditioner.
+    apply_matrix, diagonal = adc.gen_matvec(shift, shared, eris)
+    initial = adc.get_init_guess(nroots, diagonal, kshift=shift, guess=guess)
     start = log.timer_debug1(f'prepare sector {shift}', *start)
-    conv, values, vectors = lib.linalg_helper.davidson_nosym1(
-        lambda xs: [action(x) for x in xs], initial, diag,
+
+    # 2. Diagonalize the effective Hamiltonian by repeated application.
+    root_status, eigenvalues, vectors = lib.linalg_helper.davidson_nosym1(
+        lambda trials: [apply_matrix(trial) for trial in trials],
+        initial, diagonal,
         nroots=len(initial), tol=adc.conv_tol, tol_residual=adc.tol_residual,
         max_space=adc.max_space, max_cycle=adc.max_cycle,
         max_memory=adc.max_memory, verbose=log)
     start = log.timer_debug1(f'Davidson sector {shift}', *start)
-    del action, diag, initial
+    del apply_matrix, diagonal, initial
     row = tuple(x[0] for x in allocate_results(adc, 1, nroots))
     energies, roots, strengths, transitions, converged = row
-    energies[:], roots[:], converged[:] = values.real, vectors, conv
+    energies[:], roots[:], converged[:] = (
+        eigenvalues.real, vectors, root_status)
     del vectors
+
+    # 3. Normalize the roots and evaluate the requested properties.
     # EE normalizes saved roots even when properties are disabled.
     columns = adc._root_columns(shift, roots)
     if adc.compute_properties:
@@ -240,40 +165,10 @@ def solve_kpoint(adc, eris, shared, shift, nroots, guess):
 
 def get_init_guess(adc, nroots=None, diag=None, ascending=True,
                    *, guess=None, kshift=0):
-    r"""Build Davidson unit guesses or validate supplied root vectors.
+    """Project supplied Davidson guesses or seed from the diagonal.
 
-    Args:
-        adc: Driver defining the vector space and diagonal.
-        nroots (int): Number of guesses, from 1 to vector_size().
-        diag (ndarray, optional): Preconditioner of length vector_size().
-            With None, obtain it from get_diag(kshift).
-        ascending (bool): Choose the lowest diagonal entries first;
-            False chooses the highest. Ignored for supplied vectors.
-        guess (array_like, optional): Trial vectors with shape
-            (nroots, vector_size()). None selects unit vectors.
-            A copy is made and frozen/padded components are zeroed.
-        kshift (int, optional): Momentum sector, defaulting to zero.
-
-    Returns:
-        list[ndarray]: nroots vectors of length vector_size(). Invalid
-        input shapes and zero-norm guesses raise ValueError.
-
-    Examples:
-        >>> import numpy as np
-        >>> from pyscf.pbc import gto, scf
-        >>> from pyscf.pbc.adc import KRADCIP
-        >>> cell = gto.M(
-        ...     atom='He 0 0 0',
-        ...     a=np.eye(3) * 3,
-        ...     basis=[[0, (1.0, 1.0)], [0, (0.5, 1.0)]],
-        ...     verbose=0)
-        >>> kmf = scf.KRHF(
-        ...     cell, cell.make_kpts([1, 1, 2]),
-        ...     exxdiv=None).density_fit().run()
-        >>> mykradcip = KRADCIP(kmf)
-        >>> guesses = mykradcip.get_init_guess(2, diag=np.arange(5.0))
-        >>> [int(np.argmax(vector)) for vector in guesses]
-        [0, 1]
+    Supply a row per root with vector_size() entries. By default, unit
+    vectors are selected from the lowest preconditioner entries.
     """
     if nroots is None:
         nroots = adc.nroots
@@ -354,14 +249,18 @@ def _checkpoint_folder(adc, arrays, nroots):
     """Fingerprint the active reference, settings and integral contents.
 
     Returns:
-        Path: Directory keyed by the cell, orbitals, amplitudes, integrals,
-        guesses and numerical options. Hashing by leading slice bounds the
-        extra memory required for disk-backed data.
+        Path or None: Directory keyed by the cell, orbitals, amplitudes,
+        integrals, guesses and numerical options. A local callback gives
+        no checkpoint directory. Hashing by leading slice bounds the extra
+        memory required for disk-backed data.
     """
-    settings = adc._parallel_backend.settings
+    settings = adc._parallel_backend.settings(adc)
+    if settings is None:
+        logger.info(adc, 'Skipping ADC checkpoints for a local tensor backend')
+        return None
     cell = adc.cell
-    # Version 2 stores phase-covariant charged poles and their root basis.
-    metadata = [2, type(adc).__name__, settings(adc), nroots, adc.frozen,
+    # Version 3 identifies the callable contraction backend.
+    metadata = [3, type(adc).__name__, settings, nroots, adc.frozen,
                 cell.dimension, cell.cart, cell.precision]
     header = json.dumps(
         metadata, sort_keys=True, default=lambda x: x.tolist())
@@ -418,9 +317,11 @@ def _pending_kpoints(adc, arrays, shifts, nroots, results):
         list: Tuples of output position, mesh index and optional path.
         Incomplete or incompatible archives are recomputed.
     """
-    if adc.checkpoint_dir is None:
+    folder = None
+    if adc.checkpoint_dir is not None:
+        folder = _checkpoint_folder(adc, arrays, nroots)
+    if folder is None:
         return [(i, k, None) for i, k in enumerate(shifts)]
-    folder = _checkpoint_folder(adc, arrays, nroots)
     jobs = []
     for i, shift in enumerate(shifts):
         path = folder / f'{i}-{shift}.npz'
@@ -438,8 +339,8 @@ def _pending_kpoints(adc, arrays, shifts, nroots, results):
 class KADCBase(lib.StreamObject, ABC):
     """Common calculation lifecycle for periodic ADC reference families.
 
-    Implement _prepare_ground_state() and call _init_solver_settings() for
-    a fresh reference. A reference-only driver can run kernel(0).
+    Implement _compute_amplitudes_and_energy() for the reference family.
+    Call _init_solver_settings() when constructing a fresh reference.
     Excitation drivers also define _strength_label, vector_size(),
     gen_matvec(), _result_dtype and _transition_shape(). Properties
     require get_properties() and the appropriate normalization convention.
@@ -456,7 +357,6 @@ class KADCBase(lib.StreamObject, ABC):
     }
     nroots = 1
     nworkers = None
-    tensor_backend = 'numpy'
     table_format = 'aligned'
     momentum_chunk_size = None
     checkpoint_dir = None
@@ -483,7 +383,7 @@ class KADCBase(lib.StreamObject, ABC):
             __config__, config_prefix + 'tol_res', 1e-4)
 
     @abstractmethod
-    def _prepare_ground_state(self, eris=None):
+    def _compute_amplitudes_and_energy(self, eris=None):
         """Store amplitudes and e_corr and return the active integral owner."""
 
     def dump_flags(self, verbose=None):
@@ -509,14 +409,6 @@ class KADCBase(lib.StreamObject, ABC):
                          space_group_symmetry=space_group,
                          time_reversal_symmetry=time_reversal)
         return mesh.ibz2bz, mesh.bz2ibz, mesh.weights_ibz
-
-    def _set_results(self, kptlist=None, results=None):
-        """Store roots in request order, or clear them for a reference run."""
-        self._kptlist = kptlist
-        if results is None:
-            self.E = self.U = self.P = self.X = self.converged = None
-        else:
-            self.E, self.U, self.P, self.X, self.converged = results
 
     def _reset_momentum_cache(self):
         """Discard any family-specific cached maps or transition data."""
@@ -545,10 +437,6 @@ class KADCBase(lib.StreamObject, ABC):
         Args:
             name (str): Attribute name.
             value: New value.
-
-        Raises:
-            AttributeError: type_ or method_type is supplied. Construct
-                a concrete driver to select the ADC type.
         """
         if name == 'method':
             if not isinstance(value, str):
@@ -559,12 +447,153 @@ class KADCBase(lib.StreamObject, ABC):
                     f'Unsupported ADC approximation {value!r}')
         if name == 'table_format' and value not in ('aligned', 'csv'):
             raise ValueError("table_format must be 'aligned' or 'csv'.")
-        if name == 'tensor_backend':
-            get_contract(value)
+        if name == 'tensor_backend' and not callable(value):
+            raise TypeError('tensor_backend must be a callable.')
         if name == 'momentum_chunk_size' and value is not None:
             if not isinstance(value, (int, np.integer)) or value < 1:
                 raise ValueError('momentum_chunk_size must be positive.')
-        if name in ('type_', 'method_type'):
-            raise AttributeError(
-                f'Select an ADC type with {self._adc_types}.')
         super().__setattr__(name, value)
+
+
+# Calculation reporting
+
+
+def table_lines(data, title=None, width=None, *, table_format='aligned'):
+    r"""Format columns as a comma-separated table, without writing to stdout.
+
+    Args:
+        data (dict): Ordered column headings and sequences of formatted cells.
+        title (str, optional): Heading; the footer reads ``End of <title>``.
+        width (int, optional): Minimum width of the aligned table.
+        table_format (str): 'aligned' for human-readable columns or 'csv'
+            for quoted CSV records without titles, padding or footers.
+
+    Returns:
+        list[str]: Printable lines. Short columns are padded with empty cells.
+
+    Examples:
+        Format and print every line of a fixed-width two-column table:
+
+        >>> from pyscf.pbc.adc.kadc_driver import table_lines
+        >>> lines = table_lines(
+        ...     {'k': [0, 1], 'Energy': ['1.0', '2.0']}, title='ADC', width=24)
+        >>> for line in lines:  # doctest: +NORMALIZE_WHITESPACE
+        ...     print(line)
+        **********ADC***********
+            k    ,    Energy
+            0    ,      1.0
+            1    ,      2.0
+        *******End of ADC*******
+        >>> [[cell.strip() for cell in row.split(',')] for row in lines[1:-1]]
+        [['k', 'Energy'], ['0', '1.0'], ['1', '2.0']]
+        >>> all(len(line) == 24 for line in lines)
+        True
+        >>> table_lines({})
+        []
+
+        A missing cell is left empty; width is a minimum and grows when
+        the headings or formatted values need more space:
+
+        >>> from pyscf.pbc.adc.kadc_driver import table_lines
+        >>> rows = table_lines({'k': [0, 1], 'E': ['1.0']}, width=5)
+        >>> [cell.strip() for cell in rows[-1].split(',')]
+        ['1', '']
+    """
+    if table_format not in ('aligned', 'csv'):
+        raise ValueError("table_format must be 'aligned' or 'csv'.")
+    if not data:
+        return []
+    columns = [[str(x) for x in values] for values in data.values()]
+    headings = [str(x) for x in data]
+    rows = zip_longest(*columns, fillvalue='')
+    if table_format == 'csv':
+        output = StringIO(newline='')
+        writer = csv.writer(output)
+        writer.writerow(headings)
+        writer.writerows(rows)
+        return output.getvalue().splitlines()
+
+    # Spread unused table width evenly after sizing columns to their contents.
+    widths = [max(map(len, [heading, *column]))
+              for heading, column in zip(headings, columns)]
+    line_width = max(
+        DEFAULT_WIDTH if width is None else width,
+        len(f'End of {title}') if title else 0,
+        sum(widths) + 2 * (len(widths) - 1))
+    padding = line_width - sum(widths) - 2 * (len(widths) - 1)
+    extra, remainder = divmod(padding, len(widths))
+    widths = [size + extra + (i < remainder) for i, size in enumerate(widths)]
+
+    def row(values):
+        r"""Center one row within the column widths captured by table_lines().
+
+        Args:
+            values (sequence[str]): Formatted cells, one per captured column
+                width.
+
+        Returns:
+            str: Comma-space-separated row. Each cell is centered and padded to
+            its assigned width; this helper performs no numeric conversion.
+        """
+        return ', '.join(
+            f'{value:^{size}}' for value, size in zip(values, widths))
+
+    lines = [f'{title:*^{line_width}}'] if title else []
+    lines.append(row(headings))
+    lines.extend(row(values) for values in rows)
+    if title:
+        lines.append(f"{'End of ' + title:*^{line_width}}")
+    return lines
+
+
+def log_table(adc, data, title=None, *, width=None):
+    r"""Write a formatted ADC table through the PySCF INFO logger.
+
+    Args:
+        adc: Object supplying stdout and verbose to the PySCF logger.
+        data (dict): Ordered headings and formatted cell sequences, as in
+            table_lines(). Unequal column lengths are padded with empty cells.
+        title (str, optional): Centered title and matching End of <title>
+            footer.
+        width (int, optional): Minimum aligned output width.
+
+    Returns:
+        None: Emit records at INFO level in the selected table format.
+
+    Examples:
+        >>> import io
+        >>> from pyscf.lib import logger
+        >>> from pyscf.pbc.adc.kadc_driver import log_table
+        >>> from types import SimpleNamespace
+        >>> output = io.StringIO()
+        >>> model = SimpleNamespace(stdout=output, verbose=logger.INFO)
+        >>> log_table(model, {'k': [0], 'E': ['1.0']}, 'ADC')
+        >>> 'End of ADC' in output.getvalue()
+        True
+    """
+    if adc.verbose < logger.INFO:
+        return
+    style = getattr(adc, 'table_format', 'aligned')
+    for line in table_lines(data, title, width, table_format=style):
+        logger.info(adc, '%s', line)
+
+
+def _log_roots(adc):
+    """Log a row per root and sector, preserving repeated sectors."""
+    table = {'Method': [], 'k': [], 'Root': [], 'Energy (Eh)': [],
+             'Energy (eV)': []}
+    if adc.compute_properties:
+        table[adc._strength_label] = []
+    table['Converged'] = []
+    for position, shift in enumerate(adc._kptlist):
+        for root, energy in enumerate(adc.E[position]):
+            table['Method'].append(adc.method)
+            table['k'].append(shift)
+            table['Root'].append(root)
+            table['Energy (Eh)'].append(f'{energy:.10f}')
+            table['Energy (eV)'].append(f'{energy * HARTREE2EV:.8f}')
+            if adc.compute_properties:
+                strength = adc.P[position, root]
+                table[adc._strength_label].append(f'{strength:.8f}')
+            table['Converged'].append(adc.converged[position, root])
+    log_table(adc, table, 'ADC calculation summary')
