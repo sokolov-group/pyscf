@@ -20,7 +20,7 @@
 """Momentum conservation, orbital phases and cached ADC contractions."""
 
 from collections import Counter, OrderedDict
-from functools import lru_cache
+from functools import cache, lru_cache
 from itertools import product
 
 import numpy as np
@@ -139,7 +139,7 @@ class MomentumContractions:
         return equations
 
     @classmethod
-    @lru_cache(maxsize=None)
+    @cache
     def conjugation_flags(cls, equation, names, output_signs):
         r"""Choose operand conjugations consistent with the desired external
         phases.
@@ -154,7 +154,7 @@ class MomentumContractions:
                 input string per operand and unique external labels.
             names (tuple[str]): Tensor names represented by those inputs.
             output_signs (tuple[int]): Phase sign for each output label.
-                Inputs must be hashable because this function uses lru_cache.
+                Inputs must be hashable for caching.
 
         Returns:
             tuple[bool]: True for each operand requiring conjugation.
@@ -310,12 +310,12 @@ class MomentumContractions:
                     solve(dict(known, **{label: kpt}))
             else:
                 plans.append(tuple(
-                    tuple((known[x] for x in indices)) for indices in inputs))
+                    tuple(known[x] for x in indices) for indices in inputs))
 
         solve(dict(fixed))
         # Retain small plans, evicting the least recently used ones first.
         cost = sum(
-            80 + sum((80 + 8 * len(ks) for ks in plan)) for plan in plans)
+            80 + sum(80 + 8 * len(ks) for ks in plan) for plan in plans)
         limit = self._cache_limit // 4
         if limit > 0 and cost <= limit:
             while self._plans and self._plans_bytes + cost > limit:
@@ -459,7 +459,7 @@ class MomentumContractions:
         ground = [i for i in range(len(names)) if i != response]
         # Keep the ground indices needed by the response or final result.
         external = set(inputs[response] + output)
-        labels = ''.join(dict.fromkeys(''.join((inputs[i] for i in ground))))
+        labels = ''.join(dict.fromkeys(''.join(inputs[i] for i in ground)))
         labels = ''.join(x for x in labels if x in external)
         ground_eq = ','.join(inputs[i] for i in ground) + '->' + labels
         final_eq = inputs[response] + ',' + labels + '->' + output

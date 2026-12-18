@@ -45,7 +45,7 @@ from pyscf.pbc.lib import kpts_helper
 # IP singles matrix
 
 
-def add_ip_singles_second_order(self, eris, M=None):
+def add_ip_singles_second_order(self, eris, M_ij, points):
     """Accumulate the second-order IP singles correction."""
     # Matrix rows have the phase of an outgoing configuration. Conjugate
     # contractions written in the opposite (incoming) orbital order.
@@ -53,12 +53,8 @@ def add_ip_singles_second_order(self, eris, M=None):
     kconserv = self.khelper.kconserv
     eris_ovov = eris.ovov
     t2_1 = self.t2[0]
-    if M is None:
-        M = np.zeros((self.nkpts, self.nocc, self.nocc),
-                     dtype=self.padded_coeff.dtype)
-    M_ij = M
     # Accumulate the doubles contribution at fixed external hole momentum.
-    for ki in range(nkpts):
+    for ki in points:
         kj = ki
         for kl in range(nkpts):
             for kd in range(nkpts):
@@ -102,21 +98,15 @@ def add_ip_singles_second_order(self, eris, M=None):
                 M_ij[ki] += 0.5 * 0.5 * einsum(
                     'ljde,ield->ij',
                     t2_block.conj(), eris_ovov[ki, ke, kl].conj()).conj()
-    return M_ij
 
 
-def add_ip_singles_third_order(self, eris, M=None):
+def add_ip_singles_third_order(self, eris, M_ij, points):
     """Accumulate the third-order IP singles correction."""
-    if M is None:
-        M = np.zeros((self.nkpts, self.nocc, self.nocc),
-                     dtype=self.padded_coeff.dtype)
-    M_ij = M
-    for ki in range(self.nkpts):
+    for ki in points:
         _ip_singles_from_second_order_amplitudes(self, M_ij[ki], eris, ki)
         _ip_add_mixed_pairs(self, M_ij[ki], eris, ki)
         _ip_add_density_terms(self, M_ij[ki], eris, ki)
         _ip_add_hole_ladder(self, M_ij[ki], eris, ki)
-    return M_ij
 
 
 def _ip_singles_from_second_order_amplitudes(adc, M_ij, eris, ki):
@@ -431,7 +421,7 @@ def apply_ip_adc2_terms(context, kj, kk, r1, r2, sigma1, sigma2):
         'tjaki,tajk->i', (2 * direct - exchange).conj(), r2[ka, kj])
     e_occ, e_vir = context.data['eo'], context.data['ev']
     energy_gap = (e_occ[kj, None, :, None] + e_occ[kk, None, None, :]
-            - e_vir[ka, :, None, None])
+                  - e_vir[ka, :, None, None])
     sigma2[ka, kj] = energy_gap * r2[ka, kj] + contract(
         'tjaki,i->tajk', direct, r1)
 
@@ -463,7 +453,7 @@ def apply_ip_doubles_interaction(context, kj, kk, kh, r2, sigma2):
 
 
 def apply_ip_third_order_coupling(context, kj, kk, kb,
-                                r1, r2, sigma1, sigma2):
+                                  r1, r2, sigma1, sigma2):
     """Apply the ADC(3) corrections to the singles–doubles coupling."""
     contract, conserve = context.einsum, context.kconserv
     ka = conserve[kj, context.kshift, kk]
@@ -515,7 +505,7 @@ def apply_ip_third_order_coupling(context, kj, kk, kb,
     t2_block = context.gather('t2_1', (kh, kj, kb))
     block += contract('tkbh,thjba->tajk', left - right, t2_block.conj())
     t2_diff = (context.gather('t2_1', (kj, kh, ka))
-            - context.gather('t2_1', (kh, kj, ka)).swapaxes(1, 2))
+               - context.gather('t2_1', (kh, kj, ka)).swapaxes(1, 2))
     block += contract('tkbh,tjhab->tajk', left, t2_diff.conj())
     kb = conserve[kk, ka, kh]
     ki = conserve[kj, kh, kb]
@@ -527,7 +517,7 @@ def apply_ip_third_order_coupling(context, kj, kk, kb,
 
 
 def apply_ip_streamed_terms(adc, eris, kshift, r1, r2,
-                                sigma1, sigma2, method):
+                            sigma1, sigma2, method):
     """Add the matrix-vector terms using bounded integral blocks."""
     _ip_apply_streamed_adc2_terms(adc, eris, kshift, r1, r2, sigma1, sigma2)
     if method in ('adc(2)-x', 'adc(3)'):
@@ -540,7 +530,7 @@ def apply_ip_streamed_terms(adc, eris, kshift, r1, r2,
 
 
 def _ip_apply_streamed_adc2_terms(adc, eris, kshift, r1, r2,
-                               sigma1, sigma2):
+                                  sigma1, sigma2):
     """Add ADC(2) couplings and the independent doubles energies."""
     nkpts = adc.nkpts
     kconserv = adc.khelper.kconserv
@@ -811,7 +801,6 @@ def _ip_ovoo_to_singles(adc, eris, kshift, r2, sigma1):
             for kb in range(nkpts):
                 kl = kconserv[ka, kk, kb]
 
-
                 temp = -einsum(
                     'lkba,akj->blj',
                     t2_1[kl, kk, kb], r2[ka, kk])
@@ -1053,20 +1042,16 @@ def _ip_add_third_order_transition(adc, T1, orb, kshift):
 # EA singles matrix
 
 
-def add_ea_singles_second_order(self, eris, M=None):
+def add_ea_singles_second_order(self, eris, M_ab, points):
     """Accumulate the second-order EA singles correction."""
     # Matrix rows have the phase of an outgoing configuration. Conjugate
     # contractions written in the opposite (incoming) orbital order.
     nkpts = self.nkpts
     kconserv = self.khelper.kconserv
     eris_ovov = eris.ovov
-    if M is None:
-        M = np.zeros((self.nkpts, self.nvir, self.nvir),
-                     dtype=self.padded_coeff.dtype)
-    M_ab = M
     # Accumulate the doubles contribution at fixed external particle
     # momentum.
-    for ka in range(nkpts):
+    for ka in points:
         kb = ka
         for kl in range(nkpts):
             for km in range(nkpts):
@@ -1112,32 +1097,26 @@ def add_ea_singles_second_order(self, eris, M=None):
                     'mlbd,ldma->ab',
                     t2_1_mlb.conj(), eris_ovov[kl, kd, km].conj()).conj()
                 del t2_1_mlb
-    return M_ab
 
 
-def add_ea_singles_third_order(self, eris, M=None):
+def add_ea_singles_third_order(self, eris, M_ab, points):
     """Accumulate the third-order EA singles correction."""
-    if M is None:
-        M = np.zeros((self.nkpts, self.nvir, self.nvir),
-                     dtype=self.padded_coeff.dtype)
-    M_ab = M
     start = logger.process_clock(), logger.perf_counter()
-    _ea_singles_from_t1_second_order(self, M_ab, eris)
+    _ea_singles_from_t1_second_order(self, M_ab, eris, points)
     logger.timer_debug1(self, 'ADC(3) particle singles and ovvv', *start)
-    for ka in range(self.nkpts):
+    for ka in points:
         _ea_singles_from_t2_second_order(self, M_ab[ka], eris, ka)
         _ea_add_mixed_pairs(self, M_ab[ka], eris, ka)
         _ea_add_occupied_density(self, M_ab[ka], eris, ka)
         _ea_add_virtual_ladder(self, M_ab[ka], eris, ka)
-    return M_ab
 
 
-def _ea_singles_from_t1_second_order(adc, M_ab, eris):
+def _ea_singles_from_t1_second_order(adc, M_ab, eris, points):
     """Contract second-order singles with stored or sliced ovvv."""
     nkpts, nocc, nvir = adc.nkpts, adc.nocc, adc.nvir
     kconserv = adc.khelper.kconserv
     t1_2 = adc.t1[0]
-    for ka in range(nkpts):
+    for ka in points:
         kb = ka
         for kl in range(nkpts):
 
@@ -1384,7 +1363,7 @@ def _ea_add_virtual_ladder(adc, M_ab, eris, ka):
     for km in range(nkpts):
         for kl in range(nkpts):
             kf = kconserv[km, ka, kl]
-            ladder = adc.imds.t2_1_vvvv
+            ladder = adc._t2_ladder
             t2_1_mla = t2_1[km, kl, ka]
             M_ab -= 0.5 * 0.25 * einsum(
                 'mlaf,mlbf->ab',
@@ -1526,7 +1505,7 @@ def apply_ea_adc2_terms(context, kb, kd, r1, r2, sigma1, sigma2):
         'tidab,tibd->a', (2 * direct - exchange).conj(), r2[ki, kb])
     e_occ, e_vir = context.data['eo'], context.data['ev']
     energy_gap = (e_vir[kb, None, :, None] + e_vir[kd, None, None, :]
-            - e_occ[ki, :, None, None])
+                  - e_occ[ki, :, None, None])
     sigma2[ki, kb] = energy_gap * r2[ki, kb] + contract(
         'tidab,a->tibd', direct, r1)
 
@@ -1553,7 +1532,7 @@ def apply_ea_doubles_interaction(context, kx, ky, kj, r2, sigma2):
 
 
 def apply_ea_third_order_coupling(context, kx, ky, kh,
-                                r1, r2, sigma1, sigma2):
+                                  r1, r2, sigma1, sigma2):
     """Apply the ADC(3) corrections to the singles–doubles coupling."""
     contract, conserve = context.einsum, context.kconserv
     ki = conserve[ky, context.kshift, kx]
@@ -1599,7 +1578,7 @@ def apply_ea_third_order_coupling(context, kx, ky, kh,
     t2_block = context.gather('t2_1', (kh, ki, kd))
     block += contract('thxd,thidy->tixy', left - right, t2_block.conj())
     t2_diff = (context.gather('t2_1', (ki, kh, ky))
-            - context.gather('t2_1', (ki, kh, kd)).swapaxes(3, 4))
+               - context.gather('t2_1', (ki, kh, kd)).swapaxes(3, 4))
     block += contract('thxd,tihyd->tixy', left, t2_diff.conj())
     kd = conserve[kh, context.kshift, ky]
     ka = conserve[ky, kd, kh]
@@ -1611,7 +1590,7 @@ def apply_ea_third_order_coupling(context, kx, ky, kh,
 
 
 def apply_ea_streamed_terms(adc, eris, kshift, r1, r2,
-                                sigma1, sigma2, method):
+                            sigma1, sigma2, method):
     """Add the matrix-vector terms using bounded integral blocks."""
     _ea_apply_streamed_adc2_terms(adc, eris, kshift, r1, r2, sigma1, sigma2)
     if method in ('adc(2)-x', 'adc(3)'):
@@ -1624,7 +1603,7 @@ def apply_ea_streamed_terms(adc, eris, kshift, r1, r2,
 
 
 def _ea_apply_streamed_adc2_terms(adc, eris, kshift, r1, r2,
-                               sigma1, sigma2):
+                                  sigma1, sigma2):
     """Add ADC(2) couplings and the independent doubles energies."""
     nkpts = adc.nkpts
     kconserv = adc.khelper.kconserv
@@ -2318,7 +2297,7 @@ def _ea_add_third_order_transition(adc, T1, orb, kshift):
 
 
 def add_ee_singles_second_order(self, eris, kshift=0, M=None,
-                             corrections=None):
+                                corrections=None):
     """Accumulate the second-order particle–hole matrix."""
     nkpts, nocc, nvir = self.nkpts, self.nocc, self.nvir
     kconserv = self.khelper.kconserv
@@ -2334,7 +2313,7 @@ def add_ee_singles_second_order(self, eris, kshift=0, M=None,
         t2, ovov = np.asarray(t2), np.asarray(ovov)
         if corrections is None:
             corrections = ee_singles_one_body_corrections(
-                t2, ovov, kconserv)
+                self, t2, ovov)
         occupied, virtual = corrections
         k = np.arange(len(ka_by_ki))
         direct = ovov[k, ka_by_ki, :]
@@ -2452,7 +2431,7 @@ def add_ee_singles_third_order(self, eris, kshift=0, M=None):
     return M_ph
 
 
-def ee_singles_one_body_corrections(t2, ovov, kconserv):
+def ee_singles_one_body_corrections(adc, t2, ovov):
     """Build the second-order occupied and virtual one-body corrections.
 
     Contract first-order doubles with direct and exchange integrals and
@@ -2462,19 +2441,22 @@ def ee_singles_one_body_corrections(t2, ovov, kconserv):
     singles matrix along the virtual and occupied diagonals, respectively.
     The arrays can be reused for every momentum transfer of this reference.
     """
-    occupied, virtual = [], []
-    k = np.arange(len(kconserv))
-    for ki in k:
+    kconserv = adc.khelper.kconserv
+    k = np.arange(adc.nkpts)
+
+    def ee_one_body(ki):
         kb = kconserv[ki].T
         ints = (ovov[ki].swapaxes(0, 1)
                 - 0.5 * ovov[ki, kb, k[:, None]].swapaxes(3, 5))
         occ = -np.einsum('xyIiab,xyLaib->IL', t2[ki], ints)
-        occupied.append(occ + occ.conj().T)
         ints = ovov[:, ki]
         ints = ints - 0.5 * ints.swapaxes(0, 1).swapaxes(2, 4)
         vir = -np.einsum('xyijDa,xyiAja->DA', t2[:, :, ki], ints)
-        virtual.append(vir + vir.conj().T)
-    return np.asarray(occupied), np.asarray(virtual)
+        return occ + occ.conj().T, vir + vir.conj().T
+
+    rows = adc._parallel_backend.map_kpoints(
+        adc, ee_one_body, 4 * t2.nbytes // adc.nkpts)
+    return tuple(map(np.asarray, zip(*rows)))
 
 
 # EE matrix action and term evaluation
@@ -2690,7 +2672,7 @@ def _iter_ee_term_momentum_batches(context, equation, names, chunk, matrix):
 
 
 def accumulate_ee_terms(context, terms, target, *, signs=(1, -1),
-                         matrix=False):
+                        matrix=False):
     """Contract momentum batches and scatter their contributions in place.
 
     The leading einsum label Z keeps momentum assignments independent.
@@ -3245,74 +3227,74 @@ EE_TRANSITION_3 = {
         (0.5, 'ia,jICb,ijba->IC', ('r1', 't2_1', 't2_2')),
     ),
     ('vir', 'occ'): (
-        (-0.6666666666666666, 'ia,LiAb,jkac,jkbc->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (0.3333333333333333, 'ia,LiAb,jkac,kjbc->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (-2.6666666666666665, 'ia,Liba,jkAc,jkbc->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (1.3333333333333333, 'ia,Liba,jkAc,kjbc->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (1.3333333333333333, 'ia,Libc,jkAa,jkbc->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (1.3333333333333333, 'ia,ijab,LkAc,jkbc->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (-0.6666666666666666, 'ia,ijab,LkAc,jkcb->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (-0.6666666666666666, 'ia,ijab,kLAc,jkbc->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (0.3333333333333333, 'ia,ijab,kLAc,jkcb->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (-0.6666666666666666, 'ia,ijba,LkAc,jkbc->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (0.3333333333333333, 'ia,ijba,LkAc,jkcb->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (0.3333333333333333, 'ia,ijba,kLAc,jkbc->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (0.3333333333333333, 'ia,ijbc,LkAa,jkbc->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (-0.6666666666666666, 'ia,ijbc,LkAa,jkcb->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (-2.6666666666666665, 'ia,jiAa,Lkbc,jkbc->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (1.3333333333333333, 'ia,jiAa,Lkbc,jkcb->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (1.3333333333333333, 'ia,jiAb,Lkca,kjbc->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (1.3333333333333333, 'ia,Liab,jkAc,jkbc->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (-0.6666666666666666, 'ia,Liab,jkAc,kjbc->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (-0.6666666666666666, 'ia,Libc,jkAa,kjbc->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (0.3333333333333333, 'ia,iLAb,jkac,jkbc->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (-0.16666666666666666, 'ia,iLAb,jkac,kjbc->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (1.3333333333333333, 'ia,ijAa,Lkbc,jkbc->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (-0.6666666666666666, 'ia,ijAa,Lkbc,jkcb->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (-2.6666666666666665, 'ia,ijAb,Lkac,jkbc->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (1.3333333333333333, 'ia,ijAb,Lkac,kjbc->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (1.3333333333333333, 'ia,ijAb,Lkca,jkbc->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (-0.6666666666666666, 'ia,ijAb,Lkca,kjbc->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (-0.16666666666666666, 'ia,ijba,kLAc,jkcb->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (-0.16666666666666666, 'ia,ijbc,kLAa,jkbc->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (0.3333333333333333, 'ia,ijbc,kLAa,jkcb->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (1.3333333333333333, 'ia,jiAb,Lkac,jkbc->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (-0.6666666666666666, 'ia,jiAb,Lkac,kjbc->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
-        (-0.6666666666666666, 'ia,jiAb,Lkca,jkbc->AL', ('r1', 't2_1', 't2_1',
-            't2_1')),
+        (-0.6666666666666666, 'ia,LiAb,jkac,jkbc->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (0.3333333333333333, 'ia,LiAb,jkac,kjbc->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (-2.6666666666666665, 'ia,Liba,jkAc,jkbc->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (1.3333333333333333, 'ia,Liba,jkAc,kjbc->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (1.3333333333333333, 'ia,Libc,jkAa,jkbc->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (1.3333333333333333, 'ia,ijab,LkAc,jkbc->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (-0.6666666666666666, 'ia,ijab,LkAc,jkcb->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (-0.6666666666666666, 'ia,ijab,kLAc,jkbc->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (0.3333333333333333, 'ia,ijab,kLAc,jkcb->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (-0.6666666666666666, 'ia,ijba,LkAc,jkbc->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (0.3333333333333333, 'ia,ijba,LkAc,jkcb->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (0.3333333333333333, 'ia,ijba,kLAc,jkbc->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (0.3333333333333333, 'ia,ijbc,LkAa,jkbc->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (-0.6666666666666666, 'ia,ijbc,LkAa,jkcb->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (-2.6666666666666665, 'ia,jiAa,Lkbc,jkbc->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (1.3333333333333333, 'ia,jiAa,Lkbc,jkcb->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (1.3333333333333333, 'ia,jiAb,Lkca,kjbc->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (1.3333333333333333, 'ia,Liab,jkAc,jkbc->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (-0.6666666666666666, 'ia,Liab,jkAc,kjbc->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (-0.6666666666666666, 'ia,Libc,jkAa,kjbc->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (0.3333333333333333, 'ia,iLAb,jkac,jkbc->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (-0.16666666666666666, 'ia,iLAb,jkac,kjbc->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (1.3333333333333333, 'ia,ijAa,Lkbc,jkbc->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (-0.6666666666666666, 'ia,ijAa,Lkbc,jkcb->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (-2.6666666666666665, 'ia,ijAb,Lkac,jkbc->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (1.3333333333333333, 'ia,ijAb,Lkac,kjbc->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (1.3333333333333333, 'ia,ijAb,Lkca,jkbc->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (-0.6666666666666666, 'ia,ijAb,Lkca,kjbc->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (-0.16666666666666666, 'ia,ijba,kLAc,jkcb->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (-0.16666666666666666, 'ia,ijbc,kLAa,jkbc->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (0.3333333333333333, 'ia,ijbc,kLAa,jkcb->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (1.3333333333333333, 'ia,jiAb,Lkac,jkbc->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (-0.6666666666666666, 'ia,jiAb,Lkac,kjbc->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
+        (-0.6666666666666666, 'ia,jiAb,Lkca,jkbc->AL',
+         ('r1', 't2_1', 't2_1', 't2_1')),
     ),
 }
 

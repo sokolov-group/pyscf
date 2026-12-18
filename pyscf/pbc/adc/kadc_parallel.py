@@ -16,44 +16,45 @@
 #         Alexander Sokolov <alexander.y.sokolov@gmail.com>
 #
 
-"""Process workers for independent restricted periodic ADC sectors.
+"""Parallel reference contractions and momentum sectors for periodic ADC.
 
-Fresh interpreters avoid importing an unguarded input script or inheriting
-HDF5 handles. Workers open the same immutable arrays and claim one job at
-a time. Only child processes change their native thread settings.
+Threads share the batched NumPy operands. For third-order singles and
+Davidson solves, start fresh interpreters to avoid inheriting HDF5 handles
+or importing the user's input script. Each process reads memory-mapped
+arrays and claims one k point at a time.
 """
 
-from concurrent.futures import ThreadPoolExecutor
-from importlib import import_module
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
+from concurrent.futures import ThreadPoolExecutor
+from importlib import import_module
+from pathlib import Path
 
 import numpy as np
 
 from pyscf import lib
 from pyscf.lib import logger
 from pyscf.pbc import gto
-from pyscf.pbc.adc import kadc_driver
+from pyscf.pbc.adc import kadc_amplitudes, kadc_driver
 from pyscf.pbc.adc.kadc_ao2mo import _ChemistsERIs
+from pyscf.pbc.adc.kadc_momentum import MomentumContractions
 from pyscf.pbc.adc.kadc_rhf_lib import einsum
 
 _ORBITALS = ('mo_coeff', 'mo_energy', 'mo_occ')
-_THREADS = ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS',
-            'BLIS_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS',
-            'NUMEXPR_NUM_THREADS')
+_THREAD_ENV = ('OMP_NUM_THREADS', 'OPENBLAS_NUM_THREADS', 'MKL_NUM_THREADS',
+               'BLIS_NUM_THREADS', 'VECLIB_MAXIMUM_THREADS',
+               'NUMEXPR_NUM_THREADS')
 
 
 def _worker_class(name):
-    """Rebuild only public restricted excitation drivers in a worker."""
+    """Rebuild only public restricted ADC drivers in a worker."""
     from pyscf.pbc import adc
     cls = vars(adc).get(name)
-    drivers = (adc.KRADCIP, adc.KRADCEA, adc.KRADCEE)
-    if isinstance(cls, type) and issubclass(cls, drivers):
+    if isinstance(cls, type) and issubclass(cls, adc.KRADCBase):
         return cls
     return None
 
@@ -72,61 +73,114 @@ def _tensor_backend_ref(adc):
     return None
 
 
-def worker_count(adc, shifts, nroots, guess, arrays=None):
-    """Bound concurrency by PySCF threads, CPU affinity and working sets.
+def _free_memory():
+    """Available RAM in bytes, including a Linux cgroup v2 limit if present."""
+    try:
+        with open('/proc/meminfo') as info:
+            free = next(int(line.split()[1]) * 1024 for line in info
+                        if line.startswith('MemAvailable:'))
+    except (OSError, StopIteration):
+        try:
+            return os.sysconf('SC_AVPHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
+        except (AttributeError, OSError, ValueError):
+            return None
+    group = Path('/sys/fs/cgroup')
+    try:
+        limit = int((group / 'memory.max').read_text())
+        used = int((group / 'memory.current').read_text())
+        free = min(free, max(0, limit - used))
+    except (OSError, ValueError):  # No limit or memory.max is "max".
+        pass
+    return free
 
-    Args:
-        adc: Driver with a prepared reference and solver settings.
-        shifts: Pending momentum sectors, excluding restored results.
-        nroots (int): Requested roots per sector.
-        guess: Initial vectors included in the shared storage estimate.
-        arrays (dict or None): Preselected worker data, if available.
 
-    Returns:
-        int: Number of concurrent sectors. One selects the serial path.
-        The estimate reserves shared arrays once and Davidson vectors
-        per worker. Limited scratch space also forces serial execution.
-    """
-    limit = adc.nworkers
-    if limit is not None and (
-            not isinstance(limit, (int, np.integer)) or limit < 1):
+def default_memory(mf):
+    """Return the ADC memory budget in MB, reserving 20% of free RAM."""
+    # PySCF uses 4000 MB when no budget was configured.
+    if mf.max_memory != 4000 or 'PYSCF_MAX_MEMORY' in os.environ:
+        return mf.max_memory
+    free = _free_memory()
+    if free is None:
+        return mf.max_memory
+    return int(lib.current_memory()[0] + 0.8 * free / 1e6)
+
+
+def _available_bytes(adc):
+    """Return the smaller of the remaining PySCF budget and available RAM."""
+    mem_avail = (adc.max_memory - lib.current_memory()[0]) * 1e6
+    free = _free_memory()
+    if free is not None:
+        mem_avail = min(mem_avail, free)
+    return mem_avail
+
+
+def _cpu_limit(adc, njobs):
+    """Limit concurrency to the CPUs and PySCF threads assigned to this job."""
+    nworkers = adc.nworkers
+    if nworkers is not None and (
+            not isinstance(nworkers, (int, np.integer)) or nworkers < 1):
         raise ValueError('nworkers must be a positive integer or None.')
-    # Interpreter startup outweighs the work on small low-order meshes.
-    small = adc.nkpts < 8 and adc.vector_size() < 10000
-    if (len(shifts) < 2 or limit == 1 or
-            _worker_class(type(adc).__name__) is not type(adc) or
-            _tensor_backend_ref(adc) is None or
-            any(callable(getattr(type(adc), k, None))
-                for k in vars(adc) if k != 'tensor_backend') or
-            (limit is None and small and adc.method != 'adc(3)')):
-        return 1
-    threads = lib.num_threads()
     if hasattr(os, 'sched_getaffinity'):
-        threads = min(threads, len(os.sched_getaffinity(0)))
-    count = min(threads, len(shifts), limit or threads)
-    if count <= 1:
+        ncpu = len(os.sched_getaffinity(0))
+    else:
+        ncpu = os.cpu_count() or 1
+    return max(1, min(ncpu, lib.num_threads(), njobs, nworkers or ncpu))
+
+
+def map_kpoints(adc, function, workspace):
+    """Apply function(ki) in mesh order. Workspace is in bytes per thread."""
+    nkpts = adc.nkpts
+    mem_avail = _available_bytes(adc)
+    nfit = int(mem_avail // max(workspace, 1))
+    nthreads = min(_cpu_limit(adc, nkpts), max(1, nfit))
+    logger.debug(adc, 'ADC %s threads = %d', function.__name__, nthreads)
+    if nthreads == 1:
+        return [function(ki) for ki in range(nkpts)]
+
+    # Avoid nested OpenMP teams inside each k-point contraction.
+    with ThreadPoolExecutor(max_workers=nthreads, initializer=lib.num_threads,
+                            initargs=(1,)) as pool:
+        return list(pool.map(function, range(nkpts)))
+
+
+def worker_count(adc, jobs, nroots, arrays):
+    """Estimate the number of concurrent Davidson solves for pending jobs."""
+    itemsize = adc._result_dtype.itemsize
+    vector_bytes = itemsize * adc.vector_size()
+    max_space = adc.max_space + 6 * (nroots - 1)
+    nvec = 2 * max_space + 8 * nroots + 4
+    workspace = nvec * vector_bytes + adc._worker_workspace_bytes
+    transition_bytes = itemsize * np.prod(adc._transition_shape(nroots))
+    output = len(jobs) * (nroots * vector_bytes + transition_bytes)
+    return _process_count(adc, len(jobs), arrays, workspace, output)
+
+
+def _process_count(adc, njobs, arrays, workspace, output):
+    """Count shared arrays once and workspace per process, in bytes."""
+    nworkers = _cpu_limit(adc, njobs)
+    if nworkers == 1:
         return 1
 
-    item = adc._result_dtype.itemsize
-    vector = item * adc.vector_size()
-    space = adc.max_space + 6 * (nroots - 1)
-    private = 192_000_000 + (2 * space + 8 * nroots + 4) * vector
-    private += adc._worker_workspace_bytes
-    if arrays is None:
-        data = reference_arrays(adc, getattr(adc, 'eris', None), guess)
-        arrays = worker_arrays(adc, data, None)
-    shared = sum(x.nbytes for x in arrays.values())
-    output = len(shifts) * (nroots * vector +
-                            item * np.prod(adc._transition_shape(nroots)))
-    available = (adc.max_memory - lib.current_memory()[0]) * 1e6
-    count = min(count, int((available - shared - 2 * output) // private))
-    scratch = shared + output
-    if count < 2 or 2 * scratch > shutil.disk_usage(lib.param.TMPDIR).free:
-        logger.info(adc, 'Insufficient memory or scratch for parallel sectors')
+    # A fresh interpreter cannot reproduce local callbacks or patched methods.
+    cls = type(adc)
+    if (_worker_class(cls.__name__) is not cls
+            or _tensor_backend_ref(adc) is None):
         return 1
-    logger.debug(adc, 'ADC scratch %.1f MB, private estimate %.1f MB/worker',
-                 scratch / 1e6, private / 1e6)
-    return int(count)
+    for key in vars(adc):
+        if key != 'tensor_backend' and callable(getattr(cls, key, None)):
+            return 1
+
+    shared = sum(array.nbytes for array in arrays.values())
+    workspace += 192_000_000  # Python interpreter and numerical libraries
+    mem_avail = _available_bytes(adc) - shared - 2 * output
+    nworkers = min(nworkers, int(mem_avail // workspace))
+    scratch = shared + output
+    if nworkers < 2 or 2 * scratch > shutil.disk_usage(lib.param.TMPDIR).free:
+        logger.info(adc, 'Insufficient memory or scratch for ADC workers')
+        return 1
+    logger.debug(adc, 'ADC scratch %.1f MB, workspace %.1f MB/worker',
+                 scratch / 1e6, workspace / 1e6)
+    return nworkers
 
 
 def reference_arrays(adc, eris, guess):
@@ -146,10 +200,12 @@ def reference_arrays(adc, eris, guess):
 
 
 def worker_arrays(adc, reference, shared):
-    """Skip integral blocks that only the parent needs to build IMDS."""
+    """Export only blocks needed by the sector solver."""
     blocks = adc._worker_eri_blocks()
     arrays = {key: value for key, value in reference.items()
               if key not in _ChemistsERIs.block_names or key in blocks}
+    if 'ladder' in blocks:
+        arrays['ladder'] = adc._t2_ladder
     if isinstance(shared, tuple):
         for i, block in enumerate(shared):
             arrays[f'imds-{i}'] = block
@@ -196,15 +252,35 @@ def settings(adc):
     return options
 
 
+def third_order_singles(adc, eris):
+    """Use the sector process launcher for Python-heavy T1(3) contractions."""
+    arrays = reference_arrays(adc, eris, None)
+    for key in ('oooo', 'vvvv'):
+        arrays.pop(key, None)
+    result = np.empty_like(adc.t1[0])
+    # Tensor and plan caches plus temporary orbital blocks.
+    workspace = 160_000_000 + 8 * result.itemsize * adc.nmo**4
+    workers = _process_count(adc, adc.nkpts, arrays, workspace, result.nbytes)
+    logger.info(adc, 'ADC third-order singles workers = %d', workers)
+    if workers == 1:
+        context = MomentumContractions(adc, eris)
+        for ki in range(adc.nkpts):
+            result[ki] = kadc_amplitudes.third_order_single(context, ki)
+    else:
+        jobs = [(ki, ki, None) for ki in range(adc.nkpts)]
+        solve(adc, arrays, jobs, nroots=0, workers=workers, results=(result,))
+    return result
+
+
 def solve(adc, arrays, jobs, nroots, workers, results):
-    """Use atomic file removal to assign pending sectors to idle workers.
+    """Distribute third-order singles or Davidson solves over k points.
 
     Args:
         adc: Parent driver providing the cell and resource limits.
         arrays (dict): Named tensors exported to read-only memory maps.
             Packing small DF blocks can change this mapping in place.
         jobs: Triples of output position, mesh index and checkpoint path.
-        nroots (int): Number of roots per sector.
+        nroots (int): Roots per sector, or zero for T1(3) rows.
         workers (int): Processes to launch with one numerical thread each.
         results (tuple): Parent arrays filled in request order.
 
@@ -212,13 +288,15 @@ def solve(adc, arrays, jobs, nroots, workers, results):
         RuntimeError: A child process exited unsuccessfully.
     """
     env = os.environ.copy()
-    env.update(dict.fromkeys(_THREADS, '1'))
+    env.update(dict.fromkeys(_THREAD_ENV, '1'))
     env['PYTHONPATH'] = os.pathsep.join(map(str, sys.path))
     options = settings(adc)
-    options.update(max_memory=adc.max_memory / workers, verbose=adc.verbose)
+    budget = _available_bytes(adc) / 1e6
+    options.update(max_memory=max(1, budget / workers), verbose=adc.verbose)
     with tempfile.TemporaryDirectory(dir=lib.param.TMPDIR) as tmp:
         folder = Path(tmp)
-        adc._prepare_worker_arrays(arrays)
+        if nroots > 0:
+            adc._prepare_worker_arrays(arrays)
         _export(folder, arrays)
         for i, _, _ in jobs:
             (folder / f'job-{i}').touch()
@@ -229,7 +307,8 @@ def solve(adc, arrays, jobs, nroots, workers, results):
         def run(rank):
             proc = subprocess.run(
                 [sys.executable, '-m', 'pyscf.pbc.adc.kadc_parallel'],
-                input=request, env=env, text=True, capture_output=True)
+                input=request, env=env, text=True, capture_output=True,
+                check=False)
             if proc.returncode:
                 raise RuntimeError(
                     f'ADC worker {rank} failed ({proc.returncode})\n'
@@ -244,9 +323,8 @@ def solve(adc, arrays, jobs, nroots, workers, results):
             kadc_driver.read_result(folder / f'root-{i}.npz', results, i)
 
 
-def _worker(folder, cell, driver, frozen, options, jobs, nroots):
-    """Reopen shared data locally and use the serial single-sector path."""
-    lib.num_threads(1)
+def _load_reference(folder, cell, driver, frozen, options):
+    """Reconstruct a local ADC driver from read-only memory maps."""
     data = {}
     for p in folder.glob('*.npy'):
         data[p.stem] = np.asarray(np.load(p, mmap_mode='r'))
@@ -261,20 +339,39 @@ def _worker(folder, cell, driver, frozen, options, jobs, nroots):
     if backend:
         module, name = backend
         adc.tensor_backend = getattr(import_module(module), name)
-    adc.set(**options)
+    adc.set(nworkers=1, **options)
     adc.t1 = data.get('t1_2'), data.get('t1_3')
     adc.t2 = data['t2_1'], data.get('t2_2')
+    adc._t2_ladder = data.get('ladder')
     eris = _ChemistsERIs(adc, data)
     shared = data.get('imds')
     if 'imds-0' in data:
         count = sum(key.startswith('imds-') for key in data)
         shared = tuple(data[f'imds-{i}'] for i in range(count))
+    return adc, eris, shared, data.get('guess')
+
+
+def _worker(folder, cell, driver, frozen, options, jobs, nroots):
+    """Claim each k point by removing its job file before starting work."""
+    lib.num_threads(1)
+    adc, eris, shared, guesses = _load_reference(
+        folder, cell, driver, frozen, options)
+    compute_singles = nroots == 0
+    if compute_singles:
+        context = MomentumContractions(adc, eris)
+
     for i, shift, checkpoint in jobs:
         try:
             (folder / f'job-{i}').unlink()
         except FileNotFoundError:
+            continue  # Another worker claimed this k point.
+
+        if compute_singles:
+            row = kadc_amplitudes.third_order_single(context, shift)
+            np.savez(folder / f'root-{i}.npz', row)
             continue
-        guess = data['guess'][i] if 'guess' in data else None
+
+        guess = None if guesses is None else guesses[i]
         row = kadc_driver.solve_kpoint(adc, eris, shared, shift, nroots, guess)
         np.savez(folder / f'root-{i}.npz', *row)
         kadc_driver.save_result(checkpoint, row)

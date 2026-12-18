@@ -262,7 +262,7 @@ class _KRADCFNO(KRADCBase):
             # A different virtual space invalidates the previous amplitudes.
             self.t1 = self.t2 = None
             self._invalidate_orbitals()
-            self.imds.t2_1_vvvv = None
+            self._t2_ladder = None
             self.compute_correction(kptlist, nroots, guess, if_gs=if_gs)
             self.e_corr_fno = self.e_corr
             if count > 1:
@@ -453,7 +453,7 @@ class _KRADCFNO(KRADCBase):
         # Discard amplitudes and intermediates tied to the canonical space.
         self.t1 = None
         self.t2 = None
-        self.imds.t2_1_vvvv = None
+        self._t2_ladder = None
 
     def make_fno(self, rdm1_ss, log, thresh=None, pct_occ=None,
                  nvir_act=None):
@@ -546,10 +546,11 @@ class _KRADCFNO(KRADCBase):
         if self.mode.lower() == "min":
             n_keep_union = max(int(np.sum(t)) for t in T)
             if n_keep_union == 0:
-                log.warn(('All virtual orbitals were requested to be frozen.\n'
+                log.warn(
+                    'All virtual orbitals were requested to be frozen.\n'
                     'At least one virtual orbital must be retained for '
                     'ADC calculations.\nKeeping one virtual orbital '
-                    'automatically.'))
+                    'automatically.')
                 n_keep_union = 1
 
         for kpt in range(self.nkpts):

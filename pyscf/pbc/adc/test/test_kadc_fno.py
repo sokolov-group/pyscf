@@ -53,7 +53,7 @@ def tearDownModule():
 
 
 def _fno(pct_occ=None, thresh=None, nvir_act=None, mode=None):
-    """Ground-state FNO generator and its additively-corrected ADC(3) energy."""
+    """Generate ground-state FNOs and the corrected ADC(3) energy."""
     fg = adc.KRADCIPFNO(kmf)
     fg.approx_trans_moments = True
     fg.verbose = 0
@@ -78,7 +78,9 @@ def _gs_corr(fg, i=None):
     frozen = fg.frozen[i] if i is not None else fg.frozen
     mo_coeff = fg.mo_coeff[i] if i is not None else fg.mo_coeff
     mo_energy = fg.mo_energy[i] if i is not None else fg.mo_energy
-    mo_occ = fg.mo_occ[i] if (i is not None and isinstance(fg.mo_coeff, list)) else fg.mo_occ
+    mo_occ = fg.mo_occ
+    if i is not None and isinstance(fg.mo_coeff, list):
+        mo_occ = mo_occ[i]
     k = adc.KRADCBase(kmf, frozen, mo_coeff, mo_occ, mo_energy)
     k.verbose = 0
     k.method = 'adc(3)'
@@ -89,7 +91,9 @@ def _es_corr(fg, solver_type, i=None):
     """Corrected ADC(3) root-0 excitation energy in the FNO space."""
     frozen = fg.frozen[i] if i is not None else fg.frozen
     mo_coeff = fg.mo_coeff[i] if i is not None else fg.mo_coeff
-    mo_occ = fg.mo_occ[i] if (i is not None and isinstance(fg.mo_coeff, list)) else fg.mo_occ
+    mo_occ = fg.mo_occ
+    if i is not None and isinstance(fg.mo_coeff, list):
+        mo_occ = mo_occ[i]
     mo_energy = fg.mo_energy[i] if i is not None else fg.mo_energy
     guess = fg.v_ssfno[i] if i is not None else fg.v_ssfno
     k = solver_type(kmf, frozen, mo_coeff, mo_occ, mo_energy)
@@ -121,7 +125,8 @@ class KnownValues(unittest.TestCase):
         self.assertAlmostEqual(_gs_corr(_fno(nvir_act=2)), -0.1392170203, 4)
 
     def test_gs_fno_per_kpt(self):
-        self.assertAlmostEqual(_gs_corr(_fno(thresh=0.05, mode='per_kpt')), -0.1360134673, 4)
+        energy = _gs_corr(_fno(thresh=0.05, mode='per_kpt'))
+        self.assertAlmostEqual(energy, -0.1360134673, 4)
 
     def test_gs_fno_multithreshold(self):
         fg = _fno(pct_occ=[0.5, 0.9])

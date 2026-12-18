@@ -74,8 +74,8 @@ integrals or calls `ao2mo`, then calls `compute_amplitudes` and
 `correlation_energy` with the same integrals.
 
 Next, `solve_kpoints` calls `get_shared_imds` once for the pending jobs.
-For IP and EA, `get_imds` builds the singles blocks for all sectors
-together. EE shares occupied and virtual corrections
+For IP and EA, each sector builds only its own singles block.
+EE shares occupied and virtual corrections
 when memory allows and calls `get_imds` for each momentum transfer.
 Each pending sector builds its matrix action once. Davidson reuses it
 to evaluate trial vectors. A reference-only call stops after the
@@ -124,6 +124,30 @@ matrix product.
 charged matrix action and default contraction callable. All three solvers
 use `MomentumContractions` from [kadc_momentum.py](kadc_momentum.py) for
 k-conserving tensor operations.
+
+### CPU and memory defaults
+
+Leave `nworkers=None` to use the available CPUs. Each stage respects the
+PySCF thread count, CPU affinity, number of pending k points and estimated
+memory per worker. A positive `nworkers` caps concurrency across stages.
+Use `nworkers=1` to avoid process startup costs on small meshes.
+
+With the stock 4000 MB PySCF default, ADC budgets 80% of available RAM
+at construction plus current process usage. Linux uses `MemAvailable`
+and checks the cgroup v2 memory limit when exposed at the cgroup root.
+To specify a budget, set `PYSCF_MAX_MEMORY` before starting Python or set
+`model.max_memory` in MB after construction. Other inherited memory budgets
+are retained. The scheduler checks free memory again before starting work.
+These estimates cannot enforce a hard memory limit.
+
+Batched first- and second-order amplitudes and the shared EE one-body
+corrections use threads on disjoint momentum slices. Low-memory streaming
+paths remain serial. Full ADC(3) transition moments use a separate process
+stage for third-order singles. IP and EA build singles inside each sector
+job, skipping unrequested momenta. Sector workers use one numerical thread
+each and claim more jobs as they finish. Insufficient scratch space or a
+local callback selects the in-process path. INFO logs show the process
+counts and DEBUG logs show thread counts.
 
 ### Trace a worker request
 

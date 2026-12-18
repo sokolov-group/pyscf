@@ -21,7 +21,6 @@
 import copy
 import shutil
 from itertools import product
-from types import SimpleNamespace
 
 import numpy as np
 
@@ -61,7 +60,7 @@ class KRADCBase(KADCBase):
         'scf_energy', 't1', 't2', 'incore_complete', 'approx_trans_moments',
         'integral_backend', 'chunk_size', 'keep_exxdiv', 'with_df', 'naux',
         'if_heri_eris', 'eris', 'if_naf', 'thresh_naf', 'if_corr',
-        'imds',
+        '_t2_ladder',
     }
     _adc_types = 'KRADCIP, KRADCEA or KRADCEE'
     tensor_backend = staticmethod(einsum)
@@ -109,7 +108,7 @@ class KRADCBase(KADCBase):
         self.cell, self.kpts = mf.cell, mf.kpts
         self.exxdiv = mf.exxdiv
         self.stdout, self.verbose = mf.stdout, mf.verbose
-        self.max_memory = mf.max_memory
+        self.max_memory = self._parallel_backend.default_memory(mf)
         self.scf_energy = mf.e_tot
         self.khelper = kpts_helper.KptsHelper(mf.cell, mf.kpts)
         self.mo_coeff = mf.mo_coeff if mo_coeff is None else mo_coeff
@@ -132,7 +131,7 @@ class KRADCBase(KADCBase):
         self.t1 = self.t2 = self.e_corr = None
         self._chunk_size = None
         self._chunk_size_manual = False
-        self.imds = SimpleNamespace()
+        self._t2_ladder = None
         self.naux = None
         self.thresh_naf = 1e-2
         self.eris = None
@@ -154,7 +153,6 @@ class KRADCBase(KADCBase):
         for key in ('_scf', '_nocc', '_nmo', '_nvir', '_chunk_size',
                     '_chunk_size_manual', 'stdout', 'verbose', 'max_memory'):
             setattr(self, key, getattr(mf, key))
-        self.imds = copy.copy(mf.imds)
         self.frozen = copy.deepcopy(mf.frozen)
         self._amp_storage = getattr(mf, '_amp_storage', None)
 
@@ -165,7 +163,7 @@ class KRADCBase(KADCBase):
                 if value is not None:
                     setattr(self, key, value)
             self.t1 = self.t2 = self.e_corr = None
-            self.imds = SimpleNamespace()
+            self._t2_ladder = self._amp_storage = None
             self._nocc = self._nmo = self._nvir = None
 
     def dump_flags(self, verbose=None):
@@ -266,7 +264,7 @@ class KRADCBase(KADCBase):
             coeff, energy = _add_padding(self, self.mo_coeff, self.mo_energy)
             energy = np.asarray(energy)
             self._padded_orbitals = (coeff, energy[:, :self.nocc],
-                                    energy[:, self.nocc:])
+                                     energy[:, self.nocc:])
         return self._padded_orbitals
 
     @property
@@ -416,12 +414,6 @@ class KRADCBase(KADCBase):
     def _prepare_worker_arrays(self, arrays):
         """Optionally pack additional blocks before sharing worker arrays."""
 
-    _close_amp_scratch = kadc_amplitudes._close_amp_scratch
-
-    def __del__(self):
-        """Release the reference to amplitude scratch storage."""
-        self._close_amp_scratch()
-
 
 class KRADCIP(KRADCBase):
     """Ionization ADC in the 1h and 2h1p basis for a KRHF reference."""
@@ -456,27 +448,24 @@ class KRADCIP(KRADCBase):
     get_trans_moments_orbital = kadc_rhf_terms.ip_transition_orbital
     _add_state_density = kadc_rhf_properties.add_ip_density
 
-    def get_imds(self, eris=None, kshift=0):
-        """Build the 1h block for every k point before the removal sign."""
+    def get_imds(self, eris=None, kshift=None):
+        """Build the 1h block before applying the removal sign."""
         if eris is None:
             eris = self.ao2mo()
         singles = np.zeros((self.nkpts, self.nocc, self.nocc),
                            dtype=self.padded_coeff.dtype)
         diagonal = np.arange(self.nocc)
         singles[:, diagonal, diagonal] = self.e_occ
-        self._add_second_order_singles(eris, singles)
+        points = range(self.nkpts) if kshift is None else (kshift,)
+        self._add_second_order_singles(eris, singles, points)
         if self.method == 'adc(3)':
-            self._add_third_order_singles(eris, singles)
+            self._add_third_order_singles(eris, singles, points)
         return singles
-
-    def get_shared_imds(self, eris):
-        """Build the IP singles blocks once for the requested sectors."""
-        return self.get_imds(eris)
 
     def get_diag(self, kshift, imds=None, eris=None):
         """Build the IP Davidson preconditioner in the 1h, 2h1p basis."""
         if imds is None:
-            imds = self.get_imds(eris=eris)
+            imds = self.get_imds(eris=eris, kshift=kshift)
         e_occ, e_vir = self.e_occ, self.e_vir
         dtype = np.result_type(imds, e_occ, e_vir)
         n_singles, n_doubles = self.n_singles, self.n_doubles
@@ -512,7 +501,7 @@ class KRADCIP(KRADCBase):
 
     def _worker_eri_blocks(self):
         """Keep the hole ladder and higher-order IP coupling blocks."""
-        blocks = {'ovoo'}
+        blocks = {'ovoo', 'ovov'}
         if self.method in ('adc(2)-x', 'adc(3)'):
             blocks.update(('oooo', 'oovv', 'ovvo'))
         if self.method == 'adc(3)':
@@ -560,27 +549,24 @@ class KRADCEA(KRADCBase):
     get_trans_moments_orbital = kadc_rhf_terms.ea_transition_orbital
     _add_state_density = kadc_rhf_properties.add_ea_density
 
-    def get_imds(self, eris=None, kshift=0):
-        """Build the 1p block for every k point."""
+    def get_imds(self, eris=None, kshift=None):
+        """Build the 1p block for one or all k points."""
         if eris is None:
             eris = self.ao2mo()
         singles = np.zeros((self.nkpts, self.nvir, self.nvir),
                            dtype=self.padded_coeff.dtype)
         diagonal = np.arange(self.nvir)
         singles[:, diagonal, diagonal] = self.e_vir
-        self._add_second_order_singles(eris, singles)
+        points = range(self.nkpts) if kshift is None else (kshift,)
+        self._add_second_order_singles(eris, singles, points)
         if self.method == 'adc(3)':
-            self._add_third_order_singles(eris, singles)
+            self._add_third_order_singles(eris, singles, points)
         return singles
-
-    def get_shared_imds(self, eris):
-        """Build the EA singles blocks once for the requested sectors."""
-        return self.get_imds(eris)
 
     def get_diag(self, kshift, imds=None, eris=None):
         """Build the EA Davidson preconditioner in the 1p, 2p1h basis."""
         if imds is None:
-            imds = self.get_imds(eris=eris)
+            imds = self.get_imds(eris=eris, kshift=kshift)
         e_vir, e_occ = self.e_vir, self.e_occ
         dtype = np.result_type(imds, e_vir, e_occ)
         n_singles, n_doubles = self.n_singles, self.n_doubles
@@ -616,9 +602,11 @@ class KRADCEA(KRADCBase):
 
     def _worker_eri_blocks(self):
         """Keep the particle coupling and higher-order EA ladder blocks."""
-        blocks = {'ovvv', 'Lov', 'Lvv'}
+        blocks = {'ovvv', 'Lov', 'Lvv', 'ovov'}
         if self.method in ('adc(2)-x', 'adc(3)'):
             blocks.update(('ovoo', 'ovvo', 'oovv', 'vvvv'))
+        if self.method == 'adc(3)':
+            blocks.add('ladder')
         return blocks
 
     @property
@@ -654,7 +642,8 @@ class KRADCEE(KRADCBase):
 
     def kernel(self, nroots=None, guess=None, eris=None, kptlist=None):
         """Run EE-ADC and expose the flattened transition densities as T."""
-        result = super().kernel(nroots, guess=guess, eris=eris, kptlist=kptlist)
+        result = super().kernel(nroots, guess=guess, eris=eris,
+                                kptlist=kptlist)
         self.T = None
         self._transition_cache = {}
         if self.X is not None and self.compute_properties:
@@ -819,7 +808,7 @@ class KRADCEE(KRADCBase):
                 dipoles -= einsum('sk,xasb->kxab', weights, row)
             coeff = self.padded_coeff
             dipoles = einsum('kap,kxab,kbq->kxpq', coeff.conj(), dipoles,
-                            coeff[ka_by_ki])
+                             coeff[ka_by_ki])
             moments = einsum('kxpq,nkpq->nx', dipoles, X)
             return (4.0 / 3.0) * energies * (abs(moments)**2).sum(1), X
         if self.oscillator_strength_mode != 'periodic':
@@ -970,8 +959,7 @@ class KRADCEE(KRADCBase):
         """Build transfer-independent EE one-body corrections when they fit."""
         if self._can_batch_ee_singles():
             return kadc_rhf_terms.ee_singles_one_body_corrections(
-                np.asarray(self.t2[0]), np.asarray(eris.ovov),
-                self.khelper.kconserv)
+                self, np.asarray(self.t2[0]), np.asarray(eris.ovov))
 
     @property
     def _transition_axes(self):
@@ -1035,7 +1023,6 @@ class KRADCEE(KRADCBase):
             np.subtract(virtual[:, :, None, None, :, :],
                         occupied[:, None, :, :, None, None], out=out[ki])
         return out
-
 
     @property
     def singles_shape(self):

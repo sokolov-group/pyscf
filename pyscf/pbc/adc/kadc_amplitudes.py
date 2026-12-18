@@ -17,17 +17,13 @@
 #
 
 """Periodic ADC amplitudes, scratch storage and correlation energy."""
-import tempfile
-import time
 
-import h5py
 import numpy as np
 
 from pyscf import lib
 from pyscf.lib import logger
 from pyscf.pbc import tools
 from pyscf.pbc.adc.kadc_ao2mo import _ChemistsERIs
-from pyscf.pbc.adc.kadc_momentum import MomentumContractions
 from pyscf.pbc.adc.kadc_rhf_lib import einsum
 from pyscf.pbc.adc.kadc_rhf_terms import SINGLES_AMPLITUDES_3
 from pyscf.pbc.cc.kccsd_rhf import _get_epq
@@ -76,23 +72,16 @@ def compute_amplitudes(self, eris=None):
     if eris is None:
         eris = self.ao2mo()
 
-    cput0 = (time.process_time(), time.time())
-    log = logger.Logger(self.stdout, self.verbose)
+    cput0 = (logger.process_clock(), logger.perf_counter())
+    log = logger.new_logger(self)
 
     nmo = self.nmo
     nocc = self.nocc
     nvir = nmo - nocc
     nkpts = self.nkpts
 
-    # Release the scratch storage from the previous kernel call.
-    self._close_amp_scratch()
-
-    # Save first-order doubles in momentum-resolved disk storage.
-    self._amp_storage = _AmplitudeStorage()
-    tf, f = self._amp_storage.temporary_file, self._amp_storage.file
-    # Keep scratch storage alive for solvers sharing these amplitudes.
-    self._amp_h5file = f
-    self._amp_tmpfile = tf
+    # Converted ADC drivers retain their own reference to the scratch file.
+    self._amp_storage = f = lib.H5TmpFile()
     t2_1 = f.create_dataset(
         't2_1',
         (nkpts, nkpts, nkpts, nocc, nocc, nvir, nvir),
@@ -125,7 +114,6 @@ def compute_amplitudes(self, eris=None):
             'Completed t1_2 amplitude calculation', *cput0)
 
     t2_2 = None
-    t1_3 = None
     t2_1_vvvv = None
 
     if self._needs_t2_2:
@@ -145,28 +133,27 @@ def compute_amplitudes(self, eris=None):
         cput0 = log.timer_debug1(
             'Completed t2_2 amplitude calculation', *cput0)
 
-        # Exact third-order transition moments also need third-order
-        # singles.
-        if (self.method == "adc(3)"
-                and self.approx_trans_moments is False):
-            context = MomentumContractions(
-                self, eris, t1=(t1_2, None), t2=(t2_1, t2_2))
-            t1_3 = np.zeros_like(t1_2)
-            for ki in range(nkpts):
-                for term in SINGLES_AMPLITUDES_3:
-                    value = context.contract(
-                        term, {'i': ki, 'a': ki}, (1, -1))
-                    if value is not None:
-                        t1_3[ki] += value
-                denominator = _get_epq(
-                    [0, nocc, ki, mo_e_o, nonzero_opadding],
-                    [0, nvir, ki, mo_e_v, nonzero_vpadding],
-                    fac=[1.0, -1.0])
-                t1_3[ki] /= denominator
-
-    self.t1 = (t1_2, t1_3)
+    self.t1 = (t1_2, None)
     self.t2 = (t2_1, t2_2)
-    self.imds.t2_1_vvvv = t2_1_vvvv
+    self._t2_ladder = t2_1_vvvv
+    if self.method == 'adc(3)' and not self.approx_trans_moments:
+        # Exact transition moments require the full third-order singles.
+        t1_3 = self._parallel_backend.third_order_singles(self, eris)
+        self.t1 = (t1_2, t1_3)
+
+
+def third_order_single(context, ki):
+    """Compute one occupied momentum of T1(3), reusing a local tensor cache."""
+    adc = context.adc
+    row = np.zeros_like(adc.t1[0][ki])
+    for term in SINGLES_AMPLITUDES_3:
+        value = context.contract(term, {'i': ki, 'a': ki}, (1, -1))
+        if value is not None:
+            row += value
+    occ, vir = padding_k_idx(adc, kind='split')
+    row /= _get_epq([0, adc.nocc, ki, adc.e_occ, occ],
+                    [0, adc.nvir, ki, adc.e_vir, vir], fac=[1.0, -1.0])
+    return row
 
 
 def correlation_energy(self, eris=None):
@@ -241,14 +228,14 @@ def correlation_energy(self, eris=None):
 
 
 def _first_order_doubles(self, eris, t2_1, nonzero_opadding, nonzero_vpadding):
-    """Write one occupied momentum at a time on an unpadded mesh."""
+    """Batch first-order doubles by ki or stream padded orbital blocks."""
     nkpts, nocc, nvir = self.nkpts, self.nocc, self.nvir
     mo_e_o, mo_e_v = self.e_occ, self.e_vir
     budget = 4 * t2_1.nbytes // nkpts
     if (budget < (self.max_memory - lib.current_memory()[0]) * 1e6
             and all(len(x) == nocc for x in nonzero_opadding)
             and all(len(x) == nvir for x in nonzero_vpadding)):
-        for ki in range(nkpts):
+        def first_order_doubles(ki):
             kb = self.khelper.kconserv[ki].T
             eia = mo_e_o[ki, :, None] - mo_e_v[:, None, :]
             ejb = mo_e_o[:, None, :, None] - mo_e_v[kb][:, :, None, :]
@@ -256,6 +243,8 @@ def _first_order_doubles(self, eris, t2_1, nonzero_opadding, nonzero_vpadding):
                      + ejb[:, :, None, :, None, :])
             block = eris.ovov[ki].conj().transpose(1, 0, 2, 4, 3, 5)
             t2_1[ki] = block / denom
+
+        self._parallel_backend.map_kpoints(self, first_order_doubles, budget)
         return
 
     kconserv = self.khelper.kconserv
@@ -310,7 +299,8 @@ def _second_order_singles(adc, eris, t2, singles):
         ovvv = np.asarray(eris.ovvv)
     conserve = adc.khelper.kconserv
     kk, kc = np.indices((n, n)).reshape(2, -1)
-    for ki in range(n):
+
+    def second_order_singles(ki):
         kd = conserve[ki, kc, kk]
         direct = t2[ki, kk, kc]
         exchange = t2[kk, ki, kc].swapaxes(1, 2)
@@ -328,6 +318,8 @@ def _second_order_singles(adc, eris, t2, singles):
                                  1.5 * direct - 0.5 * exchange)
         singles[ki] += np.einsum('pkcli,pklac->ia', ovoo[kk, particle, kl],
                                  0.5 * (direct - exchange))
+
+    adc._parallel_backend.map_kpoints(adc, second_order_singles, size // n)
 
 
 def _stream_singles(self, eris, t2_1, t1_2):
@@ -462,7 +454,8 @@ def _batched_doubles(adc, eris, t2, ladder, out):
     kj, ka = np.indices((n, n)).reshape(2, -1, 1)
     kk = np.arange(n)[None, :]
     shape = t2.shape[1:]
-    for ki in range(n):
+
+    def doubles_block(ki):
         kb = conserve[ki, ka, kj]
         # kk plays the role of kc in the particle-particle ladder.
         kd = conserve[ki, kk, kj]
@@ -498,6 +491,10 @@ def _batched_doubles(adc, eris, t2, ladder, out):
         ejb = adc.e_occ[:, None, :, None] - eb[:, :, None]
         out[ki] = block.reshape(shape) / (eia[:, :, :, None, :, None]
                                           + ejb[:, :, None, :, None, :])
+
+    # Each worker gathers a full (kj,ka,kk) batch for its own ki.
+    workspace = 6 * t2.nbytes + 2 * max(vvvv.nbytes, oooo.nbytes)
+    adc._parallel_backend.map_kpoints(adc, doubles_block, workspace)
 
 
 def _stream_doubles(adc, eris, t2_1, t2_1_vvvv, t2_2, nonzero_opadding,
@@ -667,55 +664,3 @@ def _contract_ladder(self, t_amp, vvvv, ka, kb, kc):
             a += k
 
     return t
-
-
-class _AmplitudeStorage:
-    r"""Own the HDF5 scratch arrays shared by converted periodic ADC objects.
-
-    ADC instances keep a reference to this owner rather than closing another
-    object's arrays. Storage is released when the last owner reference is
-    dropped, including after a source ADC recomputes its amplitudes.
-
-    Methods:
-        __init__: Open the temporary amplitude file.
-        __del__: Release the file when its last owner exits.
-    """
-
-    def __init__(self):
-        r"""Open an anonymous scratch file and its HDF5 array container.
-
-        Attributes:
-            temporary_file: Binary temporary file removed on close.
-            file (h5py.File): Array storage; datasets remain valid while this
-                owner is retained by at least one ADC instance.
-        """
-        self.temporary_file = tempfile.TemporaryFile()
-        self.file = h5py.File(self.temporary_file, 'a')
-
-    def __del__(self):
-        r"""Close scratch handles after the last ADC releases this owner.
-
-        Returns:
-            None: Already-closed or partially initialized handles are ignored
-            so cleanup is safe during exception handling and interpreter exit.
-        """
-        for name in ('file', 'temporary_file'):
-            handle = getattr(self, name, None)
-            if handle is not None:
-                try:
-                    handle.close()
-                except (AttributeError, OSError, ValueError):
-                    pass
-
-
-def _close_amp_scratch(self):
-    r"""Release this instance's references to shared amplitude storage.
-
-    Returns:
-        None: Scratch storage closes after its last ADC owner releases it.
-        Converted objects retain valid amplitudes when the source reruns
-        or is deleted. Repeated cleanup is harmless.
-    """
-    self.__dict__.pop('_amp_h5file', None)
-    self.__dict__.pop('_amp_tmpfile', None)
-    self.__dict__.pop('_amp_storage', None)

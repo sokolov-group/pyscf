@@ -237,7 +237,7 @@ def charged_matvec(adc, kshift, imds=None, eris=None):
     if eris is None:
         eris = adc.ao2mo()
     if imds is None:
-        imds = adc.get_imds(eris=eris)
+        imds = adc.get_imds(eris=eris, kshift=kshift)
     sign = adc._charged_sign
     madelung = None
     if adc.method in ('adc(2)-x', 'adc(3)') and adc.exxdiv is not None:

@@ -163,7 +163,7 @@ class _IntegralBlocks:
         # Resolve the k triple before applying any orbital-axis slices.
         key = key if isinstance(key, tuple) else (key,)
         if len(key) < 3 or not all(
-            isinstance(k, (int, np.integer)) for k in key[:3]):
+                isinstance(k, (int, np.integer)) for k in key[:3]):
             raise IndexError('Select three k-point indices before orbital '
                              'slices; full-tensor expansion is not supported.')
         nkpts = self._eris.nkpts
@@ -529,19 +529,17 @@ class AO2MO:
 
         # Prefer GDF factors in auto mode, then use the four-index size.
         backend = backend or adc.integral_backend
-        match backend:
-            case 'auto':
-                if isinstance(self.with_df, df.GDF):
-                    backend = 'density_fit'
+        if backend == 'auto':
+            if isinstance(self.with_df, df.GDF):
+                backend = 'density_fit'
+            else:
+                mem_avail = adc.max_memory - lib.current_memory()[0]
+                if adc.incore_complete or self._incore_memory_mb() < mem_avail:
+                    backend = 'incore'
                 else:
-                    required = self._incore_memory_mb()
-                    available = adc.max_memory - lib.current_memory()[0]
-                    backend = ('incore' if adc.incore_complete
-                               or required < available else 'outcore')
-            case 'incore' | 'outcore' | 'density_fit':
-                pass
-            case _:
-                raise ValueError(f'Unknown ADC integral backend: {backend!r}')
+                    backend = 'outcore'
+        elif backend not in ('incore', 'outcore', 'density_fit'):
+            raise ValueError(f'Unknown ADC integral backend: {backend!r}')
         self.backend = backend
 
     def _incore_memory_mb(self):
@@ -580,13 +578,12 @@ class AO2MO:
             use, preferably with a context manager. See the AO2MO class
             example.
         """
-        match self.backend:
-            case 'incore':
-                return self.incore()
-            case 'outcore':
-                return self.outcore()
-            case 'density_fit':
-                return self.density_fit()
+        if self.backend == 'incore':
+            return self.incore()
+        elif self.backend == 'outcore':
+            return self.outcore()
+        elif self.backend == 'density_fit':
+            return self.density_fit()
 
     def _transform_block(self, triple, coeffs):
         """Transform and normalize one momentum-conserving quartet.

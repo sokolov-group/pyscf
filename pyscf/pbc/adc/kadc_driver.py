@@ -110,10 +110,11 @@ def solve_kpoints(adc, eris, kptlist, nroots, guess):
     workers = 1
     if backend is not None:
         arrays = backend.worker_arrays(adc, arrays, shared)
-        workers = backend.worker_count(adc, jobs, nroots, guess, arrays)
+        workers = backend.worker_count(adc, jobs, nroots, arrays)
     logger.info(adc, 'ADC sector workers = %d', workers)
     if workers > 1:
-        backend.solve(adc, arrays, jobs, nroots, workers, results)
+        backend.solve(adc, arrays, jobs, nroots=nroots, workers=workers,
+                      results=results)
     else:
         for i, shift, path in jobs:
             initial = None if guess is None else guess[i]
@@ -138,15 +139,19 @@ def solve_kpoint(adc, eris, shared, shift, nroots, guess):
     initial = adc.get_init_guess(nroots, diagonal, kshift=shift, guess=guess)
     start = log.timer_debug1(f'prepare sector {shift}', *start)
 
-    # 2. Diagonalize the effective Hamiltonian by repeated application.
+    # 2. Apply the effective Hamiltonian to each Davidson trial vector.
+    def matvec(trials):
+        return [apply_matrix(trial) for trial in trials]
+
     root_status, eigenvalues, vectors = lib.linalg_helper.davidson_nosym1(
-        lambda trials: [apply_matrix(trial) for trial in trials],
-        initial, diagonal,
+        matvec, initial, diagonal,
         nroots=len(initial), tol=adc.conv_tol, tol_residual=adc.tol_residual,
         max_space=adc.max_space, max_cycle=adc.max_cycle,
         max_memory=adc.max_memory, verbose=log)
     start = log.timer_debug1(f'Davidson sector {shift}', *start)
-    del apply_matrix, diagonal, initial
+    # Release the contraction cache before computing transition properties.
+    apply_matrix = None
+    del matvec, diagonal, initial
     row = tuple(x[0] for x in allocate_results(adc, 1, nroots))
     energies, roots, strengths, transitions, converged = row
     energies[:], roots[:], converged[:] = (

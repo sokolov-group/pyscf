@@ -15,9 +15,14 @@
 # Author: Samragni Banerjee <samragnibanerjee4@gmail.com>
 #         Alexander Sokolov <alexander.y.sokolov@gmail.com>
 #
+import os
 import unittest
+from unittest import mock
+
+import numpy as np
 
 from pyscf.pbc import adc, gto, scf
+from pyscf.pbc.adc import kadc_parallel as backend
 
 
 def setUpModule():
@@ -50,6 +55,61 @@ def tearDownModule():
 
 
 class KnownValues(unittest.TestCase):
+
+    def test_auto_memory(self):
+        mf = mock.Mock(max_memory=4000)
+        ram = mock.patch.object(backend, '_free_memory', return_value=10e9)
+        rss = mock.patch.object(backend.lib, 'current_memory',
+                                return_value=(150, 0))
+        with mock.patch.dict(os.environ), ram, rss:
+            os.environ.pop('PYSCF_MAX_MEMORY', None)
+            self.assertEqual(backend.default_memory(mf), 8150)
+            mf.max_memory = 2000
+            self.assertEqual(backend.default_memory(mf), 2000)
+            mf.max_memory = 4000
+            os.environ['PYSCF_MAX_MEMORY'] = '4000'
+            self.assertEqual(backend.default_memory(mf), 4000)
+
+    def test_sector_worker_limits(self):
+        model = adc.KRADCIP(kadc._scf)
+        model.t2 = (0j, None)  # Only the dtype is needed for scheduling.
+
+        def count():
+            return backend.worker_count(model, [0, 1], 1, arrays={})
+
+        threads = mock.patch.object(backend.lib, 'num_threads', return_value=4)
+        affinity = mock.patch.object(os, 'sched_getaffinity', create=True,
+                                     return_value={0, 1})
+        memory = mock.patch.object(backend, '_available_bytes',
+                                   return_value=4e9)
+        with threads, affinity, memory as ram:
+            self.assertEqual(count(), 2)
+            model.nworkers = 1
+            self.assertEqual(count(), 1)
+            model.nworkers = None
+            ram.return_value = 250e6
+            self.assertEqual(count(), 1)
+
+    def test_parallel_adc3(self):
+        model = adc.KRADCIP(kadc._scf)
+        model.method = 'adc(3)'
+        model.approx_trans_moments = False
+        model.nworkers = 1
+        eris = model.ao2mo()
+        e, _, p, _ = model.kernel(nroots=2, eris=eris)
+        singles = model.t1[1].copy()
+        model.nworkers = None
+        cpus = mock.patch.object(backend, '_cpu_limit', return_value=2)
+        solver = mock.patch.object(backend, 'solve', wraps=backend.solve)
+        with cpus, solver as launch:
+            ep, _, pp, _ = model.kernel(nroots=2, eris=eris)
+        # First build T1(3), then solve for the two requested roots.
+        singles_job, sector_job = launch.call_args_list
+        self.assertEqual(singles_job.kwargs['nroots'], 0)
+        self.assertEqual(sector_job.kwargs['nroots'], 2)
+        np.testing.assert_allclose(ep, e, atol=1e-8)
+        np.testing.assert_allclose(pp, p, atol=1e-7)
+        np.testing.assert_allclose(model.t1[1], singles, atol=1e-10)
 
     def test_ip_adc2_k(self):
         e, _, p, _ = kadc.kernel(nroots=3, kptlist=[0])
