@@ -308,6 +308,7 @@ class UADC2FNO(uadc.UADC):
             self.rdm1_ss = (rdm1_es_a + rdm1_gs_a, rdm1_es_b + rdm1_gs_b)
         else:
             self.rdm1_ss = rdm1_gs
+        self.t1 = self.t2 = self._adc_es = None
 
     def make_fno(self, rdm1_ss, thresh, pct_occ, nvir_act):
         nocc_a = self._scf.nelec[0]

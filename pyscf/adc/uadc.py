@@ -79,9 +79,8 @@ def make_overlap_pick(guesses, ovl_floor=0.3):
             real_eigvecs = (envs.get('dtype') == np.double)
             w, v, _ = lib.linalg_helper._eigs_cmplx2real(w, v, real_idx, real_eigvecs)
 
-        xs = np.asarray(envs['xs'])
-        xfull = xs.T.dot(v[:, :len(w)])
-        ovl = np.abs(g.dot(xfull))
+        g_xs = np.column_stack([g.dot(x[:]) for x in envs['xs']])
+        ovl = np.abs(g_xs.dot(v[:, :len(w)]))
         score = ovl.max(axis=0)
         claimed = []
         for s in range(g.shape[0]):

@@ -285,6 +285,7 @@ class RADC2FNO(radc.RADC):
             self.rdm1_ss = rdm1_es + rdm1_gs
         else:
             self.rdm1_ss = rdm1_gs
+        self.t1 = self.t2 = self._adc_es = None
 
     def make_fno(self, rdm1_ss, mf, thresh, pct_occ, nvir_act):
         from pyscf.mp import mp2
