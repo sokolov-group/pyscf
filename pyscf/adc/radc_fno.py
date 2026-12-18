@@ -295,7 +295,8 @@ class RADC2FNO(radc.RADC):
         masks = mp2._mo_splitter(self)
         self._nmo = nmo
 
-        n,V = np.linalg.eigh(rdm1_ss[nocc:,nocc:])
+        vir = masks[2]
+        n, V = np.linalg.eigh(rdm1_ss[np.ix_(vir, vir)])
         idx = np.argsort(n)[::-1]
         n,V_trunc = n[idx], V[:,idx]
         if nvir_act is None:
