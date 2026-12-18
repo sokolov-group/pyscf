@@ -146,6 +146,37 @@ class KnownValues(unittest.TestCase):
         self.assertAlmostEqual(ADCFG.correct(e)[1], 0.1573727720, 6)
         self.assertAlmostEqual(ADCFG.correct(e)[2], 0.2710617763, 6)
 
+    def test_frozen_core_root_following(self):
+        mf_ro = scf.ROHF(mol)
+        mf_ro.conv_tol = 1e-12
+        mf_ro.kernel()
+        for mref in (mf, mf_ro):
+            for mtype in ('ip', 'ea', 'ee'):
+                adcfg = adc.ADC2FNO(mref, frozen=(1, 1)).set(
+                    verbose=0, method_type=mtype, ref_state=1,
+                    conv_tol=1e-10, tol_residual=1e-7)
+                adcfg.trans_guess = True
+                adcfg.pick = True
+                adcfg.kernel(nroots=3, thresh=1e-4)
+                self.assertEqual(len(adcfg.e_ssfno), 3)
+                for i in range(3):
+                    self.assertGreater(adcfg.ovl_guess[i, i], 0.9)
+        # frozen core + frozen virtuals + OSFNO
+        nmo = mf.mo_coeff[0].shape[1]
+        for osfno in (False, True):
+            adcfg = adc.ADC2FNO(mf, frozen=([0, nmo - 1], [0, nmo - 1])).set(
+                verbose=0, method_type='ee', ref_state=[1, 2],
+                conv_tol=1e-10, tol_residual=1e-7)
+            adcfg.if_osfno = osfno
+            adcfg.trans_guess = True
+            adcfg.pick = True
+            adcfg.kernel(nroots=3, thresh=1e-4)
+            self.assertEqual(len(adcfg.e_ssfno), 3)
+            self.assertIn(0, adcfg.frozen[0])
+            self.assertIn(nmo - 1, adcfg.frozen[0])
+            for i in range(3):
+                self.assertGreater(adcfg.ovl_guess[i, i], 0.9)
+
 if __name__ == "__main__":
     print("FNO/OSFNO/SS-FNO calculations with character-based root following")
     unittest.main()

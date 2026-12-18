@@ -86,7 +86,7 @@ class UADC2FNO(uadc.UADC):
         single = (v.ndim == 1)
         vcol = v.reshape(v.shape[0], -1)
 
-        nocc_a, nocc_b = self._scf.nelec
+        nocc_a, nocc_b = self._nocc
         nvir_a, nvir_b = self.nvir_a, self.nvir_b
         Sa, Sb = self.S_vir
         unpack, pack = self._unpack_pairs, self._pack_pairs
@@ -394,13 +394,14 @@ class UADC2FNO(uadc.UADC):
                 n_keep_a = k_os + n_keep
 
         else:
-            n_a,V_a = np.linalg.eigh(rdm1_ss_a[nocc_a:,nocc_a:])
+            vir_a, vir_b = mask_a[2], mask_b[2]
+            n_a, V_a = np.linalg.eigh(rdm1_ss_a[np.ix_(vir_a, vir_a)])
             idx = np.argsort(n_a)[::-1]
-            n_a,V_trunc_a = n_a[idx], V_a[:,idx]
+            n_a, V_trunc_a = n_a[idx], V_a[:, idx]
 
-            n_b,V_b = np.linalg.eigh(rdm1_ss_b[nocc_b:,nocc_b:])
+            n_b, V_b = np.linalg.eigh(rdm1_ss_b[np.ix_(vir_b, vir_b)])
             idx = np.argsort(n_b)[::-1]
-            n_b,V_trunc_b = n_b[idx], V_b[:,idx]
+            n_b, V_trunc_b = n_b[idx], V_b[:, idx]
 
             if nvir_act is None:
                 if pct_occ is None:
