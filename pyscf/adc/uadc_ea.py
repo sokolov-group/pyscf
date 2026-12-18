@@ -2293,11 +2293,8 @@ def get_trans_moments_orbital(adc, orb, spin="alpha"):
                 T[s_a:f_a] += 0.5*lib.einsum('kac,ck->a',t2_1_a[:,orb,:,:], t1_1_a.T,optimize=True)
                 T[s_a:f_a] -= 0.5*lib.einsum('kac,ck->a',t2_1_ab[orb,:,:,:], t1_1_b.T,optimize=True)
 
-            t2_1_t = t2_1_a[:,:,ab_ind_a[0],ab_ind_a[1]].copy()
-            t2_1_ab_t = -t2_1_ab.transpose(1,0,2,3)
-
-            T[s_aaa:f_aaa] += t2_1_t[:,orb,:].reshape(-1)
-            T[s_bab:f_bab] += t2_1_ab_t[:,orb,:,:].reshape(-1)
+            T[s_aaa:f_aaa] += t2_1_a[:, orb][:, ab_ind_a[0], ab_ind_a[1]].reshape(-1)
+            T[s_bab:f_bab] -= t2_1_ab[orb].reshape(-1)
 
         else:
             T[s_a:f_a] += idn_vir_a[(orb-nocc_a), :]
@@ -2318,11 +2315,8 @@ def get_trans_moments_orbital(adc, orb, spin="alpha"):
 
             if orb < nocc_a:
 
-                t2_2_t = t2_2_a[:,:,ab_ind_a[0],ab_ind_a[1]].copy()
-                t2_2_ab_t = -t2_2_ab.transpose(1,0,2,3)
-
-                T[s_aaa:f_aaa] += t2_2_t[:,orb,:].reshape(-1)
-                T[s_bab:f_bab] += t2_2_ab_t[:,orb,:,:].reshape(-1)
+                T[s_aaa:f_aaa] += t2_2_a[:, orb][:, ab_ind_a[0], ab_ind_a[1]].reshape(-1)
+                T[s_bab:f_bab] -= t2_2_ab[orb].reshape(-1)
 
             if orb >= nocc_a:
                 if t1_1_a is not None:
@@ -2410,11 +2404,8 @@ def get_trans_moments_orbital(adc, orb, spin="alpha"):
                 T[s_b:f_b] += 0.5*lib.einsum('kac,ck->a',t2_1_b[:,orb,:,:], t1_1_b.T,optimize=True)
                 T[s_b:f_b] -= 0.5*lib.einsum('kca,ck->a',t2_1_ab[:,orb,:,:], t1_1_a.T,optimize=True)
 
-            t2_1_t = t2_1_b[:,:,ab_ind_b[0],ab_ind_b[1]].copy()
-            t2_1_ab_t = -t2_1_ab.transpose(0,1,3,2)
-
-            T[s_bbb:f_bbb] += t2_1_t[:,orb,:].reshape(-1)
-            T[s_aba:f_aba] += t2_1_ab_t[:,orb,:,:].reshape(-1)
+            T[s_bbb:f_bbb] += t2_1_b[:, orb][:, ab_ind_b[0], ab_ind_b[1]].reshape(-1)
+            T[s_aba:f_aba] -= t2_1_ab[:, orb].transpose(0, 2, 1).reshape(-1)
 
         else:
 
@@ -2437,11 +2428,8 @@ def get_trans_moments_orbital(adc, orb, spin="alpha"):
 
             if orb < nocc_b:
 
-                t2_2_t = t2_2_b[:,:,ab_ind_b[0],ab_ind_b[1]].copy()
-                t2_2_ab_t = -t2_2_ab.transpose(0,1,3,2)
-
-                T[s_bbb:f_bbb] += t2_2_t[:,orb,:].reshape(-1)
-                T[s_aba:f_aba] += t2_2_ab_t[:,orb,:,:].reshape(-1)
+                T[s_bbb:f_bbb] += t2_2_b[:, orb][:, ab_ind_b[0], ab_ind_b[1]].reshape(-1)
+                T[s_aba:f_aba] -= t2_2_ab[:, orb].transpose(0, 2, 1).reshape(-1)
 
             if orb >= nocc_b:
                 if t1_1_b is not None:
@@ -2765,27 +2753,282 @@ def analyze_spec_factor(adc):
 
 def get_properties(adc, nroots=1):
 
-    #Transition moments
-    T = adc.get_trans_moments()
+    if adc.method not in ("adc(2)", "adc(2)-x", "adc(3)"):
+        raise NotImplementedError(adc.method)
 
-    T_a = T[0]
-    T_b = T[1]
+    cput0 = (logger.process_clock(), logger.perf_counter())
+    log = logger.Logger(adc.stdout, adc.verbose)
 
-    T_a = np.array(T_a)
-    T_b = np.array(T_b)
+    method = adc.method
 
-    U = adc.U
+    if (adc.approx_trans_moments is False or adc.method == "adc(3)"):
+        t1_2_a, t1_2_b = adc.t1[0]
 
-    #Spectroscopic amplitudes
-    X_a = np.dot(T_a, U).reshape(-1,nroots)
-    X_b = np.dot(T_b, U).reshape(-1,nroots)
+    t1_1_a = t1_1_b = None
+    if adc.t1[2][0] is not None:
+        t1_1_a = adc.t1[2][0]
+        t1_1_b = adc.t1[2][1]
 
-    X = (X_a,X_b)
+    if (method == "adc(3)" and adc.approx_trans_moments is False):
+        t1_3_a, t1_3_b = adc.t1[1]
 
-    #Spectroscopic factors
+    t2_1_a = adc.t2[0][0][:]
+    t2_1_ab = adc.t2[0][1][:]
+    t2_1_b = adc.t2[0][2][:]
+
+    if (adc.method == "adc(2)-x" and adc.approx_trans_moments is False) or (adc.method == "adc(3)"):
+        t2_2_a = adc.t2[1][0][:]
+        t2_2_ab = adc.t2[1][1][:]
+        t2_2_b = adc.t2[1][2][:]
+
+    nocc_a = adc.nocc_a
+    nocc_b = adc.nocc_b
+    nvir_a = adc.nvir_a
+    nvir_b = adc.nvir_b
+    nmo_a = adc.nmo_a
+    nmo_b = adc.nmo_b
+
+    ab_ind_a = np.tril_indices(nvir_a, k=-1)
+    ab_ind_b = np.tril_indices(nvir_b, k=-1)
+
+    n_singles_a = nvir_a
+    n_singles_b = nvir_b
+    n_doubles_aaa = nvir_a * (nvir_a - 1) * nocc_a // 2
+    n_doubles_bab = nocc_b * nvir_a * nvir_b
+    n_doubles_aba = nocc_a * nvir_b * nvir_a
+    n_doubles_bbb = nvir_b * (nvir_b - 1) * nocc_b // 2
+
+    s_a = 0
+    f_a = n_singles_a
+    s_b = f_a
+    f_b = s_b + n_singles_b
+    s_aaa = f_b
+    f_aaa = s_aaa + n_doubles_aaa
+    s_bab = f_aaa
+    f_bab = s_bab + n_doubles_bab
+    s_aba = f_bab
+    f_aba = s_aba + n_doubles_aba
+    s_bbb = f_aba
+    f_bbb = s_bbb + n_doubles_bbb
+
+    U = np.asarray(adc.U).reshape(-1, nroots)
+
+    # Spectroscopic amplitudes contracted directly per root
+    X_a = np.zeros((nmo_a, nroots))
+    X_b = np.zeros((nmo_b, nroots))
+
+    U_aaa_k = np.zeros((nvir_a, nvir_a))
+    U_bbb_k = np.zeros((nvir_b, nvir_b))
+
+    # Precompute root-independent ROHF ADC(3) intermediates shared by both spins
+    if (method == "adc(3)" and t1_1_a is not None):
+        t1_1_a_t2_1_a = lib.einsum('kc,klcd->ld', t1_1_a, t2_1_a, optimize=True)
+        t1_1_a_t2_1_ab = lib.einsum('kc,klcd->ld', t1_1_a, t2_1_ab, optimize=True)
+        t1_1_b_t2_1_ab = lib.einsum('kc,lkdc->ld', t1_1_b, t2_1_ab, optimize=True)
+        t1_1_b_t2_1_b = lib.einsum('kc,klcd->ld', t1_1_b, t2_1_b, optimize=True)
+
+    for I in range(nroots):
+        U_a = U[s_a:f_a, I]
+        U_b = U[s_b:f_b, I]
+        U_aaa = U[s_aaa:f_aaa, I].reshape(nocc_a, -1)
+        U_bab = U[s_bab:f_bab, I].reshape(nocc_b, nvir_a, nvir_b)
+        U_aba = U[s_aba:f_aba, I].reshape(nocc_a, nvir_b, nvir_a)
+        U_bbb = U[s_bbb:f_bbb, I].reshape(nocc_b, -1)
+
+        ######## spin = alpha ############################################
+
+        X_a_occ = X_a[:nocc_a, I]
+        X_a_vir = X_a[nocc_a:, I]
+
+        ######## ADC(2) part #############################################
+
+        t2_1_u_a = lib.einsum('klac,a->klc', t2_1_a, U_a, optimize=True)
+        t2_1_u_ab = lib.einsum('klac,a->klc', t2_1_ab, U_a, optimize=True)
+
+        if (adc.approx_trans_moments is False or adc.method == "adc(3)"):
+            t1_2_u_a = np.dot(t1_2_a, U_a)
+            X_a_occ -= t1_2_u_a
+
+        if t1_1_a is not None:
+            t1_1_u_a = np.dot(t1_1_a, U_a)
+            t1_1_t1_1_u_a = np.dot(t1_1_a.T, t1_1_u_a)
+            X_a_occ -= t1_1_u_a
+            X_a_occ += 0.5 * lib.einsum('kic,kc->i', t2_1_u_a, t1_1_a, optimize=True)
+            X_a_occ -= 0.5 * lib.einsum('ikc,kc->i', t2_1_u_ab, t1_1_b, optimize=True)
+
+        X_2p1h_aaa = np.zeros(nocc_a)
+        for k in range(nocc_a):
+            U_aaa_k[ab_ind_a[0], ab_ind_a[1]] = U_aaa[k]
+            X_2p1h_aaa += lib.einsum('iab,ab->i', t2_1_a[k], U_aaa_k, optimize=True)
+        X_2p1h_bab = lib.einsum('ikab,kab->i', t2_1_ab, U_bab, optimize=True)
+        X_2p1h_a = X_2p1h_aaa - X_2p1h_bab
+        X_a_occ += X_2p1h_a
+
+        t2_1_t2_1_u_a = lib.einsum('klbc,klc->b', t2_1_a, t2_1_u_a, optimize=True)
+        t2_1_t2_1_u_ab = lib.einsum('klbc,klc->b', t2_1_ab, t2_1_u_ab, optimize=True)
+
+        X_a_vir += U_a
+        X_a_vir -= 0.25 * t2_1_t2_1_u_a
+        X_a_vir -= 0.5 * t2_1_t2_1_u_ab
+        if t1_1_a is not None:
+            X_a_vir -= 0.5 * t1_1_t1_1_u_a
+
+        ######## ADC(3) 2p-1h part #######################################
+
+        if (adc.method == "adc(2)-x" and adc.approx_trans_moments is False) or (adc.method == "adc(3)"):
+            for k in range(nocc_a):
+                U_aaa_k[ab_ind_a[0], ab_ind_a[1]] = U_aaa[k]
+                X_a_occ += lib.einsum('iab,ab->i', t2_2_a[k], U_aaa_k, optimize=True)
+            X_a_occ -= lib.einsum('ikab,kab->i', t2_2_ab, U_bab, optimize=True)
+            if t1_1_a is not None:
+                X_a_vir += 0.5 * np.dot(t1_1_a.T, X_2p1h_a)
+
+        ######## ADC(3) 1p part ##########################################
+
+        if (method == "adc(3)"):
+            t2_2_u_a = lib.einsum('klac,a->klc', t2_2_a, U_a, optimize=True)
+            t2_2_u_ab = lib.einsum('klac,a->klc', t2_2_ab, U_a, optimize=True)
+
+            X_a_occ += 0.5 * lib.einsum('kic,kc->i', t2_1_u_a, t1_2_a, optimize=True)
+            X_a_occ -= 0.5 * lib.einsum('ikc,kc->i', t2_1_u_ab, t1_2_b, optimize=True)
+            if (adc.approx_trans_moments is False):
+                X_a_occ -= np.dot(t1_3_a, U_a)
+
+            if t1_1_a is not None:
+                X_a_occ += 0.5 * lib.einsum('kic,kc->i', t2_2_u_a, t1_1_a, optimize=True)
+                X_a_occ -= 0.5 * lib.einsum('ikc,kc->i', t2_2_u_ab, t1_1_b, optimize=True)
+                X_a_occ += (1/6) * np.dot(t1_1_a, t1_1_t1_1_u_a)
+                X_a_occ += (1/12) * np.dot(t1_1_a, t2_1_t2_1_u_a)
+                temp = lib.einsum('k,klcd->lcd', t1_1_u_a, t2_1_a, optimize=True)
+                X_a_occ += (1/12) * lib.einsum('lcd,ilcd->i', temp, t2_1_a, optimize=True)
+                X_a_occ -= (1/6) * lib.einsum('ld,ild->i', t1_1_a_t2_1_a, t2_1_u_a, optimize=True)
+                X_a_occ += (1/6) * np.dot(t1_1_a, t2_1_t2_1_u_ab)
+                temp = lib.einsum('k,klcd->lcd', t1_1_u_a, t2_1_ab, optimize=True)
+                X_a_occ += (1/6) * lib.einsum('lcd,ilcd->i', temp, t2_1_ab, optimize=True)
+                X_a_occ -= (1/6) * lib.einsum('ld,ild->i', t1_1_a_t2_1_ab, t2_1_u_ab, optimize=True)
+                X_a_occ -= (1/6) * lib.einsum('ld,ild->i', t1_1_b_t2_1_ab, t2_1_u_a, optimize=True)
+                X_a_occ -= (1/6) * lib.einsum('ld,ild->i', t1_1_b_t2_1_b, t2_1_u_ab, optimize=True)
+                del temp
+
+            X_a_vir -= 0.25 * lib.einsum('klbc,klc->b', t2_1_a, t2_2_u_a, optimize=True)
+            X_a_vir -= 0.5 * lib.einsum('klbc,klc->b', t2_1_ab, t2_2_u_ab, optimize=True)
+            X_a_vir -= 0.25 * lib.einsum('klbc,klc->b', t2_2_a, t2_1_u_a, optimize=True)
+            X_a_vir -= 0.5 * lib.einsum('klbc,klc->b', t2_2_ab, t2_1_u_ab, optimize=True)
+            if t1_1_a is not None:
+                X_a_vir -= 0.5 * np.dot(t1_2_a.T, t1_1_u_a)
+                X_a_vir -= 0.5 * np.dot(t1_1_a.T, t1_2_u_a)
+                X_a_vir -= (1/3) * np.dot(t1_1_u_a, t1_1_b_t2_1_ab)
+                X_a_vir -= (1/6) * lib.einsum('kb,lc,klc->b', t1_1_a, t1_1_b, t2_1_u_ab, optimize=True)
+                X_a_vir -= (1/6) * lib.einsum('kb,lc,klc->b', t1_1_a, t1_1_a, t2_1_u_a, optimize=True)
+                X_a_vir -= (1/3) * np.dot(t1_1_u_a, t1_1_a_t2_1_a)
+            del t2_2_u_a, t2_2_u_ab
+
+        del t2_1_u_a, t2_1_u_ab
+
+        ######## spin = beta #############################################
+
+        X_b_occ = X_b[:nocc_b, I]
+        X_b_vir = X_b[nocc_b:, I]
+
+        ######## ADC(2) part #############################################
+
+        t2_1_u_b = lib.einsum('klac,a->klc', t2_1_b, U_b, optimize=True)
+        t2_1_u_ab = lib.einsum('klca,a->klc', t2_1_ab, U_b, optimize=True)
+
+        if (adc.approx_trans_moments is False or adc.method == "adc(3)"):
+            t1_2_u_b = np.dot(t1_2_b, U_b)
+            X_b_occ -= t1_2_u_b
+
+        if t1_1_b is not None:
+            t1_1_u_b = np.dot(t1_1_b, U_b)
+            t1_1_t1_1_u_b = np.dot(t1_1_b.T, t1_1_u_b)
+            X_b_occ -= t1_1_u_b
+            X_b_occ += 0.5 * lib.einsum('kic,kc->i', t2_1_u_b, t1_1_b, optimize=True)
+            X_b_occ -= 0.5 * lib.einsum('kic,kc->i', t2_1_u_ab, t1_1_a, optimize=True)
+
+        X_2p1h_bbb = np.zeros(nocc_b)
+        for k in range(nocc_b):
+            U_bbb_k[ab_ind_b[0], ab_ind_b[1]] = U_bbb[k]
+            X_2p1h_bbb += lib.einsum('iab,ab->i', t2_1_b[k], U_bbb_k, optimize=True)
+        X_2p1h_aba = lib.einsum('kiab,kba->i', t2_1_ab, U_aba, optimize=True)
+        X_2p1h_b = X_2p1h_bbb - X_2p1h_aba
+        X_b_occ += X_2p1h_b
+
+        t2_1_t2_1_u_b = lib.einsum('klbc,klc->b', t2_1_b, t2_1_u_b, optimize=True)
+        t2_1_t2_1_u_ab = lib.einsum('klcb,klc->b', t2_1_ab, t2_1_u_ab, optimize=True)
+
+        X_b_vir += U_b
+        X_b_vir -= 0.25 * t2_1_t2_1_u_b
+        X_b_vir -= 0.5 * t2_1_t2_1_u_ab
+        if t1_1_b is not None:
+            X_b_vir -= 0.5 * t1_1_t1_1_u_b
+
+        ######## ADC(3) 2p-1h part #######################################
+
+        if (adc.method == "adc(2)-x" and adc.approx_trans_moments is False) or (adc.method == "adc(3)"):
+            for k in range(nocc_b):
+                U_bbb_k[ab_ind_b[0], ab_ind_b[1]] = U_bbb[k]
+                X_b_occ += lib.einsum('iab,ab->i', t2_2_b[k], U_bbb_k, optimize=True)
+            X_b_occ -= lib.einsum('kiab,kba->i', t2_2_ab, U_aba, optimize=True)
+            if t1_1_b is not None:
+                X_b_vir += 0.5 * np.dot(t1_1_b.T, X_2p1h_b)
+
+        ######## ADC(3) 1p part ##########################################
+
+        if (method == "adc(3)"):
+            t2_2_u_b = lib.einsum('klac,a->klc', t2_2_b, U_b, optimize=True)
+            t2_2_u_ab = lib.einsum('klca,a->klc', t2_2_ab, U_b, optimize=True)
+
+            X_b_occ += 0.5 * lib.einsum('kic,kc->i', t2_1_u_b, t1_2_b, optimize=True)
+            X_b_occ -= 0.5 * lib.einsum('kic,kc->i', t2_1_u_ab, t1_2_a, optimize=True)
+            if (adc.approx_trans_moments is False):
+                X_b_occ -= np.dot(t1_3_b, U_b)
+
+            if t1_1_b is not None:
+                X_b_occ -= 0.5 * lib.einsum('kic,kc->i', t2_2_u_ab, t1_1_a, optimize=True)
+                X_b_occ += 0.5 * lib.einsum('kic,kc->i', t2_2_u_b, t1_1_b, optimize=True)
+                X_b_occ -= (1/6) * lib.einsum('ld,lid->i', t1_1_a_t2_1_a, t2_1_u_ab, optimize=True)
+                X_b_occ -= (1/6) * lib.einsum('ld,ild->i', t1_1_a_t2_1_ab, t2_1_u_b, optimize=True)
+                X_b_occ += (1/6) * np.dot(t1_1_b, t1_1_t1_1_u_b)
+                X_b_occ += (1/6) * np.dot(t1_1_b, t2_1_t2_1_u_ab)
+                temp = lib.einsum('k,lkcd->lcd', t1_1_u_b, t2_1_ab, optimize=True)
+                X_b_occ += (1/6) * lib.einsum('lcd,licd->i', temp, t2_1_ab, optimize=True)
+                X_b_occ -= (1/6) * lib.einsum('ld,lid->i', t1_1_b_t2_1_ab, t2_1_u_ab, optimize=True)
+                X_b_occ += (1/12) * np.dot(t1_1_b, t2_1_t2_1_u_b)
+                temp = lib.einsum('k,klcd->lcd', t1_1_u_b, t2_1_b, optimize=True)
+                X_b_occ += (1/12) * lib.einsum('lcd,ilcd->i', temp, t2_1_b, optimize=True)
+                X_b_occ -= (1/6) * lib.einsum('ld,ild->i', t1_1_b_t2_1_b, t2_1_u_b, optimize=True)
+                del temp
+
+            X_b_vir -= 0.25 * lib.einsum('klbc,klc->b', t2_1_b, t2_2_u_b, optimize=True)
+            X_b_vir -= 0.5 * lib.einsum('klcb,klc->b', t2_1_ab, t2_2_u_ab, optimize=True)
+            X_b_vir -= 0.25 * lib.einsum('klbc,klc->b', t2_2_b, t2_1_u_b, optimize=True)
+            X_b_vir -= 0.5 * lib.einsum('klcb,klc->b', t2_2_ab, t2_1_u_ab, optimize=True)
+            if t1_1_b is not None:
+                X_b_vir -= 0.5 * np.dot(t1_2_b.T, t1_1_u_b)
+                X_b_vir -= 0.5 * np.dot(t1_1_b.T, t1_2_u_b)
+                X_b_vir -= (1/3) * np.dot(t1_1_u_b, t1_1_a_t2_1_ab)
+                X_b_vir -= (1/6) * lib.einsum('kc,lb,klc->b', t1_1_a, t1_1_b, t2_1_u_ab, optimize=True)
+                X_b_vir -= (1/6) * lib.einsum('kb,lc,klc->b', t1_1_b, t1_1_b, t2_1_u_b, optimize=True)
+                X_b_vir -= (1/3) * np.dot(t1_1_u_b, t1_1_b_t2_1_b)
+            del t2_2_u_b, t2_2_u_ab
+
+        del t2_1_u_b, t2_1_u_ab
+
+    if (method == "adc(3)" and t1_1_a is not None):
+        del t1_1_a_t2_1_a, t1_1_a_t2_1_ab, t1_1_b_t2_1_ab, t1_1_b_t2_1_b
+
+    del t2_1_a, t2_1_ab, t2_1_b
+    if (adc.method == "adc(2)-x" and adc.approx_trans_moments is False) or (adc.method == "adc(3)"):
+        del t2_2_a, t2_2_ab, t2_2_b
+
+    X = (X_a, X_b)
+
+    # Spectroscopic factors
     P = lib.einsum("pi,pi->i", X_a, X_a)
     P += lib.einsum("pi,pi->i", X_b, X_b)
 
+    cput0 = log.timer_debug1("completed spec vector calc in ADC calculation", *cput0)
     return P, X
 
 
