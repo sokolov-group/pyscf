@@ -1958,27 +1958,219 @@ def analyze_spec_factor(adc):
 
 def get_properties(adc, nroots=1):
 
-    #Transition moments
-    T = adc.get_trans_moments()
+    if adc.method not in ("adc(2)", "adc(2)-x", "adc(3)"):
+        raise NotImplementedError(adc.method)
 
-    T_a = T[0]
-    T_b = T[1]
+    cput0 = (logger.process_clock(), logger.perf_counter())
+    log = logger.Logger(adc.stdout, adc.verbose)
 
-    T_a = np.array(T_a)
-    T_b = np.array(T_b)
+    method = adc.method
 
-    U = adc.U
+    if (adc.approx_trans_moments is False or adc.method == "adc(3)"):
+        t1_2_a, t1_2_b = adc.t1[0]
 
-    #Spectroscopic amplitudes
-    X_a = np.dot(T_a, U).reshape(-1,nroots)
-    X_b = np.dot(T_b, U).reshape(-1,nroots)
+    if (method == "adc(3)" and adc.approx_trans_moments is False):
+        t1_3_a, t1_3_b = adc.t1[1]
 
-    X = (X_a,X_b)
+    t2_1_a = adc.t2[0][0][:]
+    t2_1_ab = adc.t2[0][1][:]
+    t2_1_b = adc.t2[0][2][:]
 
-    #Spectroscopic factors
+    if (adc.method == "adc(2)-x" and adc.approx_trans_moments is False) or (adc.method == "adc(3)"):
+        t2_2_a = adc.t2[1][0][:]
+        t2_2_ab = adc.t2[1][1][:]
+        t2_2_b = adc.t2[1][2][:]
+
+    nocc_a = adc.nocc_a
+    nocc_b = adc.nocc_b
+    nvir_a = adc.nvir_a
+    nvir_b = adc.nvir_b
+    nmo_a = adc.nmo_a
+    nmo_b = adc.nmo_b
+    ncvs = adc.ncvs
+    nval_a = nocc_a - ncvs
+    nval_b = nocc_b - ncvs
+
+    ij_ind_ncvs = np.tril_indices(ncvs, k=-1)
+
+    n_singles_a = ncvs
+    n_singles_b = ncvs
+    n_doubles_aaa_ecc = nvir_a * ncvs * (ncvs - 1) // 2
+    n_doubles_aaa_ecv = nvir_a * ncvs * nval_a
+    n_doubles_bba_ecc = nvir_b * ncvs * ncvs
+    n_doubles_bba_ecv = nvir_b * ncvs * nval_a
+    n_doubles_bba_evc = nvir_b * nval_b * ncvs
+    n_doubles_aab_ecc = nvir_a * ncvs * ncvs
+    n_doubles_aab_ecv = nvir_a * ncvs * nval_b
+    n_doubles_aab_evc = nvir_a * nval_a * ncvs
+    n_doubles_bbb_ecc = nvir_b * ncvs * (ncvs - 1) // 2
+    n_doubles_bbb_ecv = nvir_b * ncvs * nval_b
+
+    s_a = 0
+    f_a = n_singles_a
+    s_b = f_a
+    f_b = s_b + n_singles_b
+    s_aaa_ecc = f_b
+    f_aaa_ecc = s_aaa_ecc + n_doubles_aaa_ecc
+    s_aaa_ecv = f_aaa_ecc
+    f_aaa_ecv = s_aaa_ecv + n_doubles_aaa_ecv
+    s_bba_ecc = f_aaa_ecv
+    f_bba_ecc = s_bba_ecc + n_doubles_bba_ecc
+    s_bba_ecv = f_bba_ecc
+    f_bba_ecv = s_bba_ecv + n_doubles_bba_ecv
+    s_bba_evc = f_bba_ecv
+    f_bba_evc = s_bba_evc + n_doubles_bba_evc
+    s_aab_ecc = f_bba_evc
+    f_aab_ecc = s_aab_ecc + n_doubles_aab_ecc
+    s_aab_ecv = f_aab_ecc
+    f_aab_ecv = s_aab_ecv + n_doubles_aab_ecv
+    s_aab_evc = f_aab_ecv
+    f_aab_evc = s_aab_evc + n_doubles_aab_evc
+    s_bbb_ecc = f_aab_evc
+    f_bbb_ecc = s_bbb_ecc + n_doubles_bbb_ecc
+    s_bbb_ecv = f_bbb_ecc
+    f_bbb_ecv = s_bbb_ecv + n_doubles_bbb_ecv
+
+    U = np.asarray(adc.U).reshape(-1, nroots)
+
+    # Spectroscopic amplitudes contracted directly per root
+    X_a = np.zeros((nmo_a, nroots))
+    X_b = np.zeros((nmo_b, nroots))
+
+    U_aaa_ecc_full = np.zeros((ncvs, ncvs, nvir_a))
+    U_bbb_ecc_full = np.zeros((ncvs, ncvs, nvir_b))
+
+    for I in range(nroots):
+        U_a = U[s_a:f_a, I]
+        U_b = U[s_b:f_b, I]
+        U_aaa_ecc = U[s_aaa_ecc:f_aaa_ecc, I].reshape(nvir_a, -1)
+        U_aaa_ecv = U[s_aaa_ecv:f_aaa_ecv, I].reshape(nvir_a, ncvs, nval_a)
+        U_bba_ecc = U[s_bba_ecc:f_bba_ecc, I].reshape(nvir_b, ncvs, ncvs)
+        U_bba_ecv = U[s_bba_ecv:f_bba_ecv, I].reshape(nvir_b, ncvs, nval_a)
+        U_bba_evc = U[s_bba_evc:f_bba_evc, I].reshape(nvir_b, nval_b, ncvs)
+        U_aab_ecc = U[s_aab_ecc:f_aab_ecc, I].reshape(nvir_a, ncvs, ncvs)
+        U_aab_ecv = U[s_aab_ecv:f_aab_ecv, I].reshape(nvir_a, ncvs, nval_b)
+        U_aab_evc = U[s_aab_evc:f_aab_evc, I].reshape(nvir_a, nval_a, ncvs)
+        U_bbb_ecc = U[s_bbb_ecc:f_bbb_ecc, I].reshape(nvir_b, -1)
+        U_bbb_ecv = U[s_bbb_ecv:f_bbb_ecv, I].reshape(nvir_b, ncvs, nval_b)
+
+        ######## spin = alpha ############################################
+
+        X_a_occ = X_a[:nocc_a, I]
+        X_a_vir = X_a[nocc_a:, I]
+
+        ######## ADC(2) 1h part ##########################################
+
+        t2_1_u_a = lib.einsum('ikdc,i->kdc', t2_1_a[:ncvs], U_a, optimize=True)
+        t2_1_u_ab = lib.einsum('ikdc,i->kdc', t2_1_ab[:ncvs], U_a, optimize=True)
+        X_a_occ[:ncvs] += U_a
+        X_a_occ += 0.25 * lib.einsum('kjdc,kdc->j', t2_1_a, t2_1_u_a, optimize=True)
+        X_a_occ -= 0.5 * lib.einsum('jkdc,kdc->j', t2_1_ab, t2_1_u_ab, optimize=True)
+
+        if (adc.approx_trans_moments is False or adc.method == "adc(3)"):
+            X_a_vir += np.dot(t1_2_a[:ncvs].T, U_a)
+
+        ######## ADC(2) 2h-1p part #######################################
+
+        U_aaa_ecc_full.fill(0.0)
+        U_aaa_ecc_full[ij_ind_ncvs[1], ij_ind_ncvs[0]] = U_aaa_ecc.T
+        X_a_vir += lib.einsum('ijbc,ijc->b', t2_1_a[:ncvs, :ncvs], U_aaa_ecc_full, optimize=True)
+        X_a_vir += lib.einsum('ijbc,cji->b', t2_1_a[ncvs:, :ncvs], U_aaa_ecv, optimize=True)
+        X_a_vir += lib.einsum('ijbc,cji->b', t2_1_ab[:ncvs, :ncvs], U_bba_ecc, optimize=True)
+        X_a_vir += lib.einsum('ijbc,cji->b', t2_1_ab[ncvs:, :ncvs], U_bba_ecv, optimize=True)
+        X_a_vir += lib.einsum('ijbc,cji->b', t2_1_ab[:ncvs, ncvs:], U_bba_evc, optimize=True)
+
+        ######## ADC(3) 2h-1p part #######################################
+
+        if (adc.method == "adc(2)-x" and adc.approx_trans_moments is False) or (adc.method == "adc(3)"):
+            X_a_vir += lib.einsum('ijbc,ijc->b', t2_2_a[:ncvs, :ncvs], U_aaa_ecc_full, optimize=True)
+            X_a_vir += lib.einsum('ijbc,cji->b', t2_2_a[ncvs:, :ncvs], U_aaa_ecv, optimize=True)
+            X_a_vir += lib.einsum('ijbc,cji->b', t2_2_ab[:ncvs, :ncvs], U_bba_ecc, optimize=True)
+            X_a_vir += lib.einsum('ijbc,cji->b', t2_2_ab[ncvs:, :ncvs], U_bba_ecv, optimize=True)
+            X_a_vir += lib.einsum('ijbc,cji->b', t2_2_ab[:ncvs, ncvs:], U_bba_evc, optimize=True)
+
+        ######## ADC(3) 1h part ##########################################
+
+        if (method == "adc(3)"):
+            t2_2_u_a = lib.einsum('ikdc,i->kdc', t2_2_a[:ncvs], U_a, optimize=True)
+            t2_2_u_ab = lib.einsum('ikdc,i->kdc', t2_2_ab[:ncvs], U_a, optimize=True)
+            X_a_occ += 0.25 * lib.einsum('kjdc,kdc->j', t2_1_a, t2_2_u_a, optimize=True)
+            X_a_occ -= 0.5 * lib.einsum('jkdc,kdc->j', t2_1_ab, t2_2_u_ab, optimize=True)
+            X_a_occ += 0.25 * lib.einsum('kjdc,kdc->j', t2_2_a, t2_1_u_a, optimize=True)
+            X_a_occ -= 0.5 * lib.einsum('jkdc,kdc->j', t2_2_ab, t2_1_u_ab, optimize=True)
+
+            X_a_vir += 0.5 * lib.einsum('kac,kc->a', t2_1_u_a, t1_2_a, optimize=True)
+            X_a_vir += 0.5 * lib.einsum('kac,kc->a', t2_1_u_ab, t1_2_b, optimize=True)
+            if (adc.approx_trans_moments is False):
+                X_a_vir += np.dot(t1_3_a[:ncvs].T, U_a)
+            del t2_2_u_a, t2_2_u_ab
+
+        del t2_1_u_a, t2_1_u_ab
+
+        ######## spin = beta #############################################
+
+        X_b_occ = X_b[:nocc_b, I]
+        X_b_vir = X_b[nocc_b:, I]
+
+        ######## ADC(2) 1h part ##########################################
+
+        t2_1_u_b = lib.einsum('ikdc,i->kdc', t2_1_b[:ncvs], U_b, optimize=True)
+        t2_1_u_ab = lib.einsum('kidc,i->kdc', t2_1_ab[:, :ncvs], U_b, optimize=True)
+        X_b_occ[:ncvs] += U_b
+        X_b_occ += 0.25 * lib.einsum('kjdc,kdc->j', t2_1_b, t2_1_u_b, optimize=True)
+        X_b_occ -= 0.5 * lib.einsum('kjdc,kdc->j', t2_1_ab, t2_1_u_ab, optimize=True)
+
+        if (adc.approx_trans_moments is False or adc.method == "adc(3)"):
+            X_b_vir += np.dot(t1_2_b[:ncvs].T, U_b)
+
+        ######## ADC(2) 2h-1p part #######################################
+
+        U_bbb_ecc_full.fill(0.0)
+        U_bbb_ecc_full[ij_ind_ncvs[1], ij_ind_ncvs[0]] = U_bbb_ecc.T
+        X_b_vir += lib.einsum('ijbc,ijc->b', t2_1_b[:ncvs, :ncvs], U_bbb_ecc_full, optimize=True)
+        X_b_vir += lib.einsum('ijbc,cji->b', t2_1_b[ncvs:, :ncvs], U_bbb_ecv, optimize=True)
+        X_b_vir += lib.einsum('ijcb,cij->b', t2_1_ab[:ncvs, :ncvs], U_aab_ecc, optimize=True)
+        X_b_vir += lib.einsum('ijcb,cij->b', t2_1_ab[:ncvs, ncvs:], U_aab_ecv, optimize=True)
+        X_b_vir += lib.einsum('ijcb,cij->b', t2_1_ab[ncvs:, :ncvs], U_aab_evc, optimize=True)
+
+        ######## ADC(3) 2h-1p part #######################################
+
+        if (adc.method == "adc(2)-x" and adc.approx_trans_moments is False) or (adc.method == "adc(3)"):
+            X_b_vir += lib.einsum('ijbc,ijc->b', t2_2_b[:ncvs, :ncvs], U_bbb_ecc_full, optimize=True)
+            X_b_vir += lib.einsum('ijbc,cji->b', t2_2_b[ncvs:, :ncvs], U_bbb_ecv, optimize=True)
+            X_b_vir += lib.einsum('ijcb,cij->b', t2_2_ab[:ncvs, :ncvs], U_aab_ecc, optimize=True)
+            X_b_vir += lib.einsum('ijcb,cij->b', t2_2_ab[:ncvs, ncvs:], U_aab_ecv, optimize=True)
+            X_b_vir += lib.einsum('ijcb,cij->b', t2_2_ab[ncvs:, :ncvs], U_aab_evc, optimize=True)
+
+        ######## ADC(3) 1h part ##########################################
+
+        if (method == "adc(3)"):
+            t2_2_u_b = lib.einsum('ikdc,i->kdc', t2_2_b[:ncvs], U_b, optimize=True)
+            t2_2_u_ab = lib.einsum('kidc,i->kdc', t2_2_ab[:, :ncvs], U_b, optimize=True)
+            X_b_occ += 0.25 * lib.einsum('kjdc,kdc->j', t2_1_b, t2_2_u_b, optimize=True)
+            X_b_occ -= 0.5 * lib.einsum('kjdc,kdc->j', t2_1_ab, t2_2_u_ab, optimize=True)
+            X_b_occ += 0.25 * lib.einsum('kjdc,kdc->j', t2_2_b, t2_1_u_b, optimize=True)
+            X_b_occ -= 0.5 * lib.einsum('kjdc,kdc->j', t2_2_ab, t2_1_u_ab, optimize=True)
+
+            X_b_vir += 0.5 * lib.einsum('kbc,kc->b', t2_1_u_b, t1_2_b, optimize=True)
+            X_b_vir += 0.5 * lib.einsum('kcb,kc->b', t2_1_u_ab, t1_2_a, optimize=True)
+            if (adc.approx_trans_moments is False):
+                X_b_vir += np.dot(t1_3_b[:ncvs].T, U_b)
+            del t2_2_u_b, t2_2_u_ab
+
+        del t2_1_u_b, t2_1_u_ab
+
+    del t2_1_a, t2_1_ab, t2_1_b
+    if (adc.method == "adc(2)-x" and adc.approx_trans_moments is False) or (adc.method == "adc(3)"):
+        del t2_2_a, t2_2_ab, t2_2_b
+
+    X = (X_a, X_b)
+
+    # Spectroscopic factors
     P = lib.einsum("pi,pi->i", X_a, X_a)
     P += lib.einsum("pi,pi->i", X_b, X_b)
 
+    cput0 = log.timer_debug1("completed spec vector calc in ADC calculation", *cput0)
     return P, X
 
 
