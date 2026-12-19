@@ -1,4 +1,5 @@
 """Compare the EE matrix action with the serial contraction tables."""
+import io
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -43,6 +44,45 @@ def make_context(shift, dtype):
 
 
 class TestEEParallel(unittest.TestCase):
+    def test_thread_count_log(self):
+        adc = make_context(0, complex).adc
+        adc.stdout = io.StringIO()
+        adc.verbose = lib.logger.DEBUG
+        with lib.with_omp_threads(2):
+            for _ in range(3):
+                with kadc_parallel.kpoint_mapper(adc, 'ee_doubles', 1):
+                    pass
+        self.assertEqual(adc.stdout.getvalue().count('ee_doubles threads'), 1)
+
+    def test_davidson(self):
+        rng = np.random.default_rng(3)
+        adc = make_context(0, complex).adc
+        size = 131073
+        for dtype in (float, complex):
+            a = rng.normal(size=(6, size))
+            if dtype == complex:
+                a = a + 1j * rng.normal(size=a.shape)
+            a /= np.linalg.norm(a, axis=1)[:, None]
+            xs = list(a[:4])
+            ax = list(a[2:])
+            v = a[:4, :2]
+            heff = np.zeros((4, 4), dtype=dtype)
+            ref = lib.linalg_helper
+            with patch.object(kadc_parallel, '_cpu_limit', return_value=2), \
+                    kadc_parallel.davidson_ops(adc, size) as ops:
+                args = xs, ax, xs[-2:], ax[-2:], np.dot
+                h = ops['fill_heff'](heff.copy(), *args)
+                np.testing.assert_allclose(
+                    h, ref._fill_heff(heff, *args), atol=1e-12)
+                np.testing.assert_allclose(
+                    ops['gen_x0'](v, xs), ref._gen_x0(v, xs), atol=1e-12)
+                def project(fn):
+                    trials = [a[4].copy(), None, a[5].copy()]
+                    return fn(trials, xs, 1e-14, np.dot)[0]
+                np.testing.assert_allclose(
+                    project(ops['normalize_xt']), project(ref._normalize_xt_),
+                    atol=1e-12)
+
     def test_doubles(self):
         for dtype in (float, complex):
             for shift in (0, 1):

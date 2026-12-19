@@ -743,7 +743,13 @@ def davidson_nosym1(aop, x0, precond, tol=1e-12, max_cycle=50, max_space=20,
                     dot=numpy.dot, callback=None,
                     nroots=1, lessio=False, left=False, pick=pick_real_eigs,
                     verbose=logger.WARN, follow_state=FOLLOW_STATE,
-                    tol_residual=None, fill_heff=_fill_heff):
+                    tol_residual=None, fill_heff=_fill_heff,
+                    gen_x0=None, normalize_xt=None):
+    # Optional subspace operations for solvers with large vectors.
+    if gen_x0 is None:
+        gen_x0 = _gen_x0
+    if normalize_xt is None:
+        normalize_xt = _normalize_xt_
     if isinstance(verbose, logger.Logger):
         log = verbose
     else:
@@ -848,11 +854,11 @@ def davidson_nosym1(aop, x0, precond, tol=1e-12, max_cycle=50, max_space=20,
             de = e - elast
 
         x0 = None
-        x0 = _gen_x0(v, xs)
+        x0 = gen_x0(v, xs)
         if lessio:
             ax0 = aop(x0)
         else:
-            ax0 = _gen_x0(v, ax)
+            ax0 = gen_x0(v, ax)
 
         dx_norm = numpy.zeros(e.size)
         xt = [None] * nroots
@@ -876,7 +882,7 @@ def davidson_nosym1(aop, x0, precond, tol=1e-12, max_cycle=50, max_space=20,
             log.debug('davidson %d %d  |r|= %4.3g  e= %s  max|de|= %4.3g',
                       icyc, space, max_dx_norm, e, de[ide])
             log.debug('Large |r| detected, restore to previous x0')
-            x0 = _gen_x0(vlast, xs)
+            x0 = gen_x0(vlast, xs)
             fresh_start = True
             continue
 
@@ -896,7 +902,7 @@ def davidson_nosym1(aop, x0, precond, tol=1e-12, max_cycle=50, max_space=20,
             else:
                 xt[k] = None
 
-        xt, norm_min = _normalize_xt_(xt, xs, lindep, dot)
+        xt, norm_min = normalize_xt(xt, xs, lindep, dot)
         log.debug('davidson %d %d  |r|= %4.3g  e= %s  max|de|= %4.3g  lindep= %4.3g',
                   icyc, space, max_dx_norm, e, de[ide], norm_min)
         if len(xt) == 0:
@@ -928,8 +934,8 @@ def davidson_nosym1(aop, x0, precond, tol=1e-12, max_cycle=50, max_space=20,
         e, v, idx = pick(w, v, nroots, locals())
         if len(e) == 0:
             raise RuntimeError(f'Not enough eigenvalues found by {pick}')
-        xl = _gen_x0(vl[:,idx[:nroots]], xs)
-        x0 = _gen_x0(v[:,:nroots], xs)
+        xl = gen_x0(vl[:,idx[:nroots]], xs)
+        x0 = gen_x0(v[:,:nroots], xs)
         xl = list(xl)  # nparray -> list
         x0 = list(x0)  # nparray -> list
         return numpy.asarray(conv), e[:nroots], xl, x0

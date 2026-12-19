@@ -24,6 +24,7 @@ The Davidson solver sees only these vectors and the matrix action.
 """
 
 from abc import ABC, abstractmethod
+from contextlib import nullcontext
 import csv
 import hashlib
 from io import StringIO
@@ -62,6 +63,7 @@ def kernel(adc, nroots=None, guess=None, eris=None, kptlist=None):
             f'Choose {adc._adc_types} for excitation calculations.')
 
     # Prepare orbitals, amplitudes and correlation energy once.
+    adc._thread_counts = {}
     adc._reset_momentum_cache()
     start = logger.process_clock(), logger.perf_counter()
     adc.dump_flags()
@@ -143,11 +145,16 @@ def solve_kpoint(adc, eris, shared, shift, nroots, guess):
     def matvec(trials):
         return [apply_matrix(trial) for trial in trials]
 
-    root_status, eigenvalues, vectors = lib.linalg_helper.davidson_nosym1(
-        matvec, initial, diagonal,
-        nroots=len(initial), tol=adc.conv_tol, tol_residual=adc.tol_residual,
-        max_space=adc.max_space, max_cycle=adc.max_cycle,
-        max_memory=adc.max_memory, verbose=log)
+    ops = nullcontext({})
+    if getattr(adc, '_parallel_davidson', False):
+        ops = adc._parallel_backend.davidson_ops(adc, diagonal.size)
+    with ops as options:
+        solve = lib.linalg_helper.davidson_nosym1
+        root_status, eigenvalues, vectors = solve(
+            matvec, initial, diagonal, nroots=len(initial),
+            tol=adc.conv_tol, tol_residual=adc.tol_residual,
+            max_space=adc.max_space, max_cycle=adc.max_cycle,
+            max_memory=adc.max_memory, verbose=log, **options)
     start = log.timer_debug1(f'Davidson sector {shift}', *start)
     # Release the contraction cache before computing transition properties.
     apply_matrix = None
