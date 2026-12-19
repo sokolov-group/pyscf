@@ -63,7 +63,6 @@ class KRADCBase(KADCBase):
         '_t2_ladder',
     }
     _adc_types = 'KRADCIP, KRADCEA or KRADCEE'
-    _parallel_davidson = True
     tensor_backend = staticmethod(einsum)
     incore_complete = False
     approx_trans_moments = True

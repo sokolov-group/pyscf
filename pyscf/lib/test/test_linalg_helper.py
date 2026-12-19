@@ -16,6 +16,7 @@
 #
 
 import unittest
+from unittest.mock import patch
 import numpy
 import scipy.linalg
 import tempfile
@@ -25,6 +26,121 @@ from pyscf import fci
 from pyscf.lib import linalg_helper
 
 class KnownValues(unittest.TestCase):
+    def test_parallel_subspace(self):
+        rng = numpy.random.default_rng(3)
+        log = linalg_helper.logger.new_logger(None, 0)
+        size = 131073
+        for dtype in (float, complex):
+            a = rng.normal(size=(6, size))
+            if dtype == complex:
+                a = a + 1j * rng.normal(size=a.shape)
+            a /= numpy.linalg.norm(a, axis=1)[:, None]
+            # Project unit trials against an orthonormal basis.
+            basis = numpy.linalg.qr(a.T)[0].T
+            xs = list(basis[:4])
+            diagonal = a[0].copy()
+            diagonal[0] = 0.499
+            ax = list(a[2:])
+            v = a[:4, :2]
+            heff = numpy.zeros((4, 4), dtype=dtype)
+            ref = linalg_helper
+            with ref._davidson_ops(2, diagonal, numpy.dot, ref._fill_heff,
+                                   log) as ops:
+                precond, fill, build, normalize = ops
+                divide = ref.make_diag_precond(diagonal)
+                numpy.testing.assert_allclose(
+                    precond(a[1], 0.5, None), divide(a[1], 0.5))
+                args = xs, ax, xs[-2:], ax[-2:], numpy.dot
+                h = fill(heff.copy(), *args)
+                numpy.testing.assert_allclose(
+                    h, ref._fill_heff(heff, *args), atol=1e-12)
+                numpy.testing.assert_allclose(
+                    build(v, xs), ref._gen_x0(v, xs), atol=1e-12)
+
+                def project(fn):
+                    trials = [a[4].copy(), None, a[5].copy()]
+                    return fn(trials, xs, 1e-14, numpy.dot)[0]
+
+                numpy.testing.assert_allclose(
+                    project(normalize), project(ref._normalize_xt_),
+                    atol=1e-12)
+
+                # Drop an exact duplicate and reproject a near duplicate.
+                trials = [xs[0].copy(), xs[1] + 1e-6 * basis[4]]
+                kept, norm = normalize(trials, xs, 1e-14, numpy.dot)
+                self.assertEqual(len(kept), 1)
+                self.assertAlmostEqual(norm, 1e-6, places=13)
+                numpy.testing.assert_allclose(kept[0], basis[4], atol=1e-10)
+                overlaps = [numpy.vdot(x, kept[0]) for x in xs]
+                numpy.testing.assert_allclose(overlaps, 0, atol=1e-13)
+
+    def test_parallel_davidson(self):
+        # An odd length exercises the final partial block.
+        n = 131073
+        diag = numpy.linspace(2., 3., n)
+        diag[:3] = [.3, .5, .7]
+        guess = numpy.eye(3, n)
+        ref = linalg_helper
+
+        def matvec(xs):
+            return [diag * x + .03 * numpy.roll(x, 1) + b * numpy.roll(x, -1)
+                    for x in xs]
+
+        for solve in (ref.davidson1, ref.davidson_nosym1):
+            b = .03 if solve is ref.davidson1 else .02
+            args = dict(nroots=3, tol=1e-10, tol_residual=1e-7)
+            conv, e, _ = solve(matvec, guess, diag, max_threads=1, **args)
+            self.assertTrue(all(conv))
+            with patch.object(ref, '_davidson_threads', return_value=2):
+                conv, result, xs = solve(matvec, guess, diag, **args)
+            self.assertTrue(all(conv))
+            numpy.testing.assert_allclose(result, e, atol=1e-10, rtol=0)
+            for ax, x, w in zip(matvec(xs), xs, result):
+                self.assertLess(numpy.linalg.norm(ax - w * x), 1e-7)
+
+    def test_disk_backed_davidson(self):
+        ref = linalg_helper
+        diag = numpy.linspace(1., 2., 131073)
+        guess = numpy.eye(1, diag.size)
+
+        def matvec(xs):
+            return [diag * x for x in xs]
+
+        for solve in (ref.davidson1, ref.davidson_nosym1):
+            with patch.object(ref, 'ThreadPoolExecutor') as pool:
+                conv, e, _ = solve(matvec, guess, diag, max_memory=0)
+                pool.assert_not_called()
+                self.assertTrue(all(conv))
+                self.assertAlmostEqual(e[0], 1.)
+
+    def test_parallel_limits(self):
+        ref = linalg_helper
+        x = numpy.zeros(131073)
+        self.assertEqual(ref._davidson_threads(x, 0, None), 1)
+        self.assertEqual(ref._davidson_threads(x, 1e9, 1), 1)
+        self.assertEqual(ref._davidson_threads(x[:10], 1e9, None), 1)
+        with patch.object(ref.misc, 'num_threads', return_value=4), \
+                patch.object(ref.misc, 'available_memory', return_value=1e9), \
+                patch.object(ref.os, 'sched_getaffinity', create=True,
+                             return_value={0, 1}):
+            self.assertEqual(ref._davidson_threads(x, 1e9, None), 2)
+            self.assertEqual(ref._davidson_threads(x, 5e6, None), 1)
+
+    def test_custom_davidson_ops(self):
+        ref = linalg_helper
+        log = ref.logger.new_logger(None, 0)
+
+        def precond(dx, e, x0):
+            return dx
+
+        def dot(x, y):
+            return 2 * numpy.dot(x, y)
+
+        with ref._davidson_ops(2, precond, dot, ref._fill_heff, log) as ops:
+            self.assertIs(ops[0], precond)
+            self.assertIs(ops[1], ref._fill_heff)
+            self.assertIs(ops[3], ref._normalize_xt_)
+
     def test_davidson(self):
         mol = gto.Mole()
         mol.verbose = 0

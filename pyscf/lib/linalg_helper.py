@@ -20,9 +20,12 @@
 Extension to scipy.linalg module
 '''
 
+import os
 import sys
 import inspect
 import warnings
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import numpy
 import scipy.linalg
 from pyscf.lib import logger
@@ -197,6 +200,151 @@ def _fill_heff(heff, xs, ax, xt, axt, dot):
         axi = xi = None
     return heff
 
+
+# Limit temporary storage for each worker's basis panel and trial vectors.
+_DAVIDSON_WORKSPACE = 4 << 20
+_DAVIDSON_BLOCK = 65536
+
+
+def _davidson_threads(x, memory, max_threads):
+    """Bound the worker count by vector length, CPU affinity and spare RAM."""
+    if max_threads is not None and (
+            not isinstance(max_threads, (int, numpy.integer)) or
+            max_threads < 1):
+        raise ValueError('max_threads must be a positive integer or None.')
+    if memory <= 0 or x.ndim != 1 or x.dtype.kind not in 'fc':
+        return 1
+    if x.size < 2 * _DAVIDSON_BLOCK or max_threads == 1:
+        return 1
+    threads = min(misc.num_threads(), x.size // _DAVIDSON_BLOCK)
+    if max_threads is not None:
+        threads = min(threads, max_threads)
+    if threads < 2:
+        return 1
+    if hasattr(os, 'sched_getaffinity'):
+        threads = min(threads, len(os.sched_getaffinity(0)))
+    free = misc.available_memory()
+    if free is not None:
+        memory = min(memory, free)
+    return max(1, int(min(threads, memory / _DAVIDSON_WORKSPACE)))
+
+
+@contextmanager
+def _davidson_ops(threads, precond, dot, fill_heff, log):
+    """Share a worker pool across all iterations of one in-core solve."""
+    diagonal = None
+    if not callable(precond):
+        diagonal = precond
+        precond = make_diag_precond(diagonal)
+    if threads == 1:
+        yield precond, fill_heff, _gen_x0, _normalize_xt_
+        return
+
+    log.debug('Davidson threads = %d', threads)
+    with ThreadPoolExecutor(max_workers=threads, initializer=misc.num_threads,
+                            initargs=(1,)) as pool:
+        def divide(dx, energy, x0):
+            out = numpy.empty_like(
+                dx, dtype=numpy.result_type(dx, diagonal, energy))
+
+            def scale(bounds):
+                lo, hi = bounds
+                apply = make_diag_precond(diagonal[lo:hi])
+                out[lo:hi] = apply(dx[lo:hi], energy)
+
+            list(pool.map(scale, misc.prange(0, dx.size, _DAVIDSON_BLOCK)))
+            return out
+
+        def fill_matrix(heff, xs, ax, xt, axt, dot):
+            start = len(xs) - len(xt)
+
+            def fill(i):
+                first = max(start, i) if hermitian else start
+                for j in range(first, len(xs)):
+                    if hermitian:
+                        value = numpy.vdot(xs[j], ax[i])
+                        if i == j:
+                            heff[i, i] = value.real
+                        else:
+                            heff[j, i] = value
+                            heff[i, j] = value.conjugate()
+                    else:
+                        heff[i, j] = numpy.vdot(xs[i], ax[j])
+                        if i < start:
+                            heff[j, i] = numpy.vdot(xs[j], ax[i])
+
+            list(pool.map(fill, range(len(xs))))
+            return heff
+
+        def combine(v, xs, out=None):
+            """Build Ritz vectors or subtract their projection in place."""
+            size = xs[0].size
+            space, roots = v.shape
+            dtype = numpy.result_type(v, xs[0])
+            stride = dtype.itemsize * (space + roots)
+            block = max(1, _DAVIDSON_WORKSPACE // stride)
+            subtract = out is not None
+            if not subtract:
+                out = numpy.empty((roots, size), dtype=dtype)
+
+            def build(bounds):
+                lo, hi = bounds
+                basis = numpy.stack([x[lo:hi] for x in xs[:space]])
+                if subtract:
+                    for x, value in zip(out, v.T @ basis):
+                        x[lo:hi] -= value
+                else:
+                    numpy.matmul(v.T, basis, out=out[:, lo:hi])
+
+            list(pool.map(build, misc.prange(0, size, block)))
+            return out
+
+        def gen_x0(v, xs):
+            if v.ndim == 1:
+                return _gen_x0(v, xs)
+            return combine(v, xs)
+
+        def normalize_xt(xt, xs, threshold, dot):
+            def project(trials):
+                def overlaps(basis):
+                    return [numpy.vdot(basis, x) for x in trials]
+
+                weights = numpy.asarray(list(pool.map(overlaps, xs)))
+                combine(weights, xs, trials)
+
+            trials = [x for x in xt if x is not None]
+            if not trials:
+                return [], 1
+
+            # Project the whole trial block against the orthonormal basis.
+            # Unit trials losing half their squared norm need another pass.
+            project(trials)
+            norms = [numpy.linalg.norm(x) for x in trials]
+            repeat = [i for i, norm in enumerate(norms) if norm**2 < 0.5]
+            if repeat:
+                project([trials[i] for i in repeat])
+                for i in repeat:
+                    norms[i] = numpy.linalg.norm(trials[i])
+
+            kept = []
+            norm_min = 1
+            for x, norm in zip(trials, norms):
+                if norm**2 > threshold:
+                    x /= norm
+                    kept.append(x)
+                    norm_min = min(norm_min, norm)
+            return kept, norm_min
+
+        if isinstance(diagonal, numpy.ndarray) and diagonal.ndim == 1:
+            precond = divide
+        hermitian = fill_heff is _fill_heff_hermitian
+        if dot is numpy.dot and (hermitian or fill_heff is _fill_heff):
+            fill_heff = fill_matrix
+        if dot is not numpy.dot:
+            normalize_xt = _normalize_xt_
+        yield precond, fill_heff, gen_x0, normalize_xt
+
+
 def davidson(aop, x0, precond, tol=1e-12, max_cycle=50, max_space=12,
              lindep=DAVIDSON_LINDEP, max_memory=MAX_MEMORY,
              dot=numpy.dot, callback=None,
@@ -292,7 +440,7 @@ def davidson1(aop, x0, precond, tol=1e-12, max_cycle=50, max_space=12,
               dot=numpy.dot, callback=None,
               nroots=1, lessio=False, pick=None, verbose=logger.WARN,
               follow_state=FOLLOW_STATE, tol_residual=None,
-              fill_heff=_fill_heff_hermitian):
+              fill_heff=_fill_heff_hermitian, max_threads=None):
     r'''Davidson diagonalization method to solve  a c = e c.  Ref
     [1] E.R. Davidson, J. Comput. Phys. 17 (1), 87-94 (1975).
     [2] http://people.inf.ethz.ch/arbenz/ewp/Lnotes/chapter11.pdf
@@ -327,6 +475,9 @@ def davidson1(aop, x0, precond, tol=1e-12, max_cycle=50, max_space=12,
             than this threshold.
         max_memory : int or float
             Allowed memory in MB.
+        max_threads : int or None
+            Limit subspace workers. By default, use the PySCF thread count
+            subject to vector size, CPU affinity and available memory.
         dot : function(x, y) => scalar
             Inner product
         callback : function(envs_dict) => None
@@ -381,17 +532,15 @@ def davidson1(aop, x0, precond, tol=1e-12, max_cycle=50, max_space=12,
         toloose = tol_residual
     log.debug1('tol %g  toloose %g', tol, toloose)
 
-    if not callable(precond):
-        precond = make_diag_precond(precond)
-
     if callable(x0):  # lazy initialization to reduce memory footprint
         x0 = x0()
     if isinstance(x0, numpy.ndarray) and x0.ndim == 1:
         x0 = [x0]
-    #max_cycle = min(max_cycle, x0[0].size)
     max_space = max_space + (nroots-1) * 4
-    # max_space*2 for holding ax and xs, nroots*2 for holding axt and xt
-    _incore = max_memory*1e6/x0[0].nbytes > max_space*2+nroots*3
+    # Reserve space for xs, ax, the Ritz vectors and residuals.
+    memory = max_memory * 1e6 - x0[0].nbytes * (2 * max_space + 3 * nroots)
+    _incore = memory > 0
+    threads = _davidson_threads(x0[0], memory, max_threads)
     lessio = lessio and not _incore
     log.debug1('max_cycle %d  max_space %d  max_memory %d  incore %s',
                max_cycle, max_space, max_memory, _incore)
@@ -403,152 +552,159 @@ def davidson1(aop, x0, precond, tol=1e-12, max_cycle=50, max_space=12,
     conv = numpy.zeros(nroots, dtype=bool)
     emin = None
 
-    for icyc in range(max_cycle):
-        if fresh_start:
-            if _incore:
-                xs = []
-                ax = []
+    with _davidson_ops(threads, precond, dot, fill_heff, log) as ops:
+        precond, fill_heff, gen_x0, normalize_xt = ops
+        for icyc in range(max_cycle):
+            if fresh_start:
+                if _incore:
+                    xs = []
+                    ax = []
+                else:
+                    xs = _Xlist()
+                    ax = _Xlist()
+                space = 0
+                # Restart vectors may no longer be orthogonal.
+                xt = None
+                x0len = len(x0)
+                xt = _qr(x0, dot, lindep)[0]
+                if len(xt) != x0len:
+                    log.warn('QR decomposition removed %d vectors.',
+                             x0len - len(xt))
+                    if callable(pick):
+                        log.warn('Check %s for linearly dependent vectors',
+                                 pick.__name__)
+                    if len(xt) == 0:
+                        if icyc == 0:
+                            msg = 'Initial guess is empty or zero'
+                        else:
+                            msg = ('No independent trial vectors remain. '
+                                   f'Consider decreasing lindep ({lindep}).')
+                        raise LinearDependenceError(msg)
+                x0 = None
+                max_dx_last = 1e9
+                if SORT_EIG_BY_SIMILARITY:
+                    conv = numpy.zeros(nroots, dtype=bool)
+            elif len(xt) > 1:
+                xt = _qr(xt, dot, lindep)[0]
+                xt = xt[:40]  # 40 trial vectors at most
+
+            axt = aop(xt)
+            for k, xi in enumerate(xt):
+                xs.append(xi)
+                ax.append(axt[k])
+            rnow = len(xt)
+            head, space = space, space+rnow
+
+            if dtype is None:
+                try:
+                    dtype = numpy.result_type(axt[0], xt[0])
+                except IndexError:
+                    raise LinearDependenceError(
+                        'No linearly independent basis found '
+                        'by the diagonalization solver.')
+            if heff is None:  # Lazy initialize heff to determine the dtype
+                heff = numpy.empty((max_space + nroots,) * 2, dtype=dtype)
             else:
-                xs = _Xlist()
-                ax = _Xlist()
-            space = 0
-# Orthogonalize xt space because the basis of subspace xs must be orthogonal
-# but the eigenvectors x0 might not be strictly orthogonal
-            xt = None
-            x0len = len(x0)
-            xt = _qr(x0, dot, lindep)[0]
-            if len(xt) != x0len:
-                log.warn('QR decomposition removed %d vectors.', x0len - len(xt))
-                if callable(pick):
-                    log.warn('Check to see if `pick` function %s is providing '
-                             'linear dependent vectors', pick.__name__)
-                if len(xt) == 0:
-                    if icyc == 0:
-                        msg = 'Initial guess is empty or zero'
-                    else:
-                        msg = ('No more linearly independent basis were found. '
-                               'Unless loosen the lindep tolerance (current value '
-                               f'{lindep}), the diagonalization solver is not able '
-                               'to find eigenvectors.')
-                    raise LinearDependenceError(msg)
-            x0 = None
-            max_dx_last = 1e9
+                heff = numpy.asarray(heff, dtype=dtype)
+
+            elast = e
+            vlast = v
+            conv_last = conv
+
+            fill_heff(heff, xs, ax, xt, axt, dot)
+            xt = axt = None
+            w, v = scipy.linalg.eigh(heff[:space,:space])
+            if callable(pick):
+                w, v, idx = pick(w, v, nroots, locals())
+                if len(w) == 0:
+                    raise RuntimeError(
+                        f'Not enough eigenvalues found by {pick}')
+
             if SORT_EIG_BY_SIMILARITY:
-                conv = numpy.zeros(nroots, dtype=bool)
-        elif len(xt) > 1:
-            xt = _qr(xt, dot, lindep)[0]
-            xt = xt[:40]  # 40 trial vectors at most
-
-        axt = aop(xt)
-        for k, xi in enumerate(xt):
-            xs.append(xi)
-            ax.append(axt[k])
-        rnow = len(xt)
-        head, space = space, space+rnow
-
-        if dtype is None:
-            try:
-                dtype = numpy.result_type(axt[0], xt[0])
-            except IndexError:
-                raise LinearDependenceError('No linearly independent basis found '
-                                            'by the diagonalization solver.')
-        if heff is None:  # Lazy initialize heff to determine the dtype
-            heff = numpy.empty((max_space+nroots,max_space+nroots), dtype=dtype)
-        else:
-            heff = numpy.asarray(heff, dtype=dtype)
-
-        elast = e
-        vlast = v
-        conv_last = conv
-
-        fill_heff(heff, xs, ax, xt, axt, dot)
-        xt = axt = None
-        w, v = scipy.linalg.eigh(heff[:space,:space])
-        if callable(pick):
-            w, v, idx = pick(w, v, nroots, locals())
-            if len(w) == 0:
-                raise RuntimeError(f'Not enough eigenvalues found by {pick}')
-
-        if SORT_EIG_BY_SIMILARITY:
-            e, v = _sort_by_similarity(w, v, nroots, conv, vlast, emin)
-        else:
-            e = w[:nroots]
-            v = v[:,:nroots]
-            conv = numpy.zeros(e.size, dtype=bool)
-            if not fresh_start:
-                elast, conv_last = _sort_elast(elast, conv_last, vlast, v, log)
-
-        if elast is None:
-            de = e
-        elif elast.size != e.size:
-            log.debug('Number of roots different from the previous step (%d,%d)',
-                      e.size, elast.size)
-            de = e
-        else:
-            de = e - elast
-
-        x0 = None
-        x0 = _gen_x0(v, xs)
-        if lessio:
-            ax0 = aop(x0)
-        else:
-            ax0 = _gen_x0(v, ax)
-
-        dx_norm = numpy.zeros(e.size)
-        xt = [None] * nroots
-        for k, ek in enumerate(e):
-            xt[k] = ax0[k] - ek * x0[k]
-            dx_norm[k] = numpy.sqrt(dot(xt[k].conj(), xt[k]).real)
-            conv[k] = abs(de[k]) < tol and dx_norm[k] < toloose
-            if conv[k] and not conv_last[k]:
-                log.debug('root %d converged  |r|= %4.3g  e= %s  max|de|= %4.3g',
-                          k, dx_norm[k], ek, de[k])
-        ax0 = None
-        max_dx_norm = max(dx_norm)
-        ide = numpy.argmax(abs(de))
-        if all(conv):
-            log.debug('converged %d %d  |r|= %4.3g  e= %s  max|de|= %4.3g',
-                      icyc, space, max_dx_norm, e, de[ide])
-            break
-        elif (follow_state and max_dx_norm > 1 and
-              max_dx_norm/max_dx_last > 3 and space > nroots+2):
-            log.debug('davidson %d %d  |r|= %4.3g  e= %s  max|de|= %4.3g',
-                      icyc, space, max_dx_norm, e, de[ide])
-            log.debug('Large |r| detected, restore to previous x0')
-            x0 = _gen_x0(vlast, xs)
-            fresh_start = True
-            continue
-
-        if SORT_EIG_BY_SIMILARITY:
-            if any(conv) and e.dtype == numpy.double:
-                emin = min(e)
-
-        # remove subspace linear dependency
-        for k, ek in enumerate(e):
-            if (not conv[k]) and dx_norm[k]**2 > lindep:
-                xt[k] = precond(xt[k], e[0], x0[k])
-                xt[k] *= dot(xt[k].conj(), xt[k]).real ** -.5
-            elif not conv[k]:
-                # Remove linearly dependent vector
-                xt[k] = None
-                log.debug1('Drop eigenvector %d, norm=%4.3g', k, dx_norm[k])
+                e, v = _sort_by_similarity(w, v, nroots, conv, vlast, emin)
             else:
-                xt[k] = None
+                e = w[:nroots]
+                v = v[:,:nroots]
+                conv = numpy.zeros(e.size, dtype=bool)
+                if not fresh_start:
+                    elast, conv_last = _sort_elast(
+                        elast, conv_last, vlast, v, log)
 
-        xt, norm_min = _normalize_xt_(xt, xs, lindep, dot)
-        log.debug('davidson %d %d  |r|= %4.3g  e= %s  max|de|= %4.3g  lindep= %4.3g',
-                  icyc, space, max_dx_norm, e, de[ide], norm_min)
-        if len(xt) == 0:
-            log.debug('Linear dependency in trial subspace. |r| for each state %s',
-                      dx_norm)
-            conv = dx_norm < toloose
-            break
+            if elast is None:
+                de = e
+            elif elast.size != e.size:
+                log.debug('Number of roots changed (%d,%d)',
+                          e.size, elast.size)
+                de = e
+            else:
+                de = e - elast
 
-        max_dx_last = max_dx_norm
-        fresh_start = space+nroots > max_space
+            x0 = None
+            x0 = gen_x0(v, xs)
+            if lessio:
+                ax0 = aop(x0)
+            else:
+                ax0 = gen_x0(v, ax)
 
-        if callable(callback):
-            callback(locals())
+            dx_norm = numpy.zeros(e.size)
+            xt = [None] * nroots
+            for k, ek in enumerate(e):
+                xt[k] = ax0[k] - ek * x0[k]
+                dx_norm[k] = numpy.sqrt(dot(xt[k].conj(), xt[k]).real)
+                conv[k] = abs(de[k]) < tol and dx_norm[k] < toloose
+                if conv[k] and not conv_last[k]:
+                    log.debug('root %d converged  |r|= %4.3g  '
+                              'e= %s  max|de|= %4.3g',
+                              k, dx_norm[k], ek, de[k])
+            ax0 = None
+            max_dx_norm = max(dx_norm)
+            ide = numpy.argmax(abs(de))
+            if all(conv):
+                log.debug('converged %d %d  |r|= %4.3g  e= %s  max|de|= %4.3g',
+                          icyc, space, max_dx_norm, e, de[ide])
+                break
+            elif (follow_state and max_dx_norm > 1 and
+                  max_dx_norm/max_dx_last > 3 and space > nroots+2):
+                log.debug('davidson %d %d  |r|= %4.3g  e= %s  max|de|= %4.3g',
+                          icyc, space, max_dx_norm, e, de[ide])
+                log.debug('Large |r| detected, restore to previous x0')
+                x0 = gen_x0(vlast, xs)
+                fresh_start = True
+                continue
+
+            if SORT_EIG_BY_SIMILARITY:
+                if any(conv) and e.dtype == numpy.double:
+                    emin = min(e)
+
+            # remove subspace linear dependency
+            for k, ek in enumerate(e):
+                if (not conv[k]) and dx_norm[k]**2 > lindep:
+                    xt[k] = precond(xt[k], e[0], x0[k])
+                    xt[k] *= dot(xt[k].conj(), xt[k]).real ** -.5
+                elif not conv[k]:
+                    # Remove linearly dependent vector
+                    xt[k] = None
+                    log.debug1('Drop eigenvector %d, norm=%4.3g',
+                               k, dx_norm[k])
+                else:
+                    xt[k] = None
+
+            xt, norm_min = normalize_xt(xt, xs, lindep, dot)
+            log.debug('davidson %d %d  |r|= %4.3g  e= %s  max|de|= %4.3g '
+                      ' lindep= %4.3g',
+                      icyc, space, max_dx_norm, e, de[ide], norm_min)
+            if len(xt) == 0:
+                log.debug('Linear dependency in trial subspace. '
+                          '|r| for each state %s',
+                          dx_norm)
+                conv = dx_norm < toloose
+                break
+
+            max_dx_last = max_dx_norm
+            fresh_start = space+nroots > max_space
+
+            if callable(callback):
+                callback(locals())
 
     x0 = list(x0)  # nparray -> list
 
@@ -744,12 +900,12 @@ def davidson_nosym1(aop, x0, precond, tol=1e-12, max_cycle=50, max_space=20,
                     nroots=1, lessio=False, left=False, pick=pick_real_eigs,
                     verbose=logger.WARN, follow_state=FOLLOW_STATE,
                     tol_residual=None, fill_heff=_fill_heff,
-                    gen_x0=None, normalize_xt=None):
-    # Optional subspace operations for solvers with large vectors.
-    if gen_x0 is None:
-        gen_x0 = _gen_x0
-    if normalize_xt is None:
-        normalize_xt = _normalize_xt_
+                    gen_x0=None, normalize_xt=None, max_threads=None):
+    """Non-Hermitian Davidson solver.
+
+    Large in-memory vectors share the threaded operations of davidson1.
+    Set max_threads=1 to disable subspace parallelism for this solve.
+    """
     if isinstance(verbose, logger.Logger):
         log = verbose
     else:
@@ -761,17 +917,15 @@ def davidson_nosym1(aop, x0, precond, tol=1e-12, max_cycle=50, max_space=20,
         toloose = tol_residual
     log.debug1('tol %g  toloose %g', tol, toloose)
 
-    if not callable(precond):
-        precond = make_diag_precond(precond)
-
     if callable(x0):
         x0 = x0()
     if isinstance(x0, numpy.ndarray) and x0.ndim == 1:
         x0 = [x0]
-    #max_cycle = min(max_cycle, x0[0].size)
     max_space = max_space + (nroots-1) * 6
-    # max_space*2 for holding ax and xs, nroots*2 for holding axt and xt
-    _incore = max_memory*1e6/x0[0].nbytes > max_space*2+nroots*3
+    # Reserve space for xs, ax, the Ritz vectors and residuals.
+    memory = max_memory * 1e6 - x0[0].nbytes * (2 * max_space + 3 * nroots)
+    _incore = memory > 0
+    threads = _davidson_threads(x0[0], memory, max_threads)
     lessio = lessio and not _incore
     log.debug1('max_cycle %d  max_space %d  max_memory %d  incore %s',
                max_cycle, max_space, max_memory, _incore)
@@ -783,165 +937,179 @@ def davidson_nosym1(aop, x0, precond, tol=1e-12, max_cycle=50, max_space=20,
     conv = numpy.zeros(nroots, dtype=bool)
     emin = None
 
-    for icyc in range(max_cycle):
-        if fresh_start:
-            if _incore:
-                xs = []
-                ax = []
+    with _davidson_ops(threads, precond, dot, fill_heff, log) as ops:
+        precond, fill_heff, build, project = ops
+        if gen_x0 is None:
+            gen_x0 = build
+        if normalize_xt is None:
+            normalize_xt = project
+        for icyc in range(max_cycle):
+            if fresh_start:
+                if _incore:
+                    xs = []
+                    ax = []
+                else:
+                    xs = _Xlist()
+                    ax = _Xlist()
+                space = 0
+                # Restart vectors may no longer be orthogonal.
+                xt = None
+                x0len = len(x0)
+                xt, x0 = _qr(x0, dot, lindep)[0], None
+                if len(xt) != x0len:
+                    log.warn('QR decomposition removed %d vectors. '
+                             'Check %s for linearly dependent vectors',
+                             x0len - len(xt), pick.__name__)
+                max_dx_last = 1e9
+                if SORT_EIG_BY_SIMILARITY:
+                    conv = numpy.zeros(nroots, dtype=bool)
+            elif len(xt) > 1:
+                xt = _qr(xt, dot, lindep)[0]
+                xt = xt[:40]  # 40 trial vectors at most
+
+            axt = aop(xt)
+            for k, xi in enumerate(xt):
+                xs.append(xi)
+                ax.append(axt[k])
+            rnow = len(xt)
+            head, space = space, space+rnow
+
+            if dtype is None:
+                dtype = numpy.result_type(*axt, *xt)
+            if heff is None:  # Lazy initialize heff to determine the dtype
+                heff = numpy.empty((max_space + nroots,) * 2, dtype=dtype)
             else:
-                xs = _Xlist()
-                ax = _Xlist()
-            space = 0
-# Orthogonalize xt space because the basis of subspace xs must be orthogonal
-# but the eigenvectors x0 might not be strictly orthogonal
-            xt = None
-            x0len = len(x0)
-            xt, x0 = _qr(x0, dot, lindep)[0], None
-            if len(xt) != x0len:
-                log.warn('QR decomposition removed %d vectors. '
-                         'Check to see if `pick` function :%s: is providing linear dependent '
-                         'vectors' % (x0len - len(xt), pick.__name__))
-            max_dx_last = 1e9
+                heff = numpy.asarray(heff, dtype=dtype)
+
+            elast = e
+            vlast = v
+            conv_last = conv
+
+            fill_heff(heff, xs, ax, xt, axt, dot)
+            xt = axt = None
+            w, v = scipy.linalg.eig(heff[:space,:space])
+            if callable(pick):
+                w, v, idx = pick(w, v, nroots, locals())
+                if len(w) == 0:
+                    raise RuntimeError(
+                        f'Not enough eigenvalues found by {pick}')
+
             if SORT_EIG_BY_SIMILARITY:
-                conv = numpy.zeros(nroots, dtype=bool)
-        elif len(xt) > 1:
-            xt = _qr(xt, dot, lindep)[0]
-            xt = xt[:40]  # 40 trial vectors at most
-
-        axt = aop(xt)
-        for k, xi in enumerate(xt):
-            xs.append(xi)
-            ax.append(axt[k])
-        rnow = len(xt)
-        head, space = space, space+rnow
-
-        if dtype is None:
-            dtype = numpy.result_type(*axt, *xt)
-        if heff is None:  # Lazy initialize heff to determine the dtype
-            heff = numpy.empty((max_space+nroots,max_space+nroots), dtype=dtype)
-        else:
-            heff = numpy.asarray(heff, dtype=dtype)
-
-        elast = e
-        vlast = v
-        conv_last = conv
-
-        fill_heff(heff, xs, ax, xt, axt, dot)
-        xt = axt = None
-        w, v = scipy.linalg.eig(heff[:space,:space])
-        if callable(pick):
-            w, v, idx = pick(w, v, nroots, locals())
-            if len(w) == 0:
-                raise RuntimeError(f'Not enough eigenvalues found by {pick}')
-
-        if SORT_EIG_BY_SIMILARITY:
-            e, v = _sort_by_similarity(w, v, nroots, conv, vlast, emin,
-                                       heff[:space,:space])
-        else:
-            e = w[:nroots]
-            v = v[:,:nroots]
-            conv = numpy.zeros(e.size, dtype=bool)
-            if not fresh_start:
-                elast, conv_last = _sort_elast(elast, conv_last, vlast, v, log)
-
-        if elast is None:
-            de = e
-        elif elast.size != e.size:
-            log.debug('Number of roots different from the previous step (%d,%d)',
-                      e.size, elast.size)
-            de = e
-        else:
-            de = e - elast
-
-        x0 = None
-        x0 = gen_x0(v, xs)
-        if lessio:
-            ax0 = aop(x0)
-        else:
-            ax0 = gen_x0(v, ax)
-
-        dx_norm = numpy.zeros(e.size)
-        xt = [None] * nroots
-        for k, ek in enumerate(e):
-            if not conv[k]:
-                xt[k] = ax0[k] - ek * x0[k]
-                dx_norm[k] = numpy.sqrt(dot(xt[k].conj(), xt[k]).real)
-                conv[k] = abs(de[k]) < tol and dx_norm[k] < toloose
-                if conv[k] and not conv_last[k]:
-                    log.debug('root %d converged  |r|= %4.3g  e= %s  max|de|= %4.3g',
-                              k, dx_norm[k], ek, de[k])
-        ax0 = None
-        max_dx_norm = max(dx_norm)
-        ide = numpy.argmax(abs(de))
-        if all(conv):
-            log.debug('converged %d %d  |r|= %4.3g  e= %s  max|de|= %4.3g',
-                      icyc, space, max_dx_norm, e, de[ide])
-            break
-        elif (follow_state and max_dx_norm > 1 and
-              max_dx_norm/max_dx_last > 3 and space > nroots+4):
-            log.debug('davidson %d %d  |r|= %4.3g  e= %s  max|de|= %4.3g',
-                      icyc, space, max_dx_norm, e, de[ide])
-            log.debug('Large |r| detected, restore to previous x0')
-            x0 = gen_x0(vlast, xs)
-            fresh_start = True
-            continue
-
-        if SORT_EIG_BY_SIMILARITY:
-            if any(conv) and e.dtype == numpy.double:
-                emin = min(e)
-
-        # remove subspace linear dependency
-        for k, ek in enumerate(e):
-            if (not conv[k]) and dx_norm[k]**2 > lindep:
-                xt[k] = precond(xt[k], e[0], x0[k])
-                xt[k] *= dot(xt[k].conj(), xt[k]).real ** -.5
-            elif not conv[k]:
-                # Remove linearly dependent vector
-                xt[k] = None
-                log.debug1('Drop eigenvector %d, norm=%4.3g', k, dx_norm[k])
+                e, v = _sort_by_similarity(w, v, nroots, conv, vlast, emin,
+                                           heff[:space,:space])
             else:
-                xt[k] = None
+                e = w[:nroots]
+                v = v[:,:nroots]
+                conv = numpy.zeros(e.size, dtype=bool)
+                if not fresh_start:
+                    elast, conv_last = _sort_elast(
+                        elast, conv_last, vlast, v, log)
 
-        xt, norm_min = normalize_xt(xt, xs, lindep, dot)
-        log.debug('davidson %d %d  |r|= %4.3g  e= %s  max|de|= %4.3g  lindep= %4.3g',
-                  icyc, space, max_dx_norm, e, de[ide], norm_min)
-        if len(xt) == 0:
-            log.debug('Linear dependency in trial subspace. |r| for each state %s',
-                      dx_norm)
-            conv = dx_norm < toloose
-            break
+            if elast is None:
+                de = e
+            elif elast.size != e.size:
+                log.debug('Number of roots changed (%d,%d)',
+                          e.size, elast.size)
+                de = e
+            else:
+                de = e - elast
 
-        max_dx_last = max_dx_norm
-        fresh_start = space+nroots > max_space
+            x0 = None
+            x0 = gen_x0(v, xs)
+            if lessio:
+                ax0 = aop(x0)
+            else:
+                ax0 = gen_x0(v, ax)
 
-        if callable(callback):
-            callback(locals())
+            dx_norm = numpy.zeros(e.size)
+            xt = [None] * nroots
+            for k, ek in enumerate(e):
+                if not conv[k]:
+                    xt[k] = ax0[k] - ek * x0[k]
+                    dx_norm[k] = numpy.sqrt(dot(xt[k].conj(), xt[k]).real)
+                    conv[k] = abs(de[k]) < tol and dx_norm[k] < toloose
+                    if conv[k] and not conv_last[k]:
+                        log.debug('root %d converged  |r|= %4.3g  '
+                                  'e= %s  max|de|= %4.3g',
+                                  k, dx_norm[k], ek, de[k])
+            ax0 = None
+            max_dx_norm = max(dx_norm)
+            ide = numpy.argmax(abs(de))
+            if all(conv):
+                log.debug('converged %d %d  |r|= %4.3g  e= %s  max|de|= %4.3g',
+                          icyc, space, max_dx_norm, e, de[ide])
+                break
+            elif (follow_state and max_dx_norm > 1 and
+                  max_dx_norm/max_dx_last > 3 and space > nroots+4):
+                log.debug('davidson %d %d  |r|= %4.3g  e= %s  max|de|= %4.3g',
+                          icyc, space, max_dx_norm, e, de[ide])
+                log.debug('Large |r| detected, restore to previous x0')
+                x0 = gen_x0(vlast, xs)
+                fresh_start = True
+                continue
 
-    xnorm = numpy.array([numpy_helper.norm(x) for x in x0])
-    enorm = xnorm < 1e-6
-    if numpy.any(enorm):
-        warnings.warn("{:d} davidson root{_s}: {} {_has} very small norm{_s}: {}".format(
-            enorm.sum(),
-            ", ".join(f"#{i:d}" for i in numpy.argwhere(enorm)[:, 0]),
-            ", ".join(f"{i:.3e}" for i in xnorm[enorm]),
-            _s='s' if enorm.sum() > 1 else "",
-            _has="have" if enorm.sum() > 1 else "has a",
-        ))
+            if SORT_EIG_BY_SIMILARITY:
+                if any(conv) and e.dtype == numpy.double:
+                    emin = min(e)
 
-    if left:
-        warnings.warn('Left eigenvectors from subspace diagonalization method may not be converged')
-        w, vl, v = scipy.linalg.eig(heff[:space,:space], left=True)
-        e, v, idx = pick(w, v, nroots, locals())
-        if len(e) == 0:
-            raise RuntimeError(f'Not enough eigenvalues found by {pick}')
-        xl = gen_x0(vl[:,idx[:nroots]], xs)
-        x0 = gen_x0(v[:,:nroots], xs)
-        xl = list(xl)  # nparray -> list
-        x0 = list(x0)  # nparray -> list
-        return numpy.asarray(conv), e[:nroots], xl, x0
-    else:
-        x0 = list(x0)  # nparray -> list
-        return numpy.asarray(conv), e, x0
+            # remove subspace linear dependency
+            for k, ek in enumerate(e):
+                if (not conv[k]) and dx_norm[k]**2 > lindep:
+                    xt[k] = precond(xt[k], e[0], x0[k])
+                    xt[k] *= dot(xt[k].conj(), xt[k]).real ** -.5
+                elif not conv[k]:
+                    # Remove linearly dependent vector
+                    xt[k] = None
+                    log.debug1('Drop eigenvector %d, norm=%4.3g',
+                               k, dx_norm[k])
+                else:
+                    xt[k] = None
+
+            xt, norm_min = normalize_xt(xt, xs, lindep, dot)
+            log.debug('davidson %d %d  |r|= %4.3g  e= %s  max|de|= %4.3g '
+                      ' lindep= %4.3g',
+                      icyc, space, max_dx_norm, e, de[ide], norm_min)
+            if len(xt) == 0:
+                log.debug('Linear dependency in trial subspace. '
+                          '|r| for each state %s',
+                          dx_norm)
+                conv = dx_norm < toloose
+                break
+
+            max_dx_last = max_dx_norm
+            fresh_start = space+nroots > max_space
+
+            if callable(callback):
+                callback(locals())
+
+        xnorm = numpy.array([numpy_helper.norm(x) for x in x0])
+        enorm = xnorm < 1e-6
+        if numpy.any(enorm):
+            msg = ("{:d} davidson root{_s}: {} {_has} "
+                   "very small norm{_s}: {}")
+            warnings.warn(msg.format(
+                enorm.sum(),
+                ", ".join(f"#{i:d}" for i in numpy.argwhere(enorm)[:, 0]),
+                ", ".join(f"{i:.3e}" for i in xnorm[enorm]),
+                _s='s' if enorm.sum() > 1 else "",
+                _has="have" if enorm.sum() > 1 else "has a",
+            ))
+
+        if left:
+            warnings.warn('Left eigenvectors from subspace diagonalization '
+                          'method may not be converged')
+            w, vl, v = scipy.linalg.eig(heff[:space,:space], left=True)
+            e, v, idx = pick(w, v, nroots, locals())
+            if len(e) == 0:
+                raise RuntimeError(f'Not enough eigenvalues found by {pick}')
+            xl = gen_x0(vl[:,idx[:nroots]], xs)
+            x0 = gen_x0(v[:,:nroots], xs)
+            xl = list(xl)  # nparray -> list
+            x0 = list(x0)  # nparray -> list
+            return numpy.asarray(conv), e[:nroots], xl, x0
+        else:
+            x0 = list(x0)  # nparray -> list
+            return numpy.asarray(conv), e, x0
 
 def dgeev(abop, x0, precond, type=1, tol=1e-12, max_cycle=50, max_space=12,
           lindep=DAVIDSON_LINDEP, max_memory=MAX_MEMORY,

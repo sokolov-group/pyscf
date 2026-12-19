@@ -74,33 +74,12 @@ def _tensor_backend_ref(adc):
     return None
 
 
-def _free_memory():
-    """Available RAM in bytes, including a Linux cgroup v2 limit if present."""
-    try:
-        with open('/proc/meminfo') as info:
-            free = next(int(line.split()[1]) * 1024 for line in info
-                        if line.startswith('MemAvailable:'))
-    except (OSError, StopIteration):
-        try:
-            return os.sysconf('SC_AVPHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
-        except (AttributeError, OSError, ValueError):
-            return None
-    group = Path('/sys/fs/cgroup')
-    try:
-        limit = int((group / 'memory.max').read_text())
-        used = int((group / 'memory.current').read_text())
-        free = min(free, max(0, limit - used))
-    except (OSError, ValueError):  # No limit or memory.max is "max".
-        pass
-    return free
-
-
 def default_memory(mf):
     """Return the ADC memory budget in MB, reserving 20% of free RAM."""
     # PySCF uses 4000 MB when no budget was configured.
     if mf.max_memory != 4000 or 'PYSCF_MAX_MEMORY' in os.environ:
         return mf.max_memory
-    free = _free_memory()
+    free = lib.misc.available_memory()
     if free is None:
         return mf.max_memory
     return int(lib.current_memory()[0] + 0.8 * free / 1e6)
@@ -109,7 +88,7 @@ def default_memory(mf):
 def _available_bytes(adc):
     """Return the smaller of the remaining PySCF budget and available RAM."""
     mem_avail = (adc.max_memory - lib.current_memory()[0]) * 1e6
-    free = _free_memory()
+    free = lib.misc.available_memory()
     if free is not None:
         mem_avail = min(mem_avail, free)
     return mem_avail
@@ -153,77 +132,6 @@ def kpoint_mapper(adc, name, workspace):
     with ThreadPoolExecutor(max_workers=nthreads, initializer=lib.num_threads,
                             initargs=(1,)) as pool:
         yield lambda function: list(pool.map(function, range(nkpts)))
-
-
-@contextmanager
-def davidson_ops(adc, size):
-    """Parallel subspace operations for large in-memory ADC vectors."""
-    threads = _cpu_limit(adc, max(1, size // 65536))
-    if threads == 1:
-        yield {}
-        return
-
-    logger.debug(adc, 'ADC Davidson threads = %d', threads)
-    with ThreadPoolExecutor(max_workers=threads, initializer=lib.num_threads,
-                            initargs=(1,)) as pool:
-        def fill_heff(heff, xs, ax, xt, axt, dot):
-            if type(xs) is not list:  # Keep HDF5 access sequential.
-                return lib.linalg_helper._fill_heff(heff, xs, ax, xt, axt, dot)
-            start = len(xs) - len(xt)
-
-            def fill(i):
-                for j in range(start, len(xs)):
-                    heff[i, j] = np.vdot(xs[i], ax[j])
-                    if i < start:
-                        heff[j, i] = np.vdot(xs[j], ax[i])
-
-            list(pool.map(fill, range(len(xs))))
-            return heff
-
-        def gen_x0(v, xs):
-            if type(xs) is not list:
-                return lib.linalg_helper._gen_x0(v, xs)
-            # Keep the root slices in cache while streaming through the basis.
-            space, roots = v.shape
-            out = np.zeros((roots, size), dtype=np.result_type(v, xs[0]))
-
-            def build(bounds):
-                lo, hi = bounds
-                buf = np.empty(hi - lo, dtype=out.dtype)
-                for i in reversed(range(space)):
-                    x = xs[i][lo:hi]
-                    for j in range(roots):
-                        np.multiply(x, v[i, j], out=buf)
-                        out[j, lo:hi] += buf
-
-            list(pool.map(build, lib.prange(0, size, 32768)))
-            return out
-
-        def normalize_xt(xt, xs, threshold, dot):
-            if type(xs) is not list:
-                return lib.linalg_helper._normalize_xt_(xt, xs, threshold, dot)
-
-            # Keep modified Gram-Schmidt order. Split each dot product and
-            # update across disjoint slices, even for a single remaining root.
-            trials = [x for x in xt if x is not None]
-            chunks = list(lib.prange(0, size, (size + threads - 1) // threads))
-
-            def overlaps(bounds):
-                lo, hi = bounds
-                return [np.vdot(basis[lo:hi], x[lo:hi]) for x in trials]
-
-            def subtract(bounds):
-                lo, hi = bounds
-                for x, weight in zip(trials, weights):
-                    x[lo:hi] -= basis[lo:hi] * weight
-
-            for basis in xs:
-                weights = np.sum(list(pool.map(overlaps, chunks)), axis=0)
-                list(pool.map(subtract, chunks))
-            return lib.linalg_helper._normalize_xt_(trials, [], threshold, dot)
-
-        yield dict(fill_heff=fill_heff, gen_x0=gen_x0,
-                   normalize_xt=normalize_xt)
 
 
 def worker_count(adc, jobs, nroots, arrays):

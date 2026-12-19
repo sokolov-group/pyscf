@@ -58,7 +58,8 @@ class KnownValues(unittest.TestCase):
 
     def test_auto_memory(self):
         mf = mock.Mock(max_memory=4000)
-        ram = mock.patch.object(backend, '_free_memory', return_value=10e9)
+        ram = mock.patch.object(backend.lib.misc, 'available_memory',
+                                return_value=10e9)
         rss = mock.patch.object(backend.lib, 'current_memory',
                                 return_value=(150, 0))
         with mock.patch.dict(os.environ), ram, rss:

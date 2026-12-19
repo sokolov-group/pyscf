@@ -24,7 +24,6 @@ The Davidson solver sees only these vectors and the matrix action.
 """
 
 from abc import ABC, abstractmethod
-from contextlib import nullcontext
 import csv
 import hashlib
 from io import StringIO
@@ -145,16 +144,11 @@ def solve_kpoint(adc, eris, shared, shift, nroots, guess):
     def matvec(trials):
         return [apply_matrix(trial) for trial in trials]
 
-    ops = nullcontext({})
-    if getattr(adc, '_parallel_davidson', False):
-        ops = adc._parallel_backend.davidson_ops(adc, diagonal.size)
-    with ops as options:
-        solve = lib.linalg_helper.davidson_nosym1
-        root_status, eigenvalues, vectors = solve(
-            matvec, initial, diagonal, nroots=len(initial),
-            tol=adc.conv_tol, tol_residual=adc.tol_residual,
-            max_space=adc.max_space, max_cycle=adc.max_cycle,
-            max_memory=adc.max_memory, verbose=log, **options)
+    root_status, eigenvalues, vectors = lib.linalg_helper.davidson_nosym1(
+        matvec, initial, diagonal, nroots=len(initial),
+        tol=adc.conv_tol, tol_residual=adc.tol_residual,
+        max_space=adc.max_space, max_cycle=adc.max_cycle,
+        max_memory=adc.max_memory, verbose=log, max_threads=adc.nworkers)
     start = log.timer_debug1(f'Davidson sector {shift}', *start)
     # Release the contraction cache before computing transition properties.
     apply_matrix = None

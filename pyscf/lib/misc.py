@@ -38,6 +38,7 @@ import ctypes
 import numpy
 import scipy
 import h5py
+from pathlib import Path
 from threading import Thread
 from multiprocessing import Queue, Process
 try:
@@ -191,6 +192,28 @@ def current_memory():
             return mem_info.rss/1e6, mem_info.vms/1e6
         except (ImportError, Exception):
             return 0, 0
+
+
+def available_memory():
+    """Available RAM in bytes, including a Linux cgroup v2 limit if present."""
+    try:
+        with open('/proc/meminfo') as info:
+            free = next(int(line.split()[1]) * 1024 for line in info
+                        if line.startswith('MemAvailable:'))
+    except (OSError, StopIteration):
+        try:
+            return os.sysconf('SC_AVPHYS_PAGES') * os.sysconf('SC_PAGE_SIZE')
+        except (AttributeError, OSError, ValueError):
+            return None
+    group = Path('/sys/fs/cgroup')
+    try:
+        limit = int((group / 'memory.max').read_text())
+        used = int((group / 'memory.current').read_text())
+        free = min(free, max(0, limit - used))
+    except (OSError, ValueError):  # No limit or memory.max is "max".
+        pass
+    return free
+
 
 def num_threads(n=None):
     '''Set the number of OMP threads.  If argument is not specified, the
