@@ -31,6 +31,7 @@ import subprocess
 import sys
 import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from importlib import import_module
 from pathlib import Path
 
@@ -129,18 +130,26 @@ def _cpu_limit(adc, njobs):
 
 def map_kpoints(adc, function, workspace):
     """Apply function(ki) in mesh order. Workspace is in bytes per thread."""
+    with kpoint_mapper(adc, function.__name__, workspace) as run:
+        return run(function)
+
+
+@contextmanager
+def kpoint_mapper(adc, name, workspace):
+    """Reuse a thread pool for successive sweeps over k points."""
     nkpts = adc.nkpts
     mem_avail = _available_bytes(adc)
     nfit = int(mem_avail // max(workspace, 1))
     nthreads = min(_cpu_limit(adc, nkpts), max(1, nfit))
-    logger.debug(adc, 'ADC %s threads = %d', function.__name__, nthreads)
+    logger.debug(adc, 'ADC %s threads = %d', name, nthreads)
     if nthreads == 1:
-        return [function(ki) for ki in range(nkpts)]
+        yield lambda function: [function(ki) for ki in range(nkpts)]
+        return
 
     # Avoid nested OpenMP teams inside each k-point contraction.
     with ThreadPoolExecutor(max_workers=nthreads, initializer=lib.num_threads,
                             initargs=(1,)) as pool:
-        return list(pool.map(function, range(nkpts)))
+        yield lambda function: list(pool.map(function, range(nkpts)))
 
 
 def worker_count(adc, jobs, nroots, arrays):

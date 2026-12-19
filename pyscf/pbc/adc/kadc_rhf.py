@@ -730,6 +730,9 @@ class KRADCEE(KRADCBase):
             add_couplings = kadc_rhf_terms.prepare_streamed_ee_coupling(
                 eris, context, maps)
 
+        if self.method in ('adc(2)-x', 'adc(3)'):
+            add_doubles = kadc_rhf_terms.prepare_ee_doubles(context)
+
         def apply_hamiltonian(trial):
             """Apply the EE Hamiltonian to a packed trial vector."""
             started = logger.process_clock(), logger.perf_counter()
@@ -743,16 +746,14 @@ class KRADCEE(KRADCBase):
 
             # Accumulate each order into the same two response blocks.
             if self.method in ('adc(2)-x', 'adc(3)'):
-                context.data.update(r1=r1, r2=r2)
-                tables = [kadc_rhf_terms.EE_SIGMA_2X]
+                add_doubles(s2, r2)
                 if self.method == 'adc(3)':
-                    tables.append(kadc_rhf_terms.EE_SIGMA_3)
-                for table in tables:
+                    context.data.update(r1=r1, r2=r2)
+                    table = kadc_rhf_terms.EE_SIGMA_3
                     kadc_rhf_terms.accumulate_ee_terms(
-                        context, table.get('s1', ()), s1)
+                        context, table['s1'], s1)
                     kadc_rhf_terms.accumulate_ee_terms(
-                        context, table.get('s2', ()), s2,
-                        signs=(1, 1, -1, -1))
+                        context, table['s2'], s2, signs=(1, 1, -1, -1))
 
             log.timer_debug1('completed sigma vector calculation', *started)
             return sigma

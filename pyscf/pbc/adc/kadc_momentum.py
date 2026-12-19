@@ -28,13 +28,13 @@ import numpy as np
 from pyscf.pbc.adc.kadc_ao2mo import _ChemistsERIs
 
 
-def iter_kpoint_batches(nkpts, nindices, batch_size):
+def iter_kpoint_batches(nkpts, nindices, batch_size, first=None):
     """Enumerate independent k-point indices without building a full mesh.
 
     Yield one integer array per index. Entries at the same position form
-    one assignment in C order. The contraction supplies any remaining
-    momenta from momentum conservation. For example, two free indices on
-    two k points give four pairs split across these two batches.
+    one assignment in C order. Set first to restrict the leading k index.
+    Momentum conservation fixes the remaining indices. For example, two
+    free indices on two k points give four pairs split across two batches.
 
     >>> from pyscf.pbc.adc.kadc_momentum import iter_kpoint_batches
     >>> for ki, ka in iter_kpoint_batches(2, 2, 3):
@@ -44,8 +44,12 @@ def iter_kpoint_batches(nkpts, nindices, batch_size):
     """
     shape = (nkpts,) * nindices
     size = nkpts ** nindices
-    for start in range(0, size, batch_size):
-        flat = np.arange(start, min(start + batch_size, size))
+    begin = 0
+    if first is not None:
+        size //= nkpts
+        begin = first * size
+    for start in range(begin, begin + size, batch_size):
+        flat = np.arange(start, min(start + batch_size, begin + size))
         yield np.unravel_index(flat, shape)
 
 

@@ -27,7 +27,7 @@ Each table entry is (coefficient, orbital einsum, tensor names).
 MomentumContractions supplies the k sums and Bloch conjugations.
 """
 
-from functools import lru_cache
+from functools import lru_cache, partial
 from itertools import product
 
 import numpy as np
@@ -2619,7 +2619,8 @@ def _plan_ee_term_momenta(equation, names, shift):
     return free, steps, checks
 
 
-def _iter_ee_term_momentum_batches(context, equation, names, chunk, matrix):
+def _iter_ee_term_momentum_batches(context, equation, names, chunk, matrix,
+                                   first=None):
     """Evaluate a symbolic plan on bounded slices of the free-index grid.
 
     Args:
@@ -2628,6 +2629,7 @@ def _iter_ee_term_momentum_batches(context, equation, names, chunk, matrix):
         names (tuple): Operand keys in contraction order.
         chunk (int): Maximum number of candidate assignments per batch.
         matrix (bool): Select singles matrix axes instead of response axes.
+        first (int): Optional fixed first output momentum.
 
     Yields:
         tuple: Output row indices and a mapping from orbital labels to
@@ -2638,7 +2640,7 @@ def _iter_ee_term_momentum_batches(context, equation, names, chunk, matrix):
     output = equation.split('->')[1]
     ka_by_ki, _, kconserv_r2 = context.adc._momentum_maps(context.kshift)
     nkpts = context.nkpts
-    for grid in iter_kpoint_batches(nkpts, len(free), chunk):
+    for grid in iter_kpoint_batches(nkpts, len(free), chunk, first):
         mesh = dict(zip(free, grid))
         if matrix:
             # IL and DA use the same external momentum on both sides.
@@ -2671,6 +2673,97 @@ def _iter_ee_term_momentum_batches(context, equation, names, chunk, matrix):
             yield rows, momenta
 
 
+def _ee_pair_contraction(context, term):
+    """Plan one doubles contraction as a matrix product per pair momentum.
+
+    For IiCa,JDai->IJCD the matrix indices are (I,C), (i,a), (J,D).
+    With p = ki - ka fixed, kJ - kD = p and kI - kC = kshift - p.
+    Each pair therefore contributes only one independent k index.
+    """
+    coefficient, equation, names = term
+    inputs, output = equation.split('->')
+    trial, integral = inputs.split(',')
+    left = ''.join(i for i in trial if i in output)
+    inner = ''.join(i for i in trial if i in integral)
+    right = ''.join(i for i in output if i in integral)
+    signs = context.signatures['r2']
+    phase = dict(zip(trial, signs))
+    phase.update(zip(output, signs))
+    _, conjugate = context.conjugation_flags(equation, names, signs)
+    eri = getattr(context.eris, names[1])
+    n = context.nkpts
+    k = np.arange(n)
+    add, neg = context.add, context.neg
+
+    # Cache only the n x n partner maps, never the n**4 mesh.
+    partners = {}
+    totals = (add[context.kshift, neg], k, k)
+    for pair, total in zip((left, inner, right), totals):
+        first, second = pair
+        other = add[total[:, None], neg if phase[first] > 0 else k]
+        partners[second] = other if phase[second] > 0 else neg[other]
+
+    def indices(labels, rows, cols, p):
+        momenta = {rows[0]: k[:, None], rows[1]: partners[rows[1]][p, :, None],
+                   cols[0]: k, cols[1]: partners[cols[1]][p]}
+        return tuple(momenta[i] for i in labels[:3])
+
+    def pack(tensor, labels, rows, cols, p):
+        blocks = tensor[indices(labels, rows, cols, p)]
+        i, j, a, b = (2 + labels.index(x) for x in rows + cols)
+        size = n * blocks.shape[i] * blocks.shape[j]
+        return np.ascontiguousarray(
+            blocks.transpose(0, i, j, 1, a, b)).reshape(size, -1)
+
+    axes = left + right
+    dims = dict(zip(output, context.adc.doubles_shape[3:]))
+    i, j, c, d = (dims[x] for x in axes)
+    order = (1, 2, 4, 5)
+    perm = tuple(order[axes.index(x)] for x in output)
+
+    def apply(r2, s2, p):
+        a = pack(r2, trial, left, inner, p)
+        b = pack(eri, integral, inner, right, p)
+        if conjugate:
+            np.conjugate(b, out=b)
+        result = a @ b
+        result *= coefficient
+        blocks = result.reshape(n, i, j, n, c, d)
+        s2[indices(output, left, right, p)] += blocks.transpose(0, 3, *perm)
+
+    return apply
+
+
+def prepare_ee_doubles(context):
+    """Bind the shared ADC(2)-x and ADC(3) doubles action to one sector."""
+    adc = context.adc
+    terms = EE_SIGMA_2X['s2']
+    backend = adc._parallel_backend
+    n = adc.nkpts
+    # Allow for two packed matrices, gathers, product and output buffer.
+    workspace = 6 * 16 * n**2 * max(adc.nocc, adc.nvir)**4
+    dense = all(isinstance(getattr(context.eris, names[1]), np.ndarray)
+                for _, _, names in terms)
+    plans = []
+    if dense and context.einsum is einsum and adc.momentum_chunk_size is None:
+        plans = [_ee_pair_contraction(context, term) for term in terms]
+
+    def add(s2, r2):
+        # Davidson's growing subspace can reduce free RAM between calls.
+        if not plans or workspace > backend._available_bytes(adc):
+            context.data['r2'] = r2
+            accumulate_ee_terms(context, terms, s2, signs=(1, 1, -1, -1))
+            return
+
+        # Within each term different p values write disjoint output blocks.
+        # Finish the term before changing the partition of the output.
+        with backend.kpoint_mapper(adc, 'ee_doubles', workspace) as run:
+            for apply in plans:
+                run(partial(apply, r2, s2))
+
+    return add
+
+
 def accumulate_ee_terms(context, terms, target, *, signs=(1, -1),
                         matrix=False):
     """Contract momentum batches and scatter their contributions in place.
@@ -2687,16 +2780,66 @@ def accumulate_ee_terms(context, terms, target, *, signs=(1, -1),
         matrix (bool): Select the singles matrix momentum layout.
     """
     adc = context.adc
-    contract = context.einsum
+    terms = tuple(terms)
     available = min(64e6, (adc.max_memory - lib.current_memory()[0]) * 1e5)
+    # Only partition dense batches. Lazy readers and their caches are mutable.
+    if (terms and adc.nkpts > 1 and context.einsum is einsum
+            and adc._parallel_backend._cpu_limit(adc, adc.nkpts) > 1
+            and _prepare_ee_threads(context, terms, available)):
+        # Each thread owns all internal sums for one output momentum.
+        def ee_terms(ki):
+            _accumulate_ee_batches(context, terms, target, signs, matrix,
+                                   available, ki)
+        adc._parallel_backend.map_kpoints(adc, ee_terms, 2 * available)
+    else:
+        _accumulate_ee_batches(context, terms, target, signs, matrix,
+                               available)
+
+
+def _prepare_ee_threads(context, terms, available):
+    """Load shared amplitudes once, before any thread reads the tensors."""
+    # The scalar fallback enumerates the full mesh, so every term must
+    # fit at least one momentum assignment in the batched path.
+    if any(_ee_batch_cost(context, names) > available
+           for _, _, names in terms):
+        return False
+    names = {name for _, _, operands in terms for name in operands}
+    pending = {}
+    for name in names:
+        if name in context.data:
+            array = context.data[name]
+            if array is not None and not isinstance(array, np.ndarray):
+                pending[name] = array
+        elif not isinstance(getattr(context.eris, name, None), np.ndarray):
+            return False
+    if pending:
+        free = context.adc._parallel_backend._available_bytes(context.adc)
+        if sum(a.nbytes for a in pending.values()) > free * 0.1:
+            return False
+        for name, array in pending.items():
+            context.data[name] = np.asarray(array)
+    return True
+
+
+def _ee_batch_cost(context, names):
+    """Estimate one assignment including conjugates and intermediates."""
+    rank = max(len(context.signatures[name]) for name in names)
+    size = max(context.adc.nocc, context.adc.nvir)**rank
+    return 512 + 16 * (2 * len(names) + 4) * size
+
+
+def _accumulate_ee_batches(context, terms, target, signs, matrix, available,
+                           first=None):
+    adc = context.adc
+    # NumPy releases the GIL for these batched contractions. Calling the
+    # optional tensor backend from each thread can serialize the batches.
+    contract = (context.einsum if first is None else
+                partial(np.einsum, optimize=True))
     for term in terms:
         coefficient, equation, names = term
         if any(context.data.get(name, True) is None for name in names):
             continue
-        # Allow for complex conjugates, intermediates and mesh indices.
-        rank = max(len(context.signatures[name]) for name in names)
-        cost = 512 + 16 * (2 * len(names) + 4) * max(adc.nocc, adc.nvir)**rank
-        chunk = int(available // cost)
+        chunk = int(available // _ee_batch_cost(context, names))
         if chunk < 1 and not matrix:
             # Fix one external momentum assignment at a time.
             ka_by_ki, _, kconserv_r2 = adc._momentum_maps(context.kshift)
@@ -2717,7 +2860,7 @@ def accumulate_ee_terms(context, terms, target, *, signs=(1, -1),
         inputs, output = equation.split('->')
         batched = 'Z' + inputs.replace(',', ',Z') + '->Z' + output
         batches = _iter_ee_term_momentum_batches(
-            context, equation, names, chunk, matrix)
+            context, equation, names, chunk, matrix, first)
         for rows, momenta in batches:
             operands = []
             for name, labels, conj in zip(names, inputs.split(','), conjugate):
