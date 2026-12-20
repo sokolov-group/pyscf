@@ -459,7 +459,6 @@ def matvec(adc, M_ij=None, eris=None):
                 chnk_size = nocc
             a = 0
             temp_singles = np.zeros(ncvs)
-            temp_doubles = np.zeros((nvir,nvir,nvir))
             for p in range(0,ncvs,chnk_size):
                 if getattr(adc, 'with_df', None):
                     eris_ceee = dfadc.get_ovvv_df(
@@ -480,15 +479,16 @@ def matvec(adc, M_ij=None, eris=None):
                 temp_singles[a:a+k] += lib.einsum('abc,icab->i',
                                                   temp_1_evc, eris_ceee, optimize=True)
                 temp_doubles = lib.einsum('i,icab->cba',r1[a:a+k],eris_ceee,optimize=True)
-                s[s1:f1] += temp_singles
                 s[s2_ecc:f2_ecc] += lib.einsum('cba,kjcb->ajk',
                                                temp_doubles, t2_1_ccee, optimize=True).reshape(-1)
                 s[s2_ecv:f2_ecv] += lib.einsum('cba,kjcb->ajk',
                                                temp_doubles, t2_1_vcee, optimize=True).reshape(-1)
                 s[s2_evc:f2_evc] += lib.einsum('cba,kjcb->ajk',
                                                temp_doubles, t2_1_cvee, optimize=True).reshape(-1)
-                del eris_ceee, temp_singles, temp_doubles
+                del eris_ceee, temp_doubles
                 a += k
+            s[s1:f1] += temp_singles
+            del temp_singles
 
             # ADC(3) jka-i
             temp_1_c_a  = lib.einsum('I,lbIK->Kbl',r1,eris_oecc, optimize=True)
@@ -926,17 +926,109 @@ def renormalize_eigenvectors(adc, nroots=1):
 
 def get_properties(adc, nroots=1):
 
-    #Transition moments
-    T = adc.get_trans_moments()
+    if adc.method not in ("adc(2)", "adc(2)-x", "adc(3)"):
+        raise NotImplementedError(adc.method)
 
-    #Spectroscopic amplitudes
-    U = adc.renormalize_eigenvectors(nroots)
-    X = np.dot(T, U).reshape(-1, nroots)
+    method = adc.method
 
-    #Spectroscopic factors
-    P = 2.0*lib.einsum("pi,pi->i", X, X)
+    t2_1 = adc.t2[0][:]
+    if (adc.approx_trans_moments is False or adc.method == "adc(3)"):
+        t1_2 = adc.t1[0][:]
+    if (adc.method == "adc(2)-x" and adc.approx_trans_moments is False) or (adc.method == "adc(3)"):
+        t2_2 = adc.t2[1][:]
+    if (method == "adc(3)" and adc.approx_trans_moments is False):
+        t1_3 = adc.t1[1]
 
-    return P,X
+    nocc = adc._nocc
+    nvir = adc._nvir
+    ncvs = adc.ncvs
+    nval = nocc - ncvs
+    nmo = adc.nmo
+
+    n_singles = ncvs
+    n_doubles_ecc = nvir * ncvs * ncvs
+    n_doubles_ecv = nvir * ncvs * nval
+
+    s1 = 0
+    f1 = n_singles
+    s2_ecc = f1
+    f2_ecc = s2_ecc + n_doubles_ecc
+    s2_ecv = f2_ecc
+    f2_ecv = s2_ecv + n_doubles_ecv
+    s2_evc = f2_ecv
+    f2_evc = s2_evc + n_doubles_ecv
+
+    U = adc.renormalize_eigenvectors(nroots).reshape(-1, nroots)
+
+    # Spectroscopic amplitudes contracted directly per root
+    X = np.zeros((nmo, nroots))
+
+    for I in range(nroots):
+        U1 = U[s1:f1, I]
+        U2_ecc = U[s2_ecc:f2_ecc, I].reshape(nvir, ncvs, ncvs)
+        U2_ecv = U[s2_ecv:f2_ecv, I].reshape(nvir, ncvs, nval)
+        U2_evc = U[s2_evc:f2_evc, I].reshape(nvir, nval, ncvs)
+        U2_ecc_t = 2.0 * U2_ecc - U2_ecc.transpose(0, 2, 1)
+        U2_ecv_t = 2.0 * U2_ecv - U2_evc.transpose(0, 2, 1)
+        U2_evc_t = 2.0 * U2_evc - U2_ecv.transpose(0, 2, 1)
+
+        X_occ = X[:nocc, I]
+        X_vir = X[nocc:, I]
+
+        ######## ADC(2) 1h part ##########################################
+
+        t2_1_u = lib.einsum('ikdc,i->kdc', t2_1[:ncvs], U1, optimize=True)
+        X_occ[:ncvs] += U1
+        X_occ += 0.5 * lib.einsum('kjdc,kdc->j', t2_1, t2_1_u, optimize=True)
+        X_occ -= 0.5 * lib.einsum('kjcd,kdc->j', t2_1, t2_1_u, optimize=True)
+        X_occ -= 0.5 * lib.einsum('jkdc,kdc->j', t2_1, t2_1_u, optimize=True)
+
+        if (adc.approx_trans_moments is False or adc.method == "adc(3)"):
+            X_vir += np.dot(t1_2[:ncvs].T, U1)
+
+        ######## ADC(2) 2h-1p part #######################################
+
+        X_vir += lib.einsum('ijab,bji->a', t2_1[:ncvs, :ncvs], U2_ecc_t, optimize=True)
+        X_vir += lib.einsum('ijab,bji->a', t2_1[ncvs:, :ncvs], U2_ecv_t, optimize=True)
+        X_vir += lib.einsum('ijab,bji->a', t2_1[:ncvs, ncvs:], U2_evc_t, optimize=True)
+
+        ######## ADC(3) 2h-1p part #######################################
+
+        if (adc.method == "adc(2)-x" and adc.approx_trans_moments is False) or (adc.method == "adc(3)"):
+            X_vir += lib.einsum('ijab,bji->a', t2_2[:ncvs, :ncvs], U2_ecc_t, optimize=True)
+            X_vir += lib.einsum('ijab,bji->a', t2_2[ncvs:, :ncvs], U2_ecv_t, optimize=True)
+            X_vir += lib.einsum('ijab,bji->a', t2_2[:ncvs, ncvs:], U2_evc_t, optimize=True)
+
+        ######## ADC(3) 1h part ##########################################
+
+        if (method == "adc(3)"):
+            t2_2_u = lib.einsum('ikdc,i->kdc', t2_2[:ncvs], U1, optimize=True)
+            X_occ[:ncvs] += 0.5 * lib.einsum('kjdc,kdc->j', t2_1[:, :ncvs], t2_2_u, optimize=True)
+            X_occ[:ncvs] -= 0.5 * lib.einsum('kjcd,kdc->j', t2_1[:, :ncvs], t2_2_u, optimize=True)
+            X_occ[:ncvs] -= 0.5 * lib.einsum('jkdc,kdc->j', t2_1[:ncvs], t2_2_u, optimize=True)
+            X_occ[:ncvs] += 0.5 * lib.einsum('kjdc,kdc->j', t2_2[:, :ncvs], t2_1_u, optimize=True)
+            X_occ[:ncvs] -= 0.5 * lib.einsum('kjcd,kdc->j', t2_2[:, :ncvs], t2_1_u, optimize=True)
+            X_occ[:ncvs] -= 0.5 * lib.einsum('jkdc,kdc->j', t2_2[:ncvs], t2_1_u, optimize=True)
+
+            X_vir_adc3 = lib.einsum('kac,kc->a', t2_1_u, t1_2, optimize=True)
+            X_vir_adc3 -= 0.5 * lib.einsum('kca,kc->a', t2_1_u, t1_2, optimize=True)
+            if (adc.approx_trans_moments is False):
+                X_vir_adc3 += np.dot(t1_3[:ncvs].T, U1)
+            X_vir += X_vir_adc3
+            for orb in range(ncvs, nocc):
+                X_occ[orb] += X_vir_adc3[orb - nocc]
+            del t2_2_u
+
+        del t2_1_u, U2_ecc_t, U2_ecv_t, U2_evc_t
+
+    del t2_1
+    if (adc.method == "adc(2)-x" and adc.approx_trans_moments is False) or (adc.method == "adc(3)"):
+        del t2_2
+
+    # Spectroscopic factors
+    P = 2.0 * lib.einsum("pi,pi->i", X, X)
+
+    return P, X
 
 
 def analyze(myadc):
