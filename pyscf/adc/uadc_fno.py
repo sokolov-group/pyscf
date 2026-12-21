@@ -38,11 +38,24 @@ class UADC2FNO(uadc.UADC):
             Truncate the alpha and beta virtual spaces as natural-orbital pairs
             from the SVD of the singlet density, always keeping the virtual
             partners of the singly occupied orbitals. Default is False.
+        equal_nmo : bool
+            When True, equalize the total retained MO count across spins
+            (nocc_a + n_keep_a == nocc_b + n_keep_b) by keeping the next
+            highest-occupation natural orbitals of the smaller spin before
+            semicanonicalization and FNO-ADC(2) correction. Useful when
+            passing truncated MOs to external CC solvers requiring rectangular
+            (2, nao, nmo) mo_coeff arrays. Default is False.
+        degen_tol : float
+            Relative occupation gap tolerance for degeneracy-safe truncation
+            (e.g., 1e-3). When > 0, the cutoff is never placed between two
+            natural orbitals with |n[k-1] - n[k]| <= degen_tol * |n[k-1]|.
+            Default is 0.0 (disabled).
     '''
     _keys = uadc.UADC._keys | {'delta_e', 'delta_e_corr', 'e_can', 'v_can', 'e_corr_can',
                                'mo_energy', 'rdm1_ss', 'ref_state', 'trans_guess',
                                'p_can', 'p_ssfno', 'delta_e_qp', 'is_qp', 'if_osfno',
-                               'if_ref_qp', 'S_vir', 'w_guess_lost'}
+                               'if_ref_qp', 'S_vir', 'w_guess_lost',
+                               'equal_nmo', 'degen_tol'}
 
     def __init__(self, mf, frozen=0, mo_coeff=None, mo_occ=None, mo_energy=None, f_ov=None):
         super().__init__(mf, frozen, mo_coeff, mo_occ, mo_energy, f_ov)
@@ -60,6 +73,8 @@ class UADC2FNO(uadc.UADC):
         self.if_ref_qp = False
         self.trans_guess = False
         self.if_osfno = False
+        self.equal_nmo = False
+        self.degen_tol = 0.0
         self.S_vir = None
         self.w_guess_lost = None
         self.ovl_guess = None
@@ -327,6 +342,17 @@ class UADC2FNO(uadc.UADC):
         moeoccfrz0_b, moeocc_b, moevir_b, moevirfrz0_b = [mo_energy_b[m] for m in mask_b]
         orboccfrz0_b, orbocc_b, orbvir_b, orbvirfrz0_b = [mo_b_coeff[:,m] for m in mask_b]
 
+        def _snap_degen(occ, n_keep, tol):
+            if tol <= 0.0:
+                return n_keep
+            while 0 < n_keep < len(occ):
+                denom = max(abs(occ[n_keep - 1]), 1e-12)
+                if abs(occ[n_keep - 1] - occ[n_keep]) <= tol * denom:
+                    n_keep += 1
+                else:
+                    break
+            return n_keep
+
         if self.if_osfno:
             # Open-shell FNO, J. Chem. Phys. 152, 034105 (2020)
             ovlp_ao = self._scf.get_ovlp()
@@ -379,8 +405,15 @@ class UADC2FNO(uadc.UADC):
                             "Keeping one pair automatically.")
                 T[0] = True
 
-            idx = np.argsort(~T, kind='stable')
             n_keep = int(np.sum(T))
+            if self.degen_tol > 0.0 and n_keep < len(n):
+                n_keep_new = _snap_degen(n, n_keep, self.degen_tol)
+                if n_keep_new != n_keep:
+                    logger.info(self, "OSFNO make_fno adjusted n_keep (degen_tol=%g): %d -> %d",
+                                self.degen_tol, n_keep, n_keep_new)
+                    n_keep = n_keep_new
+                    T[:n_keep] = True
+            idx = np.argsort(~T, kind='stable')
 
             if nocc_a >= nocc_b:
                 V_trunc_a = V_a[:, idx]
@@ -427,6 +460,24 @@ class UADC2FNO(uadc.UADC):
 
             n_keep_a = int(np.sum(T_a))
             n_keep_b = int(np.sum(T_b))
+            n_keep_a0, n_keep_b0 = n_keep_a, n_keep_b
+            n_keep_a = _snap_degen(n_a, n_keep_a, self.degen_tol)
+            n_keep_b = _snap_degen(n_b, n_keep_b, self.degen_tol)
+            if self.equal_nmo:
+                while (nocc_a + n_keep_a) != (nocc_b + n_keep_b):
+                    n_tot = max(nocc_a + n_keep_a, nocc_b + n_keep_b)
+                    na_req = min(len(n_a), n_tot - nocc_a)
+                    nb_req = min(len(n_b), n_tot - nocc_b)
+                    if na_req == n_keep_a and nb_req == n_keep_b:
+                        break
+                    n_keep_a = _snap_degen(n_a, na_req, self.degen_tol)
+                    n_keep_b = _snap_degen(n_b, nb_req, self.degen_tol)
+            if (n_keep_a, n_keep_b) != (n_keep_a0, n_keep_b0):
+                logger.info(
+                    self, "make_fno adjusted n_keep (degen_tol=%g, equal_nmo=%s): "
+                    "(%d, %d) -> (%d, %d)",
+                    self.degen_tol, self.equal_nmo,
+                    n_keep_a0, n_keep_b0, n_keep_a, n_keep_b)
 
         F_can_a = np.diag(moevir_a)
         F_can_b = np.diag(moevir_b)
