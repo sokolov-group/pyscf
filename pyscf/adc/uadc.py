@@ -922,8 +922,21 @@ class UADC(lib.StreamObject):
                 self.mo_energy_b = mo_energy_b.copy()
                 self.mo_energy_hf = (self.mo_energy_a,self.mo_energy_b)
 
-        elif isinstance(mf, scf.rohf.ROHF) and f_ov is None:
-            raise ValueError("f_ov must be provided when mo_coeff is given for ROHF reference")
+        elif isinstance(mf, scf.rohf.ROHF):
+            if f_ov is None:
+                raise ValueError("f_ov must be provided when mo_coeff is given for ROHF reference")
+            if mo_energy is not None:
+                self.mo_energy_a = np.asarray(mo_energy[0]).copy()
+                self.mo_energy_b = np.asarray(mo_energy[1]).copy()
+                self.mo_energy_hf = (self.mo_energy_a, self.mo_energy_b)
+            elif frozen is None:
+                h1e = mf.get_hcore()
+                dm = scf.uhf.make_rdm1(mo_coeff, self.mo_occ)
+                vhf = scf.uhf.get_veff(mf.mol, dm)
+                (self.mo_energy_a, self.mo_energy_b) = [
+                    c.conj().T.dot(h1e + v).dot(c).diagonal().real
+                    for c, v in zip(mo_coeff, vhf)]
+                self.mo_energy_hf = (self.mo_energy_a, self.mo_energy_b)
 
         self.mo_coeff = mo_coeff
         self.mo_coeff_hf = mo_coeff
@@ -1029,9 +1042,15 @@ class UADC(lib.StreamObject):
 
         # Diagonalize occ-occ block
         evals_oo, evecs_oo = np.linalg.eigh(f[:nocc, :nocc])
+        for j in range(evecs_oo.shape[1]):
+            if evecs_oo[np.argmax(np.abs(evecs_oo[:, j])), j] < 0:
+                evecs_oo[:, j] *= -1.0
 
         # Diagonalize virt-virt block
         evals_vv, evecs_vv = np.linalg.eigh(f[nocc:, nocc:])
+        for j in range(evecs_vv.shape[1]):
+            if evecs_vv[np.argmax(np.abs(evecs_vv[:, j])), j] < 0:
+                evecs_vv[:, j] *= -1.0
 
         evals = np.hstack((evals_oo, evals_vv))
 
