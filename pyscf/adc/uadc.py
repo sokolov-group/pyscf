@@ -149,14 +149,30 @@ def kernel(adc, nroots=1, guess=None, eris=None, verbose=None):
     imds = adc.get_imds(eris)
     matvec, diag = adc.gen_matvec(imds, eris)
 
+    sym_mask = None
+    if getattr(adc, 'wfnsym', None) is not None and adc.mol.symmetry:
+        sym_mask = adc.get_sym_mask(adc.wfnsym)
+        if int(np.sum(sym_mask)) < nroots:
+            raise ValueError(f"wfnsym={adc.wfnsym!r} has only {int(np.sum(sym_mask))} "
+                             f"symmetry-allowed configurations (< nroots={nroots})")
+        diag_eff = np.where(sym_mask, diag, 1e12)
+        _matvec_raw = matvec
+        def matvec(x):
+            return np.where(sym_mask, _matvec_raw(np.where(sym_mask, x, 0.0)), 0.0)
+    else:
+        diag_eff = diag
+
     if guess is None:
-        guess = adc.get_init_guess(nroots, diag, ascending = True)
+        guess = adc.get_init_guess(nroots, diag_eff, ascending = True)
     elif isinstance(guess, str) and guess == "cis" and adc.method_type == "ee":
-        guess = adc.get_init_guess(nroots, diag, ascending = True, type="cis", eris=eris)
+        guess = adc.get_init_guess(nroots, diag_eff, ascending = True, type="cis", eris=eris)
     elif isinstance(guess, (np.ndarray, list)):
-        guess = adc.get_init_guess(nroots, diag, ascending = True, type = "read", ini = guess)
+        guess = adc.get_init_guess(nroots, diag_eff, ascending = True, type = "read", ini = guess)
     else:
         raise NotImplementedError("Guess type not implemented")
+
+    if sym_mask is not None:
+        guess = [np.where(sym_mask, g, 0.0) for g in guess]
 
     pick = None
     if adc.pick is True or (isinstance(adc.pick, str) and adc.pick.lower() == 'overlap'):
@@ -166,7 +182,7 @@ def kernel(adc, nroots=1, guess=None, eris=None, verbose=None):
 
     conv, adc.E, U = lib.linalg_helper.davidson1(
         lambda xs : [matvec(x) for x in xs],
-        guess, diag, nroots=nroots, verbose=log, tol=adc.conv_tol, max_memory=adc.max_memory,
+        guess, diag_eff, nroots=nroots, verbose=log, tol=adc.conv_tol, max_memory=adc.max_memory,
         max_cycle=adc.max_cycle, max_space=adc.max_space, tol_residual=adc.tol_residual,
         pick=pick)
 
@@ -839,7 +855,7 @@ class UADC(lib.StreamObject):
         'compute_spin_square', 'f_ov',
         'nocc_a', 'nocc_b', 'nvir_a', 'nvir_b',
         'if_heri_eris', 'if_naf', 'thresh_naf', 'naux', 'eris',
-        'pick', 'ovl_guess'
+        'pick', 'ovl_guess', 'wfnsym'
     }
 
     def __init__(self, mf, frozen=None, mo_coeff=None, mo_occ=None, mo_energy=None, f_ov=None):
@@ -896,7 +912,7 @@ class UADC(lib.StreamObject):
                 logger.info(mf, "\nSemicanonicalizing the orbitals...")
 
                 if_canonical = True
-                mo_a = mo_coeff.copy()
+                mo_a = mo_coeff
                 nalpha, nbeta = mf.mol.nelec
 
                 h1e = mf.get_hcore()
@@ -972,7 +988,16 @@ class UADC(lib.StreamObject):
             occ_a = maskocc_a & mask_a
             occ_b = maskocc_b & mask_b
             self._nocc = (int(occ_a.sum()), int(occ_b.sum()))
-            self.mo_coeff = (self.mo_coeff[0][:,mask_a], self.mo_coeff[1][:,mask_b])
+            # Preserve .orbsym lost when slicing NPArrayWithTag (see hf_symm/uhf_symm).
+            ca, cb = self.mo_coeff
+            sym_a, sym_b = getattr(ca, 'orbsym', None), getattr(cb, 'orbsym', None)
+            ca, cb = ca[:, mask_a], cb[:, mask_b]
+            if self.mol.symmetry:
+                if sym_a is not None:
+                    ca = lib.tag_array(ca, orbsym=np.asarray(sym_a)[mask_a])
+                if sym_b is not None:
+                    cb = lib.tag_array(cb, orbsym=np.asarray(sym_b)[mask_b])
+            self.mo_coeff = (ca, cb)
             if (self.mo_coeff_hf is self._scf.mo_coeff and self._scf.converged) or \
                     (isinstance(self._scf, scf.rohf.ROHF) and if_canonical):
                 self.mo_energy_a = self.mo_energy_a[mask_a]
@@ -1020,6 +1045,8 @@ class UADC(lib.StreamObject):
         self.X = (None,)
 
         self.compute_spin_square = False
+        # Excitation-operator irrep (Gamma_ex x Gamma_ref); matches tdscf convention
+        self.wfnsym = None
 
         dip_ints = -self.mol.intor('int1e_r',comp=3)
         self.dip_mom = [lib.einsum('xpq,pi,qj->xij', dip_ints, c, c)
@@ -1039,6 +1066,40 @@ class UADC(lib.StreamObject):
 
 
     def semi_canonicalize_orbitals(self, f, nocc, C):
+        if self.mol.symmetry:
+            from pyscf.scf import hf_symm
+            orbsym_full = np.asarray(hf_symm.get_orbsym(self.mol, C))
+            ir_ids = orbsym_full
+            keep_tag = True
+            if self.mol.groupname in ('Coov', 'Dooh'):
+                off_oo = np.max(np.abs(f[:nocc, :nocc] * (orbsym_full[:nocc, None] != orbsym_full[None, :nocc]))) if nocc > 1 else 0.0
+                nvir = f.shape[0] - nocc
+                off_vv = np.max(np.abs(f[nocc:, nocc:] * (orbsym_full[nocc:, None] != orbsym_full[None, nocc:]))) if nvir > 1 else 0.0
+                if max(off_oo, off_vv) > 1e-10:
+                    ir_ids = orbsym_full % 10
+                    keep_tag = False
+            evals = np.zeros(f.shape[0])
+            U = np.zeros_like(f)
+            for sl in (slice(0, nocc), slice(nocc, f.shape[0])):
+                ir_sl = ir_ids[sl]
+                offset = sl.start
+                for ir in np.unique(ir_sl):
+                    p = offset + np.where(ir_sl == ir)[0]
+                    ev, uv = np.linalg.eigh(f[np.ix_(p, p)])
+                    for j in range(uv.shape[1]):
+                        if uv[np.argmax(np.abs(uv[:, j])), j] < 0:
+                            uv[:, j] *= -1.0
+                    evals[p] = ev
+                    U[np.ix_(p, p)] = uv
+            perm = np.hstack((np.argsort(evals[:nocc]), nocc + np.argsort(evals[nocc:])))
+            evals = evals[perm]
+            U = U[:, perm]
+            C = np.dot(C, U)
+            if keep_tag:
+                C = lib.tag_array(C, orbsym=orbsym_full[perm])
+            transform_f = np.dot(U.T, np.dot(f, U))
+            f_ov = transform_f[:nocc, nocc:].copy()
+            return C, evals, f_ov, transform_f
 
         # Diagonalize occ-occ block
         evals_oo, evecs_oo = np.linalg.eigh(f[:nocc, :nocc])

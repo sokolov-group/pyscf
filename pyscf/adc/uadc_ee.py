@@ -25171,6 +25171,7 @@ class UADCEE(uadc.UADC):
         self.frozen = adc.frozen
         self.mo_occ = adc.mo_occ
         self.compute_spin_square = adc.compute_spin_square
+        self.wfnsym = getattr(adc, 'wfnsym', None)
         self.dip_mom = adc.dip_mom
         self.dip_mom_nuc = adc.dip_mom_nuc
 
@@ -25186,6 +25187,26 @@ class UADCEE(uadc.UADC):
 
     analyze_spec_factor = analyze_spec_factor
     analyze = analyze
+
+    def get_sym_mask(self, wfnsym):
+        """Mask of 1h1p+2h2p EE amplitudes with excitation irrep wfnsym (D2h subgroup)."""
+        ir_id = (symm.irrep_name2id(self.mol.groupname, wfnsym)
+                 if isinstance(wfnsym, str) else int(wfnsym)) % 10
+        s_ao = self._scf.get_ovlp()
+        sym_a = np.asarray(hf_symm.get_orbsym(self.mol, self.mo_coeff[0], s=s_ao)) % 10
+        sym_b = np.asarray(hf_symm.get_orbsym(self.mol, self.mo_coeff[1], s=s_ao)) % 10
+        oa, va = sym_a[:self.nocc_a], sym_a[self.nocc_a:]
+        ob, vb = sym_b[:self.nocc_b], sym_b[self.nocc_b:]
+        ij_a, ij_b = np.tril_indices(self.nocc_a, k=-1), np.tril_indices(self.nocc_b, k=-1)
+        ab_a, ab_b = np.tril_indices(self.nvir_a, k=-1), np.tril_indices(self.nvir_b, k=-1)
+
+        dp = symm.direct_prod
+        m_a = (dp(oa, va) == ir_id).ravel()
+        m_b = (dp(ob, vb) == ir_id).ravel()
+        m_aaaa = (dp(oa[ij_a[0]] ^ oa[ij_a[1]], va[ab_a[0]] ^ va[ab_a[1]]) == ir_id).ravel()
+        m_abab = (dp(dp(oa, ob).ravel(), dp(va, vb).ravel()) == ir_id).ravel()
+        m_bbbb = (dp(ob[ij_b[0]] ^ ob[ij_b[1]], vb[ab_b[0]] ^ vb[ab_b[1]]) == ir_id).ravel()
+        return np.concatenate((m_a, m_b, m_aaaa, m_abab, m_bbbb))
 
     def get_init_guess(self, nroots=1, diag=None, ascending=True, type=None, eris=None, ini=None):
         def der_sig(s_aa,f_aa,s_bb,f_bb,dim,M_ia_jb_a,M_ia_jb_b,M_aabb):

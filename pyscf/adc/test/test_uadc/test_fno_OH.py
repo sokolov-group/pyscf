@@ -20,6 +20,7 @@ import unittest
 import numpy as np
 from pyscf import gto
 from pyscf import scf
+from pyscf import symm
 from pyscf import adc
 from pyscf.adc.uadc_ea import get_spin_square as get_spin_square_ea
 from pyscf.adc.uadc_ee import get_spin_square as get_spin_square_ee
@@ -227,6 +228,47 @@ class KnownValues(unittest.TestCase):
                 reduced.method = 'adc(2)'
                 reduced.kernel_gs()
                 self.assertAlmostEqual(natural.correct_corr(reduced.e_corr), canonical.e_corr, places=9)
+
+    def test_safno_ee_symmetry(self):
+        # Symmetry-preserving SA-FNO and per-irrep wfnsym EE-UADC on OH (C2v).
+        mol_sym = gto.M(atom='O 0 0 0; H 0 0 0.9697', basis='cc-pvdz',
+                        spin=1, symmetry='C2v', verbose=0)
+        mf_sym = scf.ROHF(mol_sym).set(conv_tol=1e-12)
+        mf_sym.irrep_nelec = {'A1': (3, 3), 'B1': (1, 1), 'B2': (1, 0)}
+        mf_sym.kernel()
+        self.assertTrue(mf_sym.converged)
+
+        nroots = {'A1': 1, 'A2': 1, 'B1': 1, 'B2': 1}
+        ADCFG = adc.ADC2FNO(mf_sym, frozen=(1, 1)).set(
+            verbose=0, method_type='ee', ref_state=[1, 2, 3, 4],
+            trans_guess=True, equal_nmo=True, degen_tol=1e-3)
+        ADCFG.kernel(nroots=nroots, thresh=1e-3)
+
+        self.assertEqual(ADCFG.root_irreps, ['A1', 'A2', 'B1', 'B2'])
+        ovlp = mf_sym.get_ovlp()
+        for coeff in ADCFG.mo_coeff:
+            orbsym = symm.label_orb_symm(
+                mol_sym, mol_sym.irrep_id, mol_sym.symm_orb, coeff, s=ovlp, check=True)
+            np.testing.assert_array_equal(coeff.orbsym, orbsym)
+        mask_a, mask_b = ADCFG.get_frozen_mask()
+        self.assertEqual(int(np.sum(mask_a)), int(np.sum(mask_b)))
+
+        # Per-irrep UADC(2) in the truncated FNO basis recovers canonical ADC(2) via delta_e.
+        pos = 0
+        for ir, nr in nroots.items():
+            myadc = adc.UADC(mf_sym, ADCFG.frozen, ADCFG.mo_coeff,
+                             mo_energy=ADCFG.mo_energy, f_ov=ADCFG.f_ov)
+            myadc.verbose = 0
+            myadc.method = 'adc(2)'
+            myadc.method_type = 'ee'
+            myadc.wfnsym = ir
+            np.testing.assert_array_equal(myadc.mo_coeff[0].orbsym, ADCFG.mo_coeff[0].orbsym[mask_a])
+            np.testing.assert_array_equal(myadc.mo_coeff[1].orbsym, ADCFG.mo_coeff[1].orbsym[mask_b])
+            e_ir, _, _, _ = myadc.kernel(nroots=nr, guess=ADCFG.v_ssfno[:, pos:pos + nr])
+            np.testing.assert_allclose(
+                np.atleast_1d(e_ir) + ADCFG.delta_e[pos:pos + nr],
+                ADCFG.e_can[pos:pos + nr], atol=1e-7)
+            pos += nr
 
 
 if __name__ == "__main__":

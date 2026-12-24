@@ -148,3 +148,44 @@ print("SA-FNO-EE-UADC(3) excitation energies (eV) are")
 print(ADCFG.correct(e)*27.2114)
 print("with <S^2> values")
 print(spin)
+
+#7. Point-group symmetry support: symmetry-preserving SA-FNO and per-irrep EE-UADC
+
+# When mol.symmetry is enabled, ROHF semicanonicalization and ADC2FNO virtual
+# truncation/semicanonicalization are block-diagonalized per irrep so the
+# truncated FNO orbitals remain strictly symmetry-pure (tagged with .orbsym).
+# For EE-UADC, nroots can be passed as an {irrep: count} dictionary (or a
+# single irrep can be selected via wfnsym) so each Abelian excitation
+# symmetry block is solved independently while reusing ERIs across irreps.
+mol_sym = gto.M(atom='H 0 0 0; O 0 0 0.8', basis='ccpvtz', spin=1, symmetry='C2v')
+mol_sym.verbose = 5
+mf_sym = scf.ROHF(mol_sym).set(verbose=1)
+mf_sym.irrep_nelec = {'A1': (3, 3), 'B1': (1, 1), 'B2': (1, 0)}
+mf_sym.run()
+
+nroots_irrep = {'A1': 1, 'A2': 1, 'B1': 1, 'B2': 1}
+ADCFG = adc.ADC2FNO(mf_sym, frozen=(1, 1)).set(
+    verbose=5, method_type='ee', ref_state=[1, 2, 3, 4], trans_guess=True)
+ADCFG.kernel(nroots=nroots_irrep, thresh=1e-4)
+print("SA-FNO root irreps:", ADCFG.root_irreps)
+print("Truncated alpha MO orbsym:", ADCFG.mo_coeff[0].orbsym)
+
+# Solve higher-level UADC(3) per irrep using wfnsym and the projected FNO guess
+myadc = adc.UADC(mf_sym, ADCFG.frozen, ADCFG.mo_coeff,
+                 mo_energy=ADCFG.mo_energy, f_ov=ADCFG.f_ov)
+myadc.method = "adc(3)"
+myadc.method_type = "ee"
+myadc.if_heri_eris = True
+pos = 0
+eris_fno = None
+for ir, nr in nroots_irrep.items():
+    myadc.wfnsym = ir
+    g_ir = ADCFG.v_ssfno[:, pos:pos + nr]
+    if eris_fno is None:
+        e_ir, v_ir, p_ir, x_ir = myadc.kernel(nroots=nr, guess=g_ir)
+        eris_fno = myadc.eris
+    else:
+        e_ir, v_ir, p_ir, x_ir, _ = myadc.ee_adc(nroots=nr, guess=g_ir, eris=eris_fno)
+    e_corr_ir = (e_ir + ADCFG.delta_e[pos:pos + nr]) * 27.2114
+    print(f"SA-FNO-EE-UADC(3) {ir} excitation energies (eV):", e_corr_ir)
+    pos += nr

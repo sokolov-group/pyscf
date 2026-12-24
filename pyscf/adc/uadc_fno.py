@@ -25,6 +25,7 @@ from pyscf.adc import uadc
 from pyscf import __config__
 from pyscf import df
 from pyscf import scf
+from pyscf.scf import hf_symm
 from pyscf.data.nist import HARTREE2EV
 
 class UADC2FNO(uadc.UADC):
@@ -55,7 +56,7 @@ class UADC2FNO(uadc.UADC):
                                'mo_energy', 'rdm1_ss', 'ref_state', 'trans_guess',
                                'p_can', 'p_ssfno', 'delta_e_qp', 'is_qp', 'if_osfno',
                                'if_ref_qp', 'S_vir', 'w_guess_lost',
-                               'equal_nmo', 'degen_tol'}
+                               'equal_nmo', 'degen_tol', 'root_irreps'}
 
     def __init__(self, mf, frozen=0, mo_coeff=None, mo_occ=None, mo_energy=None, f_ov=None):
         super().__init__(mf, frozen, mo_coeff, mo_occ, mo_energy, f_ov)
@@ -78,6 +79,7 @@ class UADC2FNO(uadc.UADC):
         self.S_vir = None
         self.w_guess_lost = None
         self.ovl_guess = None
+        self.root_irreps = None
 
     @staticmethod
     def _unpack_pairs(cblk, n):
@@ -221,12 +223,18 @@ class UADC2FNO(uadc.UADC):
     def kernel(self, nroots=1, guess=None, eris=None, thresh = 1e-4, pct_occ=None, nvir_act=None):
         cput0 = (logger.process_clock(), logger.perf_counter())
         log = logger.Logger(self.stdout, self.verbose)
+        if isinstance(nroots, dict):
+            nroots_tot = sum(nr for nr in nroots.values() if nr > 0)
+            if nroots_tot <= 0:
+                raise ValueError("nroots dict must request at least one root")
+        else:
+            nroots_tot = nroots
         if self.ref_state is None or self.ref_state == 0:
             logger.info(self,"Do fno adc calculation")
-        elif isinstance(self.ref_state, int) and 0<self.ref_state<=nroots:
+        elif isinstance(self.ref_state, int) and 0<self.ref_state<=nroots_tot:
             logger.info(self,f"Do ss-fno adc calculation, the specic state is {self.ref_state}")
         elif isinstance(self.ref_state, (list, tuple)) and len(self.ref_state) > 0 and \
-                all(isinstance(s, (int, np.integer)) and 0 < s <= nroots for s in self.ref_state):
+                all(isinstance(s, (int, np.integer)) and 0 < s <= nroots_tot for s in self.ref_state):
             logger.info(self, f"Do sa-fno adc calculation, the specic states are {list(self.ref_state)}")
         else:
             raise ValueError("ref_state should be an int or a non-empty list of ints in [1,nroots]")
@@ -251,6 +259,14 @@ class UADC2FNO(uadc.UADC):
 
         log.timer('es FNO', *cput0)
 
+    @staticmethod
+    def _slice_irrep_guess(guess, ir, pos, nr):
+        if isinstance(guess, np.ndarray):
+            return guess[:, pos:pos + nr]
+        if isinstance(guess, dict):
+            return guess.get(ir)
+        return guess
+
     def compute_correction(self, mf, nroots=None, eris=None, guess=None, if_gs=False):
         adc_ssfno = uadc.UADC(mf, self.frozen, self.mo_coeff, mo_energy = self.mo_energy, f_ov = self.f_ov).set(
                                                         verbose = self.verbose,
@@ -260,10 +276,39 @@ class UADC2FNO(uadc.UADC):
                                                         if_heri_eris = self.if_heri_eris,ncvs = self.ncvs,
                                                         approx_trans_moments = self.approx_trans_moments,
                                                         conv_tol = self.conv_tol,tol_residual = self.tol_residual,
-                                                        max_space = self.max_space, max_cycle = self.max_cycle)
+                                                        max_space = self.max_space, max_cycle = self.max_cycle,
+                                                        wfnsym = self.wfnsym)
         adc_ssfno.pick = self.pick
         if if_gs:
             _,_,_ = adc_ssfno.kernel_gs(eris)
+        elif isinstance(nroots, dict):
+            e_list, v_list, p_list = [], [], []
+            pos = 0
+            eris_fno = eris
+            adc_ssfno.if_heri_eris = True
+            for ir, nr in nroots.items():
+                if nr <= 0:
+                    continue
+                g_ir = self._slice_irrep_guess(guess, ir, pos, nr)
+                adc_ssfno.wfnsym = ir
+                if pos == 0:
+                    e_ir, v_ir, p_ir, _ = adc_ssfno.kernel(nr, g_ir, eris_fno)
+                    eris_fno = adc_ssfno.eris
+                else:
+                    e_ir, v_ir, p_ir, _, _ = adc_ssfno.ee_adc(nr, g_ir, eris_fno)
+                e_list.append(np.atleast_1d(e_ir))
+                v_list.append(v_ir.reshape(-1, nr))
+                if p_ir is not None:
+                    p_list.append(np.atleast_1d(p_ir))
+                pos += nr
+            adc_ssfno.wfnsym = self.wfnsym
+            adc_ssfno.if_heri_eris = self.if_heri_eris
+            if not self.if_heri_eris:
+                adc_ssfno.eris = None
+            self.e_ssfno = np.concatenate(e_list)
+            self.v_ssfno = np.hstack(v_list)
+            self.p_ssfno = np.concatenate(p_list) if p_list else None
+            self.delta_e = self.e_can - self.e_ssfno
         else:
             self.e_ssfno,self.v_ssfno,self.p_ssfno,_ = adc_ssfno.kernel(nroots,guess,eris)
             self.ovl_guess = adc_ssfno.ovl_guess
@@ -292,10 +337,54 @@ class UADC2FNO(uadc.UADC):
         self.if_heri_eris = False
         pick_tmp = self.pick
         self.pick = None
+        rdm1_es = None
         if if_gs:
             _,_,_ = uadc.UADC.kernel_gs(self)
+        elif isinstance(nroots, dict):
+            if not self.mol.symmetry:
+                raise ValueError("dict nroots requires mol.symmetry to be enabled")
+            if self.method_type.lower() != 'ee':
+                raise NotImplementedError("dict nroots is currently supported only for EE-ADC")
+            wfnsym_tmp = self.wfnsym
+            e_list, v_list, p_list, root_irreps = [], [], [], []
+            need_es_rdm1 = self.ref_state is not None and self.ref_state != 0
+            rdm1_es_a_all, rdm1_es_b_all = [], []
+            pos = 0
+            eris_can = None
+            self.if_heri_eris = True
+            for ir, nr in nroots.items():
+                if nr <= 0:
+                    continue
+                g_ir = self._slice_irrep_guess(guess, ir, pos, nr)
+                self.wfnsym = ir
+                if pos == 0:
+                    e_ir, v_ir, p_ir, _ = uadc.UADC.kernel(self, nr, g_ir)
+                    eris_can = self.eris
+                else:
+                    e_ir, v_ir, p_ir, _, adc_es = self.ee_adc(nr, g_ir, eris_can)
+                    self._adc_es = adc_es
+                e_list.append(np.atleast_1d(e_ir))
+                v_list.append(v_ir.reshape(-1, nr))
+                if p_ir is not None:
+                    p_list.append(np.atleast_1d(p_ir))
+                root_irreps.extend([ir] * nr)
+                if need_es_rdm1:
+                    r_a, r_b = self.make_rdm1(ao_repr=self.if_osfno)
+                    rdm1_es_a_all.extend(r_a)
+                    rdm1_es_b_all.extend(r_b)
+                pos += nr
+            self.wfnsym = wfnsym_tmp
+            self.eris = None
+            self.e_can = np.concatenate(e_list)
+            self.v_can = np.hstack(v_list)
+            self.p_can = np.concatenate(p_list) if p_list else None
+            self.root_irreps = root_irreps
+            if need_es_rdm1:
+                rdm1_es = (rdm1_es_a_all, rdm1_es_b_all)
         else:
             self.e_can,self.v_can,self.p_can,_ = uadc.UADC.kernel(self,nroots,guess)
+            self.root_irreps = ([self.wfnsym] * nroots
+                                if self.wfnsym is not None else None)
         self.pick = pick_tmp
         self.if_heri_eris = heri_tmp
         rdm1_gs = self.make_ref_rdm1(ao_repr=self.if_osfno)
@@ -303,7 +392,8 @@ class UADC2FNO(uadc.UADC):
         if self.ref_state is not None and self.ref_state != 0:
             rdm1_gs_a = rdm1_gs[0]
             rdm1_gs_b = rdm1_gs[1]
-            rdm1_es = self.make_rdm1(ao_repr=self.if_osfno)
+            if rdm1_es is None:
+                rdm1_es = self.make_rdm1(ao_repr=self.if_osfno)
             if isinstance(self.ref_state, (list, tuple, np.ndarray)):
                 if self.if_ref_qp and self.method_type in ('ip', 'ea'):
                     qp_idx = np.where(self.p_can > self.is_qp)[0]
@@ -352,6 +442,25 @@ class UADC2FNO(uadc.UADC):
                 else:
                     break
             return n_keep
+
+        def _block_eigh(mat, ir_ids, descending=False):
+            evals = np.empty(mat.shape[0])
+            evecs = np.zeros_like(mat)
+            for ir in np.unique(ir_ids):
+                idx_ir = np.where(ir_ids == ir)[0]
+                ev, uv = np.linalg.eigh(mat[np.ix_(idx_ir, idx_ir)])
+                evals[idx_ir] = ev
+                evecs[np.ix_(idx_ir, idx_ir)] = uv
+            order = np.argsort(evals)[::-1] if descending else np.argsort(evals)
+            return evals[order], evecs[:, order], order
+
+        use_sym = bool(self.mol.symmetry) and not self.if_osfno
+        if use_sym:
+            s_ao = self._scf.get_ovlp()
+            orbsym_a = np.asarray(hf_symm.get_orbsym(self.mol, mo_a_coeff, s=s_ao))
+            orbsym_b = np.asarray(hf_symm.get_orbsym(self.mol, mo_b_coeff, s=s_ao))
+            sym_occfrz0_a, sym_occ_a, sym_vir_a, sym_virfrz0_a = [orbsym_a[m] for m in mask_a]
+            sym_occfrz0_b, sym_occ_b, sym_vir_b, sym_virfrz0_b = [orbsym_b[m] for m in mask_b]
 
         if self.if_osfno:
             # Open-shell FNO, J. Chem. Phys. 152, 034105 (2020)
@@ -428,13 +537,21 @@ class UADC2FNO(uadc.UADC):
 
         else:
             vir_a, vir_b = mask_a[2], mask_b[2]
-            n_a, V_a = np.linalg.eigh(rdm1_ss_a[np.ix_(vir_a, vir_a)])
-            idx = np.argsort(n_a)[::-1]
-            n_a, V_trunc_a = n_a[idx], V_a[:, idx]
+            if use_sym:
+                n_a, V_trunc_a, ord_a = _block_eigh(
+                    rdm1_ss_a[np.ix_(vir_a, vir_a)], sym_vir_a, descending=True)
+                sym_no_a = sym_vir_a[ord_a]
+                n_b, V_trunc_b, ord_b = _block_eigh(
+                    rdm1_ss_b[np.ix_(vir_b, vir_b)], sym_vir_b, descending=True)
+                sym_no_b = sym_vir_b[ord_b]
+            else:
+                n_a, V_a = np.linalg.eigh(rdm1_ss_a[np.ix_(vir_a, vir_a)])
+                idx = np.argsort(n_a)[::-1]
+                n_a, V_trunc_a = n_a[idx], V_a[:, idx]
 
-            n_b, V_b = np.linalg.eigh(rdm1_ss_b[np.ix_(vir_b, vir_b)])
-            idx = np.argsort(n_b)[::-1]
-            n_b, V_trunc_b = n_b[idx], V_b[:, idx]
+                n_b, V_b = np.linalg.eigh(rdm1_ss_b[np.ix_(vir_b, vir_b)])
+                idx = np.argsort(n_b)[::-1]
+                n_b, V_trunc_b = n_b[idx], V_b[:, idx]
 
             if nvir_act is None:
                 if pct_occ is None:
@@ -483,8 +600,18 @@ class UADC2FNO(uadc.UADC):
         F_can_b = np.diag(moevir_b)
         F_trunc_a = V_trunc_a.T.dot(F_can_a).dot(V_trunc_a)
         F_trunc_b = V_trunc_b.T.dot(F_can_b).dot(V_trunc_b)
-        e_trunc_a, Z_trunc_a = np.linalg.eigh(F_trunc_a[:n_keep_a, :n_keep_a])
-        e_trunc_b, Z_trunc_b = np.linalg.eigh(F_trunc_b[:n_keep_b, :n_keep_b])
+        if use_sym:
+            e_trunc_a, Z_trunc_a, zord_a = _block_eigh(
+                F_trunc_a[:n_keep_a, :n_keep_a], sym_no_a[:n_keep_a], descending=False)
+            e_trunc_b, Z_trunc_b, zord_b = _block_eigh(
+                F_trunc_b[:n_keep_b, :n_keep_b], sym_no_b[:n_keep_b], descending=False)
+            sym_vir_act_a = sym_no_a[:n_keep_a][zord_a]
+            sym_vir_act_b = sym_no_b[:n_keep_b][zord_b]
+            sym_vir_fro_a = sym_no_a[n_keep_a:]
+            sym_vir_fro_b = sym_no_b[n_keep_b:]
+        else:
+            e_trunc_a, Z_trunc_a = np.linalg.eigh(F_trunc_a[:n_keep_a, :n_keep_a])
+            e_trunc_b, Z_trunc_b = np.linalg.eigh(F_trunc_b[:n_keep_b, :n_keep_b])
         e_fro_a = np.diagonal(F_trunc_a[n_keep_a:, n_keep_a:]).copy()
         e_fro_b = np.diagonal(F_trunc_b[n_keep_b:, n_keep_b:]).copy()
 
@@ -510,6 +637,12 @@ class UADC2FNO(uadc.UADC):
         nocc_loc_b = np.cumsum([0]+[x.shape[1] for x in no_comp_b]).astype(int)
         no_frozen_b = np.hstack((np.arange(nocc_loc_b[0], nocc_loc_b[1]),
                                 np.arange(nocc_loc_b[3], nocc_loc_b[5]))).astype(int)
+
+        if use_sym:
+            no_coeff_a = lib.tag_array(no_coeff_a, orbsym=np.hstack(
+                (sym_occfrz0_a, sym_occ_a, sym_vir_act_a, sym_vir_fro_a, sym_virfrz0_a)))
+            no_coeff_b = lib.tag_array(no_coeff_b, orbsym=np.hstack(
+                (sym_occfrz0_b, sym_occ_b, sym_vir_act_b, sym_vir_fro_b, sym_virfrz0_b)))
 
         no_coeff = (no_coeff_a,no_coeff_b)
         no_energy = (no_energy_a,no_energy_b)
