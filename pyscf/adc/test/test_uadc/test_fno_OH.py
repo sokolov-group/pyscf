@@ -270,6 +270,69 @@ class KnownValues(unittest.TestCase):
                 ADCFG.e_can[pos:pos + nr], atol=1e-7)
             pos += nr
 
+    def test_safno_ip_ea_symmetry(self):
+        # Symmetry-preserving SA-FNO and wfnsym IP/EA-UADC on OH (C2v, SOMO in B2).
+        mol_sym = gto.M(atom='O 0 0 0; H 0 0 0.9697', basis='aug-cc-pvdz',
+                        spin=1, symmetry='C2v', verbose=0)
+        mf_sym = scf.ROHF(mol_sym).set(conv_tol=1e-12)
+        mf_sym.irrep_nelec = {'A1': (3, 3), 'B1': (1, 1), 'B2': (1, 0)}
+        mf_sym.kernel()
+        self.assertTrue(mf_sym.converged)
+        ovlp = mf_sym.get_ovlp()
+
+        # 1. Scalar wfnsym='B2' EA targets the bound OH- (1A1) state and matches unmasked EA-UADC(2).
+        adc_ref = adc.UADC(mf_sym, frozen=(1, 1)).set(verbose=0, method='adc(2)', method_type='ea')
+        e_ref, _, _, _ = adc_ref.kernel(nroots=3)
+
+        adcfg_ea = adc.ADC2FNO(mf_sym, frozen=(1, 1)).set(
+            verbose=0, method_type='ea', ref_state=[1], trans_guess=True, pick=True)
+        adcfg_ea.wfnsym = 'B2'
+        adcfg_ea.kernel(nroots=1, thresh=1e-3)
+        self.assertEqual(adcfg_ea.root_irreps, ['B2'])
+        np.testing.assert_allclose(adcfg_ea.e_can[0], e_ref[0], atol=1e-7)
+        myadc_ea = adc.UADC(mf_sym, adcfg_ea.frozen, adcfg_ea.mo_coeff,
+                            mo_energy=adcfg_ea.mo_energy, f_ov=adcfg_ea.f_ov).set(
+            verbose=0, method='adc(2)', method_type='ea', wfnsym='B2', pick=True)
+        e_ea, v_ea, _, _ = myadc_ea.kernel(nroots=1, guess=adcfg_ea.v_ssfno)
+        myadc_ea.analyze()
+        np.testing.assert_allclose(adcfg_ea.correct(e_ea), adcfg_ea.e_can, atol=1e-7)
+        mask_ea = myadc_ea._adc_es.get_sym_mask('B2')
+        self.assertAlmostEqual(float(np.linalg.norm(v_ea[~mask_ea])), 0.0, places=12)
+
+        # 2. Dict nroots across irreps for both IP and EA (also checked against unmasked ADC(2)).
+        for mt, nroots in (('ip', {'A1': 1, 'B1': 1, 'B2': 1}),
+                           ('ea', {'A1': 1, 'B1': 1, 'B2': 1})):
+            ref = adc.UADC(mf_sym, frozen=(1, 1)).set(verbose=0, method='adc(2)', method_type=mt)
+            e_all, _, _, _ = ref.kernel(nroots=10)
+
+            ADCFG = adc.ADC2FNO(mf_sym, frozen=(1, 1)).set(
+                verbose=0, method_type=mt, ref_state=[1, 2, 3],
+                trans_guess=True, equal_nmo=True, degen_tol=1e-3)
+            ADCFG.kernel(nroots=nroots, thresh=1e-3)
+            self.assertEqual(ADCFG.root_irreps, ['A1', 'B1', 'B2'])
+            for coeff in ADCFG.mo_coeff:
+                orbsym = symm.label_orb_symm(
+                    mol_sym, mol_sym.irrep_id, mol_sym.symm_orb, coeff, s=ovlp, check=True)
+                np.testing.assert_array_equal(coeff.orbsym, orbsym)
+
+            # Each symmetry-masked canonical root must appear in the unmasked spectrum.
+            for e_ir in ADCFG.e_can:
+                self.assertLess(float(np.min(np.abs(e_all - e_ir))), 1e-6)
+
+            pos = 0
+            for ir, nr in nroots.items():
+                myadc = adc.UADC(mf_sym, ADCFG.frozen, ADCFG.mo_coeff,
+                                 mo_energy=ADCFG.mo_energy, f_ov=ADCFG.f_ov).set(
+                    verbose=0, method='adc(2)', method_type=mt, wfnsym=ir)
+                e_ir, v_ir, _, _ = myadc.kernel(nroots=nr, guess=ADCFG.v_ssfno[:, pos:pos + nr])
+                myadc.analyze()
+                np.testing.assert_allclose(
+                    np.atleast_1d(e_ir) + ADCFG.delta_e[pos:pos + nr],
+                    ADCFG.e_can[pos:pos + nr], atol=1e-7)
+                mask_ir = myadc._adc_es.get_sym_mask(ir)
+                self.assertAlmostEqual(float(np.linalg.norm(v_ir[~mask_ir])), 0.0, places=12)
+                pos += nr
+
 
 if __name__ == "__main__":
     print("FNO/OSFNO calculations for UADC for open-shell OH molecule")

@@ -282,6 +282,8 @@ class UADC2FNO(uadc.UADC):
         if if_gs:
             _,_,_ = adc_ssfno.kernel_gs(eris)
         elif isinstance(nroots, dict):
+            _es_fn = {'ee': adc_ssfno.ee_adc, 'ip': adc_ssfno.ip_adc,
+                      'ea': adc_ssfno.ea_adc}[self.method_type.lower()]
             e_list, v_list, p_list = [], [], []
             pos = 0
             eris_fno = eris
@@ -295,7 +297,7 @@ class UADC2FNO(uadc.UADC):
                     e_ir, v_ir, p_ir, _ = adc_ssfno.kernel(nr, g_ir, eris_fno)
                     eris_fno = adc_ssfno.eris
                 else:
-                    e_ir, v_ir, p_ir, _, _ = adc_ssfno.ee_adc(nr, g_ir, eris_fno)
+                    e_ir, v_ir, p_ir, _, _ = _es_fn(nr, g_ir, eris_fno)
                 e_list.append(np.atleast_1d(e_ir))
                 v_list.append(v_ir.reshape(-1, nr))
                 if p_ir is not None:
@@ -343,8 +345,10 @@ class UADC2FNO(uadc.UADC):
         elif isinstance(nroots, dict):
             if not self.mol.symmetry:
                 raise ValueError("dict nroots requires mol.symmetry to be enabled")
-            if self.method_type.lower() != 'ee':
-                raise NotImplementedError("dict nroots is currently supported only for EE-ADC")
+            mt = self.method_type.lower()
+            if mt not in ('ee', 'ip', 'ea') or self.ncvs:
+                raise NotImplementedError("dict nroots is currently supported only for non-CVS EE/IP/EA-ADC")
+            _es_fn = {'ee': self.ee_adc, 'ip': self.ip_adc, 'ea': self.ea_adc}[mt]
             wfnsym_tmp = self.wfnsym
             e_list, v_list, p_list, root_irreps = [], [], [], []
             need_es_rdm1 = self.ref_state is not None and self.ref_state != 0
@@ -361,7 +365,7 @@ class UADC2FNO(uadc.UADC):
                     e_ir, v_ir, p_ir, _ = uadc.UADC.kernel(self, nr, g_ir)
                     eris_can = self.eris
                 else:
-                    e_ir, v_ir, p_ir, _, adc_es = self.ee_adc(nr, g_ir, eris_can)
+                    e_ir, v_ir, p_ir, _, adc_es = _es_fn(nr, g_ir, eris_can)
                     self._adc_es = adc_es
                 e_list.append(np.atleast_1d(e_ir))
                 v_list.append(v_ir.reshape(-1, nr))

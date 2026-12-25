@@ -26,6 +26,7 @@ Unrestricted algebraic diagrammatic construction
 
 import numpy as np
 from pyscf import lib, symm
+from pyscf.scf import hf_symm
 from pyscf.lib import logger
 from pyscf.adc import uadc
 from pyscf.adc import uadc_ao2mo
@@ -1926,14 +1927,10 @@ def analyze_spec_factor(adc):
             if not adc.mol.symmetry:
                 sym = np.repeat(['A'], X_2_row.shape[0])
             else:
-                if spin == "alpha":
-                    sym = [symm.irrep_id2name(adc.mol.groupname, x)
-                                              for x in adc._scf.mo_coeff[0].orbsym]
-                    sym = np.array(sym)
-                else:
-                    sym = [symm.irrep_id2name(adc.mol.groupname, x)
-                                              for x in adc._scf.mo_coeff[1].orbsym]
-                    sym = np.array(sym)
+                orbsym = hf_symm.get_orbsym(adc.mol, adc.mo_coeff[iter_idx],
+                                            s=adc._scf.get_ovlp())
+                sym = np.array([symm.irrep_id2name(adc.mol.groupname, x)
+                                for x in orbsym])
 
                 sym = sym[sort]
 

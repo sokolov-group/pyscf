@@ -26,6 +26,7 @@ Unrestricted algebraic diagrammatic construction
 
 import numpy as np
 from pyscf import lib, symm, ao2mo, scf
+from pyscf.scf import hf_symm
 from pyscf.lib import logger
 from pyscf.adc import uadc
 from pyscf.adc import uadc_ao2mo
@@ -2680,14 +2681,10 @@ def analyze_spec_factor(adc):
             if not adc.mol.symmetry:
                 sym = np.repeat(['A'], X_2_row.shape[0])
             else:
-                if spin == "alpha":
-                    sym = [symm.irrep_id2name(adc.mol.groupname, x)
-                                              for x in adc._scf.mo_coeff[0].orbsym]
-                    sym = np.array(sym)
-                else:
-                    sym = [symm.irrep_id2name(adc.mol.groupname, x)
-                                              for x in adc._scf.mo_coeff[1].orbsym]
-                    sym = np.array(sym)
+                orbsym = hf_symm.get_orbsym(adc.mol, adc.mo_coeff[iter_idx],
+                                            s=adc._scf.get_ovlp())
+                sym = np.array([symm.irrep_id2name(adc.mol.groupname, x)
+                                for x in orbsym])
 
                 sym = sym[sort]
 
@@ -8399,7 +8396,8 @@ class UADCEA(uadc.UADC):
         'nocc_a', 'nocc_b', 'nvir_a', 'nvir_b', 'nmo_a', 'nmo_b', 'mol', 'transform_integrals',
         'with_df', 'spec_factor_print_tol', 'evec_print_tol',
         'compute_properties', 'approx_trans_moments', 'E', 'U', 'P', 'X',
-        'compute_spin_square', '_make_rdm1', 'frozen', 'mo_occ', 'if_naf', 'naux', 'f_ov'
+        'compute_spin_square', '_make_rdm1', 'frozen', 'mo_occ', 'if_naf', 'naux', 'f_ov',
+        'wfnsym'
     }
 
     def __init__(self, adc):
@@ -8452,6 +8450,7 @@ class UADCEA(uadc.UADC):
         self.evec_print_tol = adc.evec_print_tol
 
         self.compute_spin_square = adc.compute_spin_square
+        self.wfnsym = getattr(adc, 'wfnsym', None)
 
         self.E = adc.E
         self.U = adc.U
@@ -8473,6 +8472,26 @@ class UADCEA(uadc.UADC):
     compute_dyson_mo = compute_dyson_mo
     _make_rdm1 = make_rdm1
     get_spin_square = get_spin_square
+
+    def get_sym_mask(self, wfnsym):
+        """Mask of 1p+2p1h EA amplitudes with attached-electron irrep wfnsym (D2h subgroup)."""
+        ir_id = (symm.irrep_name2id(self.mol.groupname, wfnsym)
+                 if isinstance(wfnsym, str) else int(wfnsym)) % 10
+        s_ao = self._scf.get_ovlp()
+        sym_a = np.asarray(hf_symm.get_orbsym(self.mol, self.mo_coeff[0], s=s_ao)) % 10
+        sym_b = np.asarray(hf_symm.get_orbsym(self.mol, self.mo_coeff[1], s=s_ao)) % 10
+        oa, va = sym_a[:self.nocc_a], sym_a[self.nocc_a:]
+        ob, vb = sym_b[:self.nocc_b], sym_b[self.nocc_b:]
+        ab_a, ab_b = np.tril_indices(self.nvir_a, k=-1), np.tril_indices(self.nvir_b, k=-1)
+
+        dp = symm.direct_prod
+        m_a = (va == ir_id)
+        m_b = (vb == ir_id)
+        m_aaa = (dp(oa, va[ab_a[0]] ^ va[ab_a[1]]) == ir_id).ravel()
+        m_bab = (dp(ob, dp(va, vb).ravel()) == ir_id).ravel()
+        m_aba = (dp(oa, dp(vb, va).ravel()) == ir_id).ravel()
+        m_bbb = (dp(ob, vb[ab_b[0]] ^ vb[ab_b[1]]) == ir_id).ravel()
+        return np.concatenate((m_a, m_b, m_aaa, m_bab, m_aba, m_bbb))
 
     def get_init_guess(self, nroots=1, diag=None, ascending=True, type=None, ini=None):
         if (type=="read"):
